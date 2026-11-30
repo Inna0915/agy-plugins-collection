@@ -1,29 +1,87 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { inspectPluginInstallGuard } from '../lib/install-guard.mjs';
 import { resolveLsEndpoint } from '../lib/ls-client.mjs';
 import {
+  addDecision,
   archiveThread,
+  buildBoardDecisions,
+  dismissDecision,
   dispatchThread,
   getThreadDetail,
+  getThreadDisplayId,
   initCoordinator,
-  readProjectMemory,
+  listDecisions,
+  resolveDecision,
   resolveProjectScope,
   sendThreadMessage,
   syncThreads,
   updateProjectMemory,
 } from '../lib/store.mjs';
+import { createDriftMonitor, formatChangedFilesPreview } from '../lib/version-drift.mjs';
 
 // Warm endpoint cache if env vars are present
 resolveLsEndpoint();
 
+const THIS_FILE = fileURLToPath(import.meta.url);
+const PLUGIN_ROOT =
+  String(process.env.APT_PLUGIN_ROOT || process.env.PROJECT_THREADS_PLUGIN_ROOT || '').trim() ||
+  resolve(dirname(THIS_FILE), '..');
+const driftMonitor = createDriftMonitor({ pluginRoot: PLUGIN_ROOT, throttleMs: 0 });
+let lastNotifiedDriftFingerprint = '';
+let lastNotifiedConflictFingerprint = '';
+
+function readInstalledPluginMeta() {
+  const fallback = { name: 'apt', displayName: 'APT', dirName: basename(PLUGIN_ROOT) };
+  try {
+    const manifestPath = join(PLUGIN_ROOT, 'plugin.json');
+    if (!existsSync(manifestPath)) return fallback;
+    const parsed = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    return {
+      name: String(parsed?.name || 'apt').trim() || 'apt',
+      displayName: String(parsed?.displayName || 'APT').trim() || 'APT',
+      dirName: basename(PLUGIN_ROOT),
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+try {
+  const startupInstallGuard = inspectPluginInstallGuard({ pluginRoot: PLUGIN_ROOT });
+  if (startupInstallGuard.hasConflict) {
+    const conflictSummary = (startupInstallGuard.conflicts || [])
+      .map((c) => `${c.dirPath} (enabled=${c.enabled})`)
+      .join(', ');
+    process.stderr.write(
+      `[apt mcp] WARNING: Duplicate APT / project-threads plugin install detected (${startupInstallGuard.severity}): ${conflictSummary}\n`,
+    );
+  }
+} catch {
+  // Never block MCP startup on install guard inspection
+}
+
+const DRIFT_NOTICE_TOOLS = new Set([
+  'init_project_coordinator',
+  'dispatch_thread',
+  'list_threads',
+  'send_thread_message',
+  'archive_thread',
+  'manage_decisions',
+  'update_project_memory',
+]);
+
 const SERVER_INFO = {
-  name: 'project-threads-coordinator',
-  version: '1.0.0',
+  name: 'apt-coordinator',
+  version: '2.0.1',
 };
 
 const TOOLS = [
   {
     name: 'init_project_coordinator',
     description:
-      'Initialize and pin the current conversation as the ongoing Project Coordinator (Claude Projects style), ensure isolated project memory exists, and return the project coordination summary.',
+      'Initialize and pin the current conversation as the ongoing Project Coordinator for this attention-first parallel engineering workspace, ensure isolated project memory exists (including default Worktree merge & archive conventions), and return the project coordination summary.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -47,6 +105,10 @@ const TOOLS = [
           type: 'string',
           description: 'Optional custom title for the Coordinator conversation.',
         },
+        injectMergeConventions: {
+          type: 'boolean',
+          description: 'Whether to idempotently inject default Worktree merge & archive conventions into project-memory.md if not already present (default: true).',
+        },
       },
       required: ['conversationId'],
     },
@@ -54,31 +116,21 @@ const TOOLS = [
   {
     name: 'dispatch_thread',
     description:
-      'Spawn an asynchronous, isolated Worker Thread inside the same Project (supports engine="antigravity" native conversation or engine="codex" local Codex CLI via codex-worker). Automatically creates an isolated Git worktree & branch when applicable and injects Shared Project Memory.',
+      'Spawn an asynchronous, isolated Worker Thread as a background Antigravity conversation via ConversationService inside the same Project. Automatically creates an isolated Git worktree & branch when a Git repository is present (unless createWorktree=false) and injects Shared Project Memory.',
     inputSchema: {
       type: 'object',
       properties: {
         title: {
           type: 'string',
-          description: 'Short, descriptive task title for the thread (e.g., "Fix OAuth token refresh race").',
+          description: 'Short, descriptive task title for the thread in the user\'s active language (e.g., "Fix OAuth token refresh race" or "修复 OAuth 令牌刷新竞态").',
         },
         taskPrompt: {
           type: 'string',
-          description: 'Complete self-contained instructions, context, reproduction steps, and acceptance criteria for the Worker Thread.',
-        },
-        engine: {
-          type: 'string',
-          enum: ['antigravity', 'codex'],
-          description: 'Execution engine for this worker thread: "antigravity" (default, native Antigravity session) or "codex" (local Codex CLI with TaskWorktree isolation, read-only review/plan locks, and Codex Desktop integration).',
-        },
-        taskKind: {
-          type: 'string',
-          enum: ['implement', 'review', 'plan'],
-          description: 'Codex engine only: "implement" (default, writable with auto worktree), "review" (hard-locked read-only in-place diff/code review), or "plan" (hard-locked read-only independent architecture plan).',
+          description: 'Complete self-contained instructions, context, reproduction steps, and acceptance criteria for the Worker Thread, written in the user\'s active language.',
         },
         workspacePath: {
           type: 'string',
-          description: 'Absolute path of the main project repository (required for engine="codex"; optional for Antigravity if coordinatorId/conversationId/projectId is provided).',
+          description: 'Absolute path of the main project repository (optional if coordinatorId/conversationId/projectId is provided).',
         },
         coordinatorId: {
           type: 'string',
@@ -94,32 +146,65 @@ const TOOLS = [
         },
         branch: {
           type: 'string',
-          description: 'Optional Git branch name (Antigravity engine; defaults to thread/<id>-<slug>).',
+          description: 'Optional Git branch name (defaults to thread/<id>-<slug>, or auto-detected when registering an existing worktreePath).',
         },
         baseRef: {
           type: 'string',
           description: 'Optional Git base branch or commit ref to branch from (defaults to current branch / HEAD).',
         },
+        worktreePath: {
+          type: 'string',
+          description: 'Optional existing Git worktree directory path to register on this thread when createWorktree=false (enables Git status tracking and archive cleanup).',
+        },
         model: {
           type: 'string',
-          description: 'Model ID. For Antigravity: e.g. "gemini-4-neon-xhigh", "inherit" (follow current Coordinator model, fallback to "gemini-4-neon-xhigh"), or tier alias ("pro", "flash", "flash_lite"). Defaults to "inherit". For Codex: omit or pass "default" to use the plugin dedicated Codex default (codex-defaults.json) and fall back to ~/.codex/config.toml.',
+          description:
+            'Optional model override: tier alias ("pro", "flash", "flash_lite") or concrete model ID / enum. Omit by default to use the user\'s configured default model in Settings (worktree vs read-only vs review based on threadType / createWorktree); pass only when overriding.',
         },
-        effort: {
+        threadType: {
           type: 'string',
-          enum: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
-          description: 'Codex engine only: optional reasoning effort override (omit to use plugin Codex default or ~/.codex/config.toml).',
-        },
-        fast: {
-          type: 'boolean',
-          description: 'Codex engine only: enable priority/fast service tier (-Fast). Omit to follow plugin Codex default (default: false).',
-        },
-        structuredHandoff: {
-          type: 'boolean',
-          description: 'Codex engine only: enforce 11-field structured JSON handoff validation (-StructuredHandoff; recommended for review/plan). Default: false.',
+          enum: ['worktree', 'readonly', 'review'],
+          description:
+            'Optional thread type / purpose: "worktree" (code editing in isolated Git worktree), "readonly" (fast read-only investigation), or "review" (code review / cross-review; uses the user\'s configured Review default model in Settings and defaults createWorktree to false when omitted). If omitted, inferred from createWorktree (true -> "worktree", false -> "readonly").',
         },
         createWorktree: {
           type: 'boolean',
-          description: 'Whether to create an isolated Git worktree for this thread (default: true; automatically disabled for Codex review/plan).',
+          description:
+            'Whether to create an isolated Git worktree for this thread (defaults to false when threadType is "review" or "readonly", otherwise true).',
+        },
+        engine: {
+          type: 'string',
+          enum: ['antigravity', 'codex'],
+          description:
+            'Optional execution engine override: "antigravity" or "codex". Omit by default to use the configured default engine for the threadType in Settings (defaults to "antigravity").',
+        },
+        reasoningEffort: {
+          type: 'string',
+          enum: ['minimal', 'low', 'medium', 'high', 'xhigh'],
+          description:
+            'Optional Codex CLI reasoning effort override when engine resolves to "codex".',
+        },
+        sandboxMode: {
+          type: 'string',
+          enum: ['read-only', 'workspace-write', 'danger-full-access'],
+          description:
+            'Optional Codex CLI sandbox mode override for worktree threads (readonly/review threads always run read-only).',
+        },
+        fast: {
+          type: 'boolean',
+          description:
+            'Optional Codex Fast tier override (-Fast / service_tier=fast). Omit to use Settings default.',
+        },
+        taskKind: {
+          type: 'string',
+          enum: ['implement', 'review', 'plan'],
+          description:
+            'Optional Codex task kind when using worker-dispatch Invoke-CodexTask.ps1 (defaults from threadType/createWorktree).',
+        },
+        structuredHandoff: {
+          type: 'boolean',
+          description:
+            'Optional structured JSON handoff validation flag for worker-dispatch Invoke-CodexTask.ps1.',
         },
       },
       required: ['title', 'taskPrompt'],
@@ -162,23 +247,48 @@ const TOOLS = [
   {
     name: 'get_thread_detail',
     description:
-      'Inspect metadata, Git status, and latest summary of a specific Worker Thread by threadId (e.g. thr-001) or conversationId. Set includeFullReport=true to fetch the complete untruncated final assistant reply as clean plain text (avoiding raw transcript_full.jsonl reads).',
+      'Inspect full metadata, Git status, and latest completion summary of a specific Worker Thread by project-local ID (e.g. "thr-001"), legacy sequence (e.g. "#1"), internal threadId, or conversationId. Enforces strict fail-closed cross-project isolation: callers must pass project scope parameters (workspacePath / coordinatorId / conversationId / projectId), or explicitly pass scope="*" for unscoped global threadId access. Refreshes only the target thread.',
     inputSchema: {
       type: 'object',
       properties: {
         threadId: {
           type: 'string',
-          description: 'Thread ID (e.g., "thr-001") or Antigravity conversation UUID.',
+          description:
+            'Project-local Thread ID (e.g., "thr-001"), legacy project-local sequence (e.g., "#1" — must include leading "#"), internal/global threadId, or Antigravity conversation UUID.',
+        },
+        workspacePath: {
+          type: 'string',
+          description:
+            'Absolute path of the project repository (required with or instead of coordinatorId/projectId for fail-closed project isolation and "#N" lookup).',
+        },
+        coordinatorId: {
+          type: 'string',
+          description:
+            'Coordinator conversation ID (required with or instead of workspacePath/projectId for fail-closed project isolation and "#N" lookup).',
+        },
+        conversationId: {
+          type: 'string',
+          description: 'Current conversation ID to resolve project scope.',
+        },
+        projectId: {
+          type: 'string',
+          description: 'Antigravity Project ID for strict project isolation.',
+        },
+        scope: {
+          type: 'string',
+          enum: ['*'],
+          description:
+            'Explicit opt-out ("*") to allow unscoped global threadId/conversationId lookup when no project scope parameters are provided (never permits "#N" local lookup).',
         },
         includeFullReport: {
           type: 'boolean',
           description:
-            'When true, appends the complete untruncated latest final assistant reply (without thinking or tool-call JSONL noise) so the Coordinator can verify details omitted from folded callbacks. Default: false.',
+            'When true, also returns the complete untruncated final assistant report from the worker transcript (avoids reading raw transcript_full.jsonl directly).',
         },
         maxReportChars: {
-          type: 'integer',
+          type: 'number',
           description:
-            'Optional max character limit for fullReport when includeFullReport=true (clamped to 1000..80000, default: 30000).',
+            'Optional max character cap when includeFullReport=true (default: untruncated).',
         },
       },
       required: ['threadId'],
@@ -187,7 +297,7 @@ const TOOLS = [
   {
     name: 'update_project_memory',
     description:
-      'Read or update the isolated Project Memory (.agents/rules/project-memory.md or per-project memory file) and automatically broadcast updates to all active Worker Thread worktrees in the same project.',
+      'Read, list, update, or delete two-tier isolated Shared Project Memory: a concise thin index (.agents/rules/project-memory.md, target <= 60 lines / ~4KB) plus on-demand topic knowledge files (.agents/memory/<topic>.md), automatically keeping the thin-index topic table in sync and broadcasting updates to all active Worker Thread worktrees. Anti-bloat discipline: when existing conventions change, conflict, or memory grows beyond budget, call mode="read" first and consolidate/deduplicate using mode="replace" (or move domain details into a topic file via `topic`) rather than endlessly appending. Omitting `topic` remains 100% backward-compatible with legacy single-file usage.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -209,12 +319,37 @@ const TOOLS = [
         },
         mode: {
           type: 'string',
-          enum: ['read', 'append', 'replace'],
-          description: 'Use "read" to inspect memory, "append" to add a decision bullet under `section`, or "replace" to rewrite the full file.',
+          enum: ['read', 'append', 'replace', 'list', 'delete'],
+          description:
+            'Operation mode: "read" (inspect thin index or specified topic), "list" (list thin index budget + all topic files), "append" (add a concise bullet), "replace" (rewrite/consolidate thin index or create/overwrite a topic file), or "delete" (remove a topic file and update the thin index table).',
+        },
+        topic: {
+          type: 'string',
+          description:
+            'Optional lowercase kebab-case topic ID (e.g. "ls-rpc", "sidecar-ui") targeting .agents/memory/<topic>.md. Omit to read/update the thin index (.agents/rules/project-memory.md).',
+        },
+        createOnly: {
+          type: 'boolean',
+          description:
+            'When true with `topic`, reject with a conflict error if `.agents/memory/<topic>.md` already exists instead of overwriting it.',
+        },
+        title: {
+          type: 'string',
+          description: 'Optional human-readable topic title stored in topic metadata and the thin index table.',
+        },
+        summary: {
+          type: 'string',
+          description: 'Optional concise one-line summary for the thin index table when creating/updating a topic.',
+        },
+        keywords: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Optional trigger keywords or module paths (e.g. ["sidecars/threads/", "app.js", "DOM"]) used by dispatch_thread to recommend this topic on demand.',
         },
         section: {
           type: 'string',
-          description: 'Markdown H2 section heading when mode="append" (default: "Active Decisions & Constraints").',
+          description: 'Markdown H2 section heading when mode="append" (default: "Active Decisions & Constraints" for thin index).',
         },
         content: {
           type: 'string',
@@ -226,17 +361,47 @@ const TOOLS = [
   {
     name: 'send_thread_message',
     description:
-      'Send a follow-up instruction or question to an existing Worker Thread in the background without navigating away from the center Coordinator session.',
+      'Send a follow-up instruction or question to an existing Worker Thread in the background without navigating away from the center Coordinator session. Enforces strict fail-closed cross-project isolation: callers must pass project scope parameters (workspacePath / coordinatorId / conversationId / projectId), or explicitly pass scope="*" for unscoped global threadId access.',
     inputSchema: {
       type: 'object',
       properties: {
         threadId: {
           type: 'string',
-          description: 'Target Thread ID (e.g., "thr-001") or conversation UUID.',
+          description:
+            'Target project-local Thread ID (e.g., "thr-001"), legacy sequence (e.g., "#1" — must include leading "#"), internal/global threadId, or conversation UUID.',
         },
         message: {
           type: 'string',
           description: 'Follow-up instruction, clarification, or feedback to send to the Worker Thread.',
+        },
+        reasoningEffort: {
+          type: 'string',
+          enum: ['minimal', 'low', 'medium', 'high', 'xhigh'],
+          description: 'Optional Codex CLI reasoning effort override when continuing a Codex thread.',
+        },
+        workspacePath: {
+          type: 'string',
+          description:
+            'Absolute path of the project repository (required with or instead of coordinatorId/projectId for fail-closed project isolation and "#N" lookup).',
+        },
+        coordinatorId: {
+          type: 'string',
+          description:
+            'Coordinator conversation ID (required with or instead of workspacePath/projectId for fail-closed project isolation and "#N" lookup).',
+        },
+        conversationId: {
+          type: 'string',
+          description: 'Current conversation ID to resolve project scope.',
+        },
+        projectId: {
+          type: 'string',
+          description: 'Antigravity Project ID for strict project isolation.',
+        },
+        scope: {
+          type: 'string',
+          enum: ['*'],
+          description:
+            'Explicit opt-out ("*") to allow unscoped global threadId/conversationId messaging when no project scope parameters are provided.',
         },
       },
       required: ['threadId', 'message'],
@@ -245,13 +410,38 @@ const TOOLS = [
   {
     name: 'archive_thread',
     description:
-      'Archive a completed or obsolete Worker Thread conversation (hides it from active lists while preserving its transcript) and safely remove its clean, merged Git worktree & branch (unless dirty or unmerged).',
+      'Archive a completed or obsolete Worker Thread conversation (hides it from active lists while preserving its transcript) and safely remove its clean, merged Git worktree & branch (unless dirty or unmerged). Enforces strict fail-closed cross-project isolation: callers must pass project scope parameters (workspacePath / coordinatorId / conversationId / projectId), or explicitly pass scope="*" for unscoped global threadId access.',
     inputSchema: {
       type: 'object',
       properties: {
         threadId: {
           type: 'string',
-          description: 'Thread ID (e.g., "thr-001") or conversation UUID.',
+          description:
+            'Project-local Thread ID (e.g., "thr-001"), legacy sequence (e.g., "#1" — must include leading "#"), internal/global threadId, or conversation UUID.',
+        },
+        workspacePath: {
+          type: 'string',
+          description:
+            'Absolute path of the project repository (required with or instead of coordinatorId/projectId for fail-closed project isolation and "#N" lookup).',
+        },
+        coordinatorId: {
+          type: 'string',
+          description:
+            'Coordinator conversation ID (required with or instead of workspacePath/projectId for fail-closed project isolation and "#N" lookup).',
+        },
+        conversationId: {
+          type: 'string',
+          description: 'Current conversation ID to resolve project scope.',
+        },
+        projectId: {
+          type: 'string',
+          description: 'Antigravity Project ID for strict project isolation.',
+        },
+        scope: {
+          type: 'string',
+          enum: ['*'],
+          description:
+            'Explicit opt-out ("*") to allow unscoped global threadId/conversationId archiving when no project scope parameters are provided.',
         },
         removeWorktree: {
           type: 'boolean',
@@ -269,7 +459,103 @@ const TOOLS = [
       required: ['threadId'],
     },
   },
+  {
+    name: 'manage_decisions',
+    description:
+      'Register, list, resolve, or dismiss Pending Decisions pinned at the top of the right-hand APT board. Not limited to Worker Thread callbacks — use action="add" whenever ANY Coordinator reply asks the user to make a call (everyday planning discussions, architecture/design trade-offs, open Issue vs. implement directly, scheduling, branch merge, release, or cleanup) with 1–3 quick-action buttons, and promptly call action="resolve" once the user decides directly in chat.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['add', 'list', 'resolve', 'dismiss'],
+          description: 'Operation to perform: "add", "list", "resolve", or "dismiss".',
+        },
+        coordinatorId: {
+          type: 'string',
+          description: 'Coordinator conversation ID to scope decisions to the active project.',
+        },
+        conversationId: {
+          type: 'string',
+          description: 'Current conversation ID when resolving project scope.',
+        },
+        workspacePath: {
+          type: 'string',
+          description: 'Absolute path of the project repository.',
+        },
+        projectId: {
+          type: 'string',
+          description: 'Optional Antigravity Project ID for strict project isolation.',
+        },
+        threadId: {
+          type: 'string',
+          description: 'Optional associated Worker Thread ID (e.g. "thr-044") to badge and link on the board.',
+        },
+        title: {
+          type: 'string',
+          description: 'Concise one-line decision title in the user\'s active language (required when action="add").',
+        },
+        summary: {
+          type: 'string',
+          description: 'Optional brief context or trade-off summary (1–2 sentences).',
+        },
+        options: {
+          type: 'array',
+          description: '1–3 quick-action buttons displayed on the decision card (when action="add").',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string', description: 'Optional option identifier (e.g. "opt-merge").' },
+              label: { type: 'string', description: 'Short button label in the user\'s active language.' },
+              action: {
+                type: 'string',
+                enum: ['send_coordinator', 'archive_thread', 'dismiss'],
+                description: 'Action executed when clicked (default: "send_coordinator").',
+              },
+              message: {
+                type: 'string',
+                description: 'Instruction text sent back to the Coordinator when action="send_coordinator".',
+              },
+              style: {
+                type: 'string',
+                enum: ['primary', 'secondary', 'danger'],
+                description: 'Visual emphasis of the button.',
+              },
+            },
+            required: ['label'],
+          },
+        },
+        decisionId: {
+          type: 'string',
+          description: 'Decision ID (e.g. "dec-001") or auto-decision key (required for "resolve" / "dismiss").',
+        },
+        optionId: {
+          type: 'string',
+          description: 'Optional chosen option ID when action="resolve".',
+        },
+        optionLabel: {
+          type: 'string',
+          description: 'Optional chosen option label when action="resolve".',
+        },
+        includeResolved: {
+          type: 'boolean',
+          description: 'When action="list", include resolved/dismissed explicit decisions (default: false).',
+        },
+        includeAuto: {
+          type: 'boolean',
+          description: 'When action="list", include automatic Worktree merge/archive hints (default: true).',
+        },
+      },
+      required: ['action'],
+    },
+  },
 ];
+
+function formatThreadIdLabel(t) {
+  if (!t) return '';
+  const displayId = getThreadDisplayId(t);
+  return displayId ? `\`${displayId}\`` : '';
+}
 
 function formatThreadsMarkdown(snapshot) {
   const lines = [];
@@ -288,6 +574,8 @@ function formatThreadsMarkdown(snapshot) {
 
   lines.push('', '| ID | Engine | Status | Thread | Branch / Worktree | Git | Summary |', '|---|---|---|---|---|---|---|');
   for (const t of snapshot.threads) {
+    const isCodex = t.engine === 'codex' || String(t.conversationId || '').startsWith('codex:');
+    const engineCell = isCodex ? '`codex`' : '`agy`';
     const state = t.archived
       ? 'ARCHIVED'
       : t.runState === 'RUN_STATE_RUNNING'
@@ -295,19 +583,14 @@ function formatThreadsMarkdown(snapshot) {
         : t.runState === 'RUN_STATE_IDLE'
           ? 'IDLE'
           : t.runState;
-    const isCodex = t.engine === 'codex';
-    const engineLabel = isCodex ? `Codex/${t.codex?.taskKind || 'implement'}` : 'AGY';
-    const link = isCodex
-      ? t.codex?.desktopUrl
-        ? `[${t.title}](${t.codex.desktopUrl})`
-        : t.title
-      : `[${t.title}](conversation://${t.conversationId})`;
+    const idCell = formatThreadIdLabel(t) || '-';
+    const link = isCodex ? `${t.title}` : `[${t.title}](conversation://${t.conversationId})`;
     const br = t.branch ? `\`${t.branch}\`` : '-';
     const git = t.git
-      ? `+${t.git.aheadCount || 0} commits, ${t.git.dirtyCount || 0} dirty`
+      ? `+${t.git.aheadCount || 0} commits${t.git.merged && t.git.aheadCount > 0 ? ` (${t.git.mergeMethod || 'merged'})` : ''}, ${t.git.dirtyCount || 0} dirty`
       : '-';
     const sum = (t.lastSummary || '').replace(/\r?\n+/g, ' ').slice(0, 90);
-    lines.push(`| \`${t.threadId}\` | ${engineLabel} | **${state}** | ${link} | ${br} | ${git} | ${sum || '-'} |`);
+    lines.push(`| ${idCell} | ${engineCell} | **${state}** | ${link} | ${br} | ${git} | ${sum || '-'} |`);
   }
   return lines.join('\n');
 }
@@ -321,6 +604,11 @@ async function handleToolCall(name, args = {}) {
         : coord.workspacePath
           ? `- Workspace: \`${coord.workspacePath}\``
           : `- Project Scope: \`${coord.key}\``;
+      const pluginMeta = readInstalledPluginMeta();
+      const inplaceDirHint =
+        pluginMeta.dirName && pluginMeta.dirName.toLowerCase() !== pluginMeta.name.toLowerCase()
+          ? ` (in-place directory \`${pluginMeta.dirName}/\`)`
+          : '';
       const text = [
         `Initialized Project Coordinator: **${coord.title}**`,
         coord.conversationId ? `- Coordinator Session: [${coord.title}](conversation://${coord.conversationId})` : '',
@@ -328,7 +616,7 @@ async function handleToolCall(name, args = {}) {
         coord.projectId ? `- Antigravity Project ID: \`${coord.projectId}\`` : '',
         `- Group ID: \`${coord.groupId}\``,
         `- Shared Project Memory: \`${coord.memoryPath}\``,
-        `- Side Panel Shortcut: [Project Threads](sidecar://project-threads/threads/)`,
+        `- Side Panel Shortcut: [APT](sidecar://${pluginMeta.name}/threads/)${inplaceDirHint}`,
       ]
         .filter(Boolean)
         .join('\n');
@@ -336,22 +624,21 @@ async function handleToolCall(name, args = {}) {
     }
 
     case 'dispatch_thread': {
-      const t = await dispatchThread(args);
+      const dispatchArgs = { ...args };
+      if (!dispatchArgs.model) delete dispatchArgs.model;
+      const t = await dispatchThread(dispatchArgs);
+      const displayId = getThreadDisplayId(t) || t.threadId;
+      const idHeading = `**\`${displayId}\`**`;
+      const threadTypeLabel = t.threadType || (t.worktreePath ? 'worktree' : 'readonly');
       const isCodex = t.engine === 'codex';
-      const titleLink = isCodex
-        ? t.title
-        : `[${t.title}](conversation://${t.conversationId})`;
+      const titlePart = isCodex ? `${t.title} (\`Codex CLI\`)` : `[${t.title}](conversation://${t.conversationId})`;
       const text = [
-        `Dispatched Worker Thread **\`${t.threadId}\`**: ${titleLink}`,
-        `- Engine: \`${isCodex ? `codex (${t.codex?.taskKind || 'implement'})` : 'antigravity'}\``,
-        !isCodex ? `- Conversation ID: \`${t.conversationId}\`` : `- Codex Task: \`${t.codex?.taskName || ''}\``,
+        `Dispatched Worker Thread ${idHeading}: ${titlePart}`,
+        `- Engine: \`${t.engine || 'antigravity'}\`${isCodex && t.codex?.sandboxMode ? ` (sandbox: \`${t.codex.sandboxMode}\`${t.codex?.reasoningEffort ? `, reasoning: \`${t.codex.reasoningEffort}\`` : ''})` : ''}`,
+        `- Conversation ID: \`${t.conversationId}\``,
         `- Project Scope: \`${t.workspaceKey}\`${t.projectId ? ` (projectId: \`${t.projectId}\`)` : ''}`,
-        `- Model: \`${t.modelDisplayName || t.model}\` | Initial State: \`${t.runState}\``,
-        isCodex
-          ? `- Worktree Mode: \`${t.codex?.createWorktree ? 'auto (single or multi-repo)' : 'read-only / in-place'}\``
-          : t.worktreePath
-            ? `- Isolated Git Worktree: \`${t.worktreePath}\``
-            : '- Git Worktree: (disabled or non-git workspace)',
+        `- Model: \`${t.modelDisplayName || t.model}\` | Type: \`${threadTypeLabel}\` | Initial State: \`${t.runState}\``,
+        t.worktreePath ? `- Isolated Git Worktree: \`${t.worktreePath}\`` : '- Git Worktree: (disabled or non-git workspace)',
         t.branch ? `- Assigned Branch: \`${t.branch}\` (from \`${t.baseRef}\`)` : '',
       ]
         .filter(Boolean)
@@ -368,99 +655,183 @@ async function handleToolCall(name, args = {}) {
     }
 
     case 'get_thread_detail': {
-      const includeFullReport = Boolean(args.includeFullReport);
-      const detail = await getThreadDetail({
-        threadId: args.threadId,
-        includeFullReport,
-        maxReportChars: args.maxReportChars,
-      });
-      if (!detail) {
+      try {
+        const allowUnscoped = String(args.scope || '').trim() === '*';
+        const includeFullReport = Boolean(args.includeFullReport);
+        const t = await getThreadDetail({
+          threadId: args.threadId || '',
+          workspacePath: args.workspacePath || '',
+          coordinatorId: args.coordinatorId || '',
+          conversationId: args.conversationId || '',
+          projectId: args.projectId || '',
+          requireScope: !allowUnscoped,
+          includeFullReport,
+          maxReportChars: args.maxReportChars,
+        });
+        if (!includeFullReport) {
+          return {
+            content: [{ type: 'text', text: JSON.stringify(t, null, 2) }],
+            structuredContent: t,
+          };
+        }
+        const {
+          fullReport,
+          fullReportStepIndex,
+          fullReportLength,
+          fullReportTruncated,
+          ...metaOnly
+        } = t;
+        const metaText = JSON.stringify(metaOnly, null, 2);
+        const reportBlock = fullReport
+          ? [
+              '---',
+              `### Worker Thread Full Final Report (step ${fullReportStepIndex}, ${fullReportLength} chars${fullReportTruncated ? ', clipped' : ', untruncated'})`,
+              '',
+              fullReport,
+            ].join('\n')
+          : '---\n(No standalone final assistant report found in transcript yet.)';
+        return {
+          content: [{ type: 'text', text: `${metaText}\n\n${reportBlock}` }],
+          structuredContent: t,
+        };
+      } catch (err) {
         return {
           isError: true,
-          content: [{ type: 'text', text: `Thread not found: ${args.threadId}` }],
+          content: [{ type: 'text', text: err.message }],
         };
       }
-      if (!includeFullReport) {
-        return {
-          content: [{ type: 'text', text: JSON.stringify(detail, null, 2) }],
-          structuredContent: detail,
-        };
-      }
-      const {
-        fullReport,
-        fullReportStepIndex,
-        fullReportLength,
-        fullReportTruncated,
-        ...metaOnly
-      } = detail;
-      const metaText = JSON.stringify(metaOnly, null, 2);
-      const reportBlock = fullReport
-        ? [
-            '---',
-            `### Worker Thread Full Final Report (step ${fullReportStepIndex}, ${fullReportLength} chars${fullReportTruncated ? ', clipped' : ', untruncated'})`,
-            '',
-            fullReport,
-          ].join('\n')
-        : '---\n(No standalone final assistant report found in transcript yet.)';
-      return {
-        content: [{ type: 'text', text: `${metaText}\n\n${reportBlock}` }],
-        structuredContent: detail,
-      };
     }
 
     case 'update_project_memory': {
-      const mode = args.mode || (args.content ? 'append' : 'read');
-      if (mode === 'read') {
-        const scope = await resolveProjectScope({
+      try {
+        const rawTopic = String(args.topic || '').trim();
+        const mode = String(
+          args.mode || (args.content !== undefined && args.content !== '' ? (rawTopic ? 'replace' : 'append') : 'read'),
+        )
+          .trim()
+          .toLowerCase();
+        const result = await updateProjectMemory({
           workspacePath: args.workspacePath || '',
           conversationId: args.conversationId || args.coordinatorId || '',
           coordinatorId: args.coordinatorId || '',
           projectId: args.projectId || '',
+          content: args.content !== undefined ? String(args.content) : '',
+          mode,
+          section: args.section,
+          topic: rawTopic,
+          title: args.title || '',
+          summary: args.summary || '',
+          keywords: args.keywords,
+          createOnly: Boolean(args.createOnly),
         });
-        const mem = scope.scopeKey
-          ? readProjectMemory(scope.baseDir, scope.scopeKey)
-          : { path: '', content: '' };
+
+        const budgetNote = result?.budgetWarning ? `\n\n> Thin Index Budget Notice: ${result.budgetWarning}` : '';
+
+        if (mode === 'list') {
+          const topics = Array.isArray(result.topics) ? result.topics : [];
+          const budget = result.budget || {};
+          const lines = [
+            `Shared Project Memory Thin Index: \`${result.path || '(unresolved)'}\` (${budget.lineCount || 0} lines, ${budget.byteSize || 0} bytes)`,
+          ];
+          if (topics.length > 0) {
+            lines.push(
+              '',
+              '| `topic` ID | Topic | Keywords / Paths | Summary | Size |',
+              '| :--- | :--- | :--- | :--- | :--- |',
+              ...topics.map(
+                (t) =>
+                  `| \`${t.id}\` | ${String(t.title || t.id).replace(/\|/g, '\\|')} | ${(t.keywords || []).map((k) => `\`${String(k).replace(/\|/g, '\\|')}\``).join(', ')} | ${String(t.summary || '-').replace(/\|/g, '\\|')} | ${t.lineCount || 0}L / ${t.byteSize || 0}B |`,
+              ),
+            );
+          } else {
+            lines.push('', 'No topic knowledge files yet (`.agents/memory/<topic>.md`).');
+          }
+          return {
+            content: [{ type: 'text', text: `${lines.join('\n')}${budgetNote}` }],
+            structuredContent: result,
+          };
+        }
+
+        if (mode === 'read') {
+          if (rawTopic) {
+            const topicRec = result.topic || result;
+            const text = topicRec?.exists
+              ? `Topic \`${topicRec.id}\` (\`${topicRec.relativePath || topicRec.path}\`)\nTitle: ${topicRec.title}\nKeywords: ${(topicRec.keywords || []).join(', ')}\nSummary: ${topicRec.summary || '-'}\n\n${topicRec.content || ''}`
+              : `(Topic "${rawTopic}" does not exist yet at ${topicRec?.path || '.agents/memory/'})`;
+            return {
+              content: [{ type: 'text', text }],
+              structuredContent: result,
+            };
+          }
+          return {
+            content: [
+              {
+                type: 'text',
+                text:
+                  (result.content ||
+                    (result.path
+                      ? `(Empty memory at ${result.path})`
+                      : '(No project scope resolved; provide workspacePath or coordinatorId/conversationId)')) +
+                  budgetNote,
+              },
+            ],
+            structuredContent: result,
+          };
+        }
+
+        if (mode === 'delete') {
+          const text = result.deleted
+            ? `Deleted topic \`${result.id}\` (\`${result.path}\`), refreshed thin index table, and synced to active worktrees.${budgetNote}`
+            : `Topic \`${result.id}\` did not exist on disk; ensured thin index table is clean and synced to active worktrees.${budgetNote}`;
+          return {
+            content: [{ type: 'text', text }],
+            structuredContent: result,
+          };
+        }
+
+        if (rawTopic) {
+          const tRec = result.topic || {};
+          return {
+            content: [
+              {
+                type: 'text',
+                text: `Updated topic \`${tRec.id || rawTopic}\` (\`${tRec.relativePath || tRec.path || ''}\`), refreshed thin index table, and synced to active worktrees.${budgetNote}\n\n${tRec.content || ''}`,
+              },
+            ],
+            structuredContent: result,
+          };
+        }
+
         return {
           content: [
             {
               type: 'text',
-              text:
-                mem.content ||
-                (mem.path
-                  ? `(Empty memory at ${mem.path})`
-                  : '(No project scope resolved; provide workspacePath or coordinatorId/conversationId)'),
+              text: `Updated Shared Project Memory (\`${result.path}\`) and synced to active worktrees.${budgetNote}\n\n${result.content}`,
             },
           ],
-          structuredContent: mem,
+          structuredContent: result,
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err.message }],
         };
       }
-      const updated = await updateProjectMemory({
-        workspacePath: args.workspacePath || '',
-        conversationId: args.conversationId || args.coordinatorId || '',
-        coordinatorId: args.coordinatorId || '',
-        projectId: args.projectId || '',
-        content: args.content || '',
-        mode,
-        section: args.section,
-      });
-      return {
-        content: [
-          {
-            type: 'text',
-            text: `Updated Shared Project Memory (\`${updated.path}\`) and synced to active worktrees.\n\n${updated.content}`,
-          },
-        ],
-        structuredContent: updated,
-      };
     }
 
     case 'send_thread_message': {
-      const res = await sendThreadMessage(args);
+      const allowUnscoped = String(args.scope || '').trim() === '*';
+      const res = await sendThreadMessage({
+        ...args,
+        requireScope: !allowUnscoped,
+      });
+      const displayId = getThreadDisplayId(res.thread) || res.thread.threadId;
+      const idLabel = `**\`${displayId}\`**`;
       return {
         content: [
           {
             type: 'text',
-            text: `Sent follow-up message to **\`${res.thread.threadId}\`** (${res.thread.title}). It is now running in the background; live progress is visible in the right-hand Project Threads panel.`,
+            text: `Sent follow-up message to ${idLabel} (${res.thread.title}). It is now running in the background; live progress is visible in the right-hand APT panel.`,
           },
         ],
         structuredContent: res,
@@ -468,15 +839,27 @@ async function handleToolCall(name, args = {}) {
     }
 
     case 'archive_thread': {
+      const allowUnscoped = String(args.scope || '').trim() === '*';
       const res = await archiveThread(args.threadId, {
+        workspacePath: args.workspacePath || '',
+        coordinatorId: args.coordinatorId || '',
+        conversationId: args.conversationId || '',
+        projectId: args.projectId || '',
+        requireScope: !allowUnscoped,
         removeWorktree: args.removeWorktree !== undefined ? Boolean(args.removeWorktree) : true,
         forceWorktree: Boolean(args.forceWorktree),
         deleteBranch: args.deleteBranch !== undefined ? Boolean(args.deleteBranch) : true,
       });
       const removedPath = res.removedWorktreePath || res.thread?.worktreePath || '';
       const branchName = res.deletedBranch || res.thread?.branch || '';
+      const displayId = getThreadDisplayId(res.thread) || res.thread?.threadId || '';
+      const idLabel = `\`${displayId}\``;
+      const isCodex = res.thread?.engine === 'codex' || String(res.thread?.conversationId || '').startsWith('codex:');
+      const threadTitleRef = isCodex
+        ? `${res.thread.title} (\`Codex CLI\`)`
+        : `[${res.thread.title}](conversation://${res.thread.conversationId})`;
       const lines = [
-        `Archived thread \`${res.thread.threadId}\` ([${res.thread.title}](conversation://${res.thread.conversationId})).`,
+        `Archived thread ${idLabel} (${threadTitleRef}).`,
         `- Worktree removed: \`${res.worktreeRemoved}\`${res.worktreeRemoved && removedPath ? ` (\`${removedPath}\`)` : ''}`,
         `- Branch deleted: \`${res.branchDeleted}\`${res.branchDeleted && branchName ? ` (\`${branchName}\`)` : ''}`,
       ];
@@ -492,12 +875,306 @@ async function handleToolCall(name, args = {}) {
       return { content: [{ type: 'text', text: lines.join('\n') }], structuredContent: res };
     }
 
+    case 'manage_decisions': {
+      const action = String(args.action || '').trim().toLowerCase();
+      if (!['add', 'list', 'resolve', 'dismiss'].includes(action)) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: `Invalid action "${args.action || ''}". Expected one of: add, list, resolve, dismiss.`,
+            },
+          ],
+        };
+      }
+
+      if (action === 'add') {
+        const title = String(args.title || '').trim();
+        if (!title) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: '`title` is required when action="add".' }],
+          };
+        }
+        const scope = await resolveProjectScope({
+          workspacePath: args.workspacePath || '',
+          conversationId: args.conversationId || args.coordinatorId || '',
+          coordinatorId: args.coordinatorId || '',
+          projectId: args.projectId || '',
+        });
+        const created = addDecision({
+          workspaceKey: scope.scopeKey || '',
+          workspacePath: args.workspacePath || scope.baseDir || '',
+          projectId: args.projectId || scope.projectId || '',
+          coordinatorId: args.coordinatorId || args.conversationId || '',
+          conversationId: args.conversationId || '',
+          threadId: args.threadId || '',
+          title,
+          summary: args.summary || '',
+          options: args.options,
+        });
+        const optLabels = (created.options || []).map((o) => `\`${o.label}\` (${o.action})`).join(', ');
+        const linkedDisplayId = created.threadLocalId || created.threadId;
+        const text = [
+          `Pinned Pending Decision **\`${created.id}\`**: ${created.title}`,
+          created.threadId ? `- Linked Thread: \`${linkedDisplayId}\`` : '',
+          created.summary ? `- Summary: ${created.summary}` : '',
+          optLabels ? `- Quick Actions: ${optLabels}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n');
+        return { content: [{ type: 'text', text }], structuredContent: created };
+      }
+
+      if (action === 'list') {
+        const scope = await resolveProjectScope({
+          workspacePath: args.workspacePath || '',
+          conversationId: args.conversationId || args.coordinatorId || '',
+          coordinatorId: args.coordinatorId || '',
+          projectId: args.projectId || '',
+        });
+        const scopeParams = {
+          workspaceKey: scope.scopeKey || '',
+          workspacePath: args.workspacePath || scope.baseDir || '',
+          projectId: args.projectId || scope.projectId || '',
+          coordinatorId: args.coordinatorId || '',
+          conversationId: args.conversationId || '',
+          includeResolved: Boolean(args.includeResolved),
+        };
+        const includeAuto = args.includeAuto !== false;
+        let items;
+        if (args.includeResolved) {
+          const explicitAll = listDecisions(scopeParams);
+          const autoPending = includeAuto
+            ? buildBoardDecisions(scopeParams).filter((d) => d.source === 'auto')
+            : [];
+          items = [...explicitAll, ...autoPending];
+        } else {
+          items = includeAuto ? buildBoardDecisions(scopeParams) : listDecisions(scopeParams);
+        }
+        const lines = items.length
+          ? [
+              '| ID | Source | Status | Thread | Title |',
+              '|---|---|---|---|---|',
+              ...items.map(
+                (d) =>
+                  `| \`${d.id}\` | ${d.source || 'explicit'} | ${d.status || 'pending'} | ${d.threadId ? `\`${d.threadLocalId || d.threadId}\`` : '-'} | ${String(d.title || '').replace(/\|/g, '\\|')} |`,
+              ),
+            ]
+          : ['No pending decisions found for this project scope.'];
+        return {
+          content: [{ type: 'text', text: lines.join('\n') }],
+          structuredContent: { scopeKey: scope.scopeKey || '', decisions: items },
+        };
+      }
+
+      if (action === 'resolve') {
+        const decisionId = String(args.decisionId || '').trim();
+        if (!decisionId) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: '`decisionId` is required when action="resolve".' }],
+          };
+        }
+        const hasScopeArgs = Boolean(
+          args.workspacePath || args.coordinatorId || args.conversationId || args.projectId,
+        );
+        const scope = hasScopeArgs
+          ? await resolveProjectScope({
+              workspacePath: args.workspacePath || '',
+              conversationId: args.conversationId || args.coordinatorId || '',
+              coordinatorId: args.coordinatorId || '',
+              projectId: args.projectId || '',
+            })
+          : null;
+        const updated = resolveDecision({
+          decisionId,
+          optionId: args.optionId || '',
+          optionLabel: args.optionLabel || '',
+          coordinatorId: args.coordinatorId || '',
+          conversationId: args.conversationId || '',
+          workspacePath: args.workspacePath || scope?.baseDir || '',
+          projectId: args.projectId || scope?.projectId || '',
+          expectedScopeKey: scope?.scopeKey || '',
+        });
+        const text = `Resolved decision \`${updated.id}\` (${updated.title})${updated.resolvedOptionLabel ? ` — chosen: **${updated.resolvedOptionLabel}**` : ''}.`;
+        return { content: [{ type: 'text', text }], structuredContent: updated };
+      }
+
+      // action === 'dismiss'
+      const decisionId = String(args.decisionId || '').trim();
+      if (!decisionId && !args.threadId) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: '`decisionId` (or `threadId`) is required when action="dismiss".',
+            },
+          ],
+        };
+      }
+      const hasDismissScopeArgs = Boolean(
+        args.workspacePath || args.coordinatorId || args.conversationId || args.projectId,
+      );
+      const dismissScope = hasDismissScopeArgs
+        ? await resolveProjectScope({
+            workspacePath: args.workspacePath || '',
+            conversationId: args.conversationId || args.coordinatorId || '',
+            coordinatorId: args.coordinatorId || '',
+            projectId: args.projectId || '',
+          })
+        : null;
+      const dismissScopeOpts = {
+        workspaceKey: dismissScope?.scopeKey || '',
+        workspacePath: args.workspacePath || dismissScope?.baseDir || '',
+        projectId: args.projectId || dismissScope?.projectId || '',
+        coordinatorId: args.coordinatorId || '',
+        conversationId: args.conversationId || '',
+      };
+      const dismissed = dismissDecision(
+        decisionId || { threadId: args.threadId },
+        dismissScopeOpts,
+      );
+      const dismissedLabel =
+        dismissed.decisionId ||
+        (dismissed.threadLocalId
+          ? `${dismissed.threadLocalId}${dismissed.autoKind && dismissed.autoKind !== '*' ? `:${dismissed.autoKind}` : ''}`
+          : dismissed.key || decisionId);
+      const text = `Dismissed decision \`${dismissedLabel}\`.`;
+      return { content: [{ type: 'text', text }], structuredContent: dismissed };
+    }
+
     default:
       return {
         isError: true,
         content: [{ type: 'text', text: `Unknown tool: ${name}` }],
       };
   }
+}
+
+function appendNoticeToToolResult(result, noticeText, structuredPatch = {}) {
+  const prevContent = Array.isArray(result.content) ? result.content : [];
+  const nextContent = prevContent.length
+    ? prevContent.map((item, idx) =>
+        idx === prevContent.length - 1 && item?.type === 'text'
+          ? { ...item, text: `${item.text}\n\n${noticeText}` }
+          : item,
+      )
+    : [{ type: 'text', text: noticeText }];
+  if (prevContent.length > 0 && prevContent[prevContent.length - 1]?.type !== 'text') {
+    nextContent.push({ type: 'text', text: noticeText });
+  }
+  const nextStructured =
+    result.structuredContent &&
+    typeof result.structuredContent === 'object' &&
+    !Array.isArray(result.structuredContent)
+      ? {
+          ...result.structuredContent,
+          ...structuredPatch,
+        }
+      : result.structuredContent;
+  return {
+    ...result,
+    content: nextContent,
+    ...(nextStructured !== undefined ? { structuredContent: nextStructured } : {}),
+  };
+}
+
+function formatMcpDriftNotice(drift) {
+  const versionPart =
+    drift.startedVersion && drift.diskVersion && drift.startedVersion !== drift.diskVersion
+      ? `started v${drift.startedVersion} -> disk v${drift.diskVersion}`
+      : drift.diskVersion
+        ? `v${drift.diskVersion}`
+        : 'disk files updated';
+  const filesPreview = formatChangedFilesPreview(drift.changedFiles, 3);
+  const filesPart = filesPreview ? `; changed: ${filesPreview}` : '';
+  const pluginId = readInstalledPluginMeta().name || 'apt';
+  return (
+    `> **Plugin Version Drift — Reload Required**: This MCP coordinator process is running cached startup code (${versionPart}${filesPart}). ` +
+    'Cached `dispatchThread()` / `buildWorkerPrompt()` logic may still be active. ' +
+    `Toggle \`${pluginId}\` off and back on in Plugin Manager or reload the Antigravity window to apply the update.`
+  );
+}
+
+function maybeAttachDriftNotice(toolName, result) {
+  if (!result || result.isError || !DRIFT_NOTICE_TOOLS.has(toolName)) {
+    return result;
+  }
+  const drift = driftMonitor.check();
+  if (!drift.drifted) {
+    lastNotifiedDriftFingerprint = '';
+    return result;
+  }
+  if (drift.diskFingerprint === lastNotifiedDriftFingerprint) {
+    return result;
+  }
+  lastNotifiedDriftFingerprint = drift.diskFingerprint;
+  const noticeText = formatMcpDriftNotice(drift);
+  return appendNoticeToToolResult(result, noticeText, {
+    pluginDriftNotice: {
+      drifted: true,
+      startedVersion: drift.startedVersion,
+      diskVersion: drift.diskVersion,
+      driftReason: drift.driftReason,
+      changedFiles: drift.changedFiles,
+      driftSummary: drift.driftSummary,
+      diskFingerprint: drift.diskFingerprint,
+      message: noticeText,
+    },
+  });
+}
+
+function formatMcpInstallConflictNotice(guard) {
+  const conflictsText = (guard.conflicts || [])
+    .map((c) => `\`${c.dirPath}\` (enabled=${c.enabled === null ? 'unknown' : String(c.enabled)})`)
+    .join(', ');
+  const cmdHint = guard.conflicts?.[0]?.removeCommand
+    ? ` Manual removal command: \`${guard.conflicts[0].removeCommand}\`.`
+    : '';
+  return (
+    `> **Duplicate Plugin Install Detected (${guard.severity})**: Running from \`${guard.currentPluginRoot}\`, conflicting install found at ${conflictsText}.${cmdHint} ` +
+    'Remove the duplicate plugin folder manually and reload the Antigravity window.'
+  );
+}
+
+function maybeAttachInstallConflictNotice(toolName, result) {
+  if (!result || result.isError || !DRIFT_NOTICE_TOOLS.has(toolName)) {
+    return result;
+  }
+  let guard = null;
+  try {
+    guard = inspectPluginInstallGuard({ pluginRoot: PLUGIN_ROOT });
+  } catch {
+    return result;
+  }
+  if (!guard?.hasConflict) {
+    lastNotifiedConflictFingerprint = '';
+    return result;
+  }
+  if (guard.fingerprint && guard.fingerprint === lastNotifiedConflictFingerprint) {
+    return result;
+  }
+  lastNotifiedConflictFingerprint = guard.fingerprint;
+  const noticeText = formatMcpInstallConflictNotice(guard);
+  return appendNoticeToToolResult(result, noticeText, {
+    installConflictNotice: {
+      hasConflict: true,
+      status: guard.status,
+      severity: guard.severity,
+      fingerprint: guard.fingerprint,
+      conflicts: (guard.conflicts || []).map((c) => ({
+        dirName: c.dirName,
+        dirPath: c.dirPath,
+        manifestName: c.manifestName,
+        enabled: c.enabled,
+        removeCommand: c.removeCommand,
+      })),
+      message: noticeText,
+    },
+  });
 }
 
 function sendJson(msg) {
@@ -540,7 +1217,9 @@ async function dispatchRpc(msg) {
     }
 
     if (method === 'tools/call') {
-      const toolResult = await handleToolCall(params?.name, params?.arguments || {});
+      const rawResult = await handleToolCall(params?.name, params?.arguments || {});
+      const withDrift = maybeAttachDriftNotice(params?.name, rawResult);
+      const toolResult = maybeAttachInstallConflictNotice(params?.name, withDrift);
       sendJson({ jsonrpc: '2.0', id, result: toolResult });
       return;
     }
@@ -562,8 +1241,9 @@ async function dispatchRpc(msg) {
   }
 }
 
-// Stdio reader supporting standard MCP newline-delimited JSON
+// Stdio reader supporting standard MCP newline-delimited JSON (preserves request ordering)
 let buffer = '';
+let rpcQueue = Promise.resolve();
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => {
   buffer += chunk;
@@ -574,9 +1254,9 @@ process.stdin.on('data', (chunk) => {
     if (!line || line.startsWith('Content-Length:')) continue;
     try {
       const parsed = JSON.parse(line);
-      dispatchRpc(parsed);
+      rpcQueue = rpcQueue.then(() => dispatchRpc(parsed));
     } catch (err) {
-      process.stderr.write(`[project-threads mcp] parse error: ${err.message}\n`);
+      process.stderr.write(`[apt mcp] parse error: ${err.message}\n`);
     }
   }
 });

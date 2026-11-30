@@ -1,11 +1,10 @@
 import { existsSync, openSync, readFileSync, readSync, closeSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { isSameModelFamily } from './model-format.mjs';
+import { getAppDataDir } from './ls-client.mjs';
+import { hasKnownModelConflict, sanitizeModelDisplayText } from './model-format.mjs';
+import { stripSkillTriggerBlocks } from './slash-commands.mjs';
 
-export function getAppDataDir() {
-  return process.env.ANTIGRAVITY_APP_DATA_DIR || join(homedir(), '.gemini', 'antigravity');
-}
+export { getAppDataDir };
 
 export function getTranscriptPath(conversationId) {
   if (!conversationId || !/^[a-zA-Z0-9_-]{8,128}$/.test(conversationId)) return '';
@@ -17,11 +16,247 @@ export function getFullTranscriptPath(transcriptPath) {
   return join(dirname(transcriptPath), 'transcript_full.jsonl');
 }
 
-const timelineCache = new Map(); // convId -> { stamp, parsed }
-const activityCache = new Map(); // convId -> { stamp, activity }
-const modelCache = new Map(); // convId -> { stamp, model }
-const telemetryCache = new Map(); // cacheKey -> { stamp, telemetry }
-const fullTranscriptCache = new Map(); // fullPath -> { stamp, byStepIndex, byLine }
+export const TRANSCRIPT_CACHE_MAX_ENTRIES = 256;
+export const TRANSCRIPT_CACHE_MAX_BYTES = 48 * 1024 * 1024;
+
+function resolveDefaultMaxBytes() {
+  const raw = Number(
+    process.env.APT_TRANSCRIPT_CACHE_MAX_BYTES ??
+      process.env.PROJECT_THREADS_TRANSCRIPT_CACHE_MAX_BYTES,
+  );
+  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : TRANSCRIPT_CACHE_MAX_BYTES;
+}
+
+let activeCacheMaxEntries = TRANSCRIPT_CACHE_MAX_ENTRIES;
+let activeCacheMaxBytes = resolveDefaultMaxBytes();
+let cacheAccessSeq = 0;
+
+const timelineCache = new Map(); // convId -> { stamp, parsed, _bytes, _seq }
+const activityCache = new Map(); // convId -> { stamp, checkedAt, activity, _bytes, _seq }
+const modelCache = new Map(); // cacheKey -> { stamp, model, _bytes, _seq }
+const usageCache = new Map(); // cacheKey -> { stamp, usage, _bytes, _seq }
+const durationCache = new Map(); // cacheKey -> { stamp, parsed, _bytes, _seq }
+const fullTranscriptCache = new Map(); // fullPath -> { stamp, onlyNonGeneric, byStepIndex, byLine, _bytes, _seq }
+
+const CACHE_POOLS = {
+  timeline: timelineCache,
+  activity: activityCache,
+  model: modelCache,
+  usage: usageCache,
+  duration: durationCache,
+  fullTranscript: fullTranscriptCache,
+};
+
+const poolBytes = {
+  timeline: 0,
+  activity: 0,
+  model: 0,
+  usage: 0,
+  duration: 0,
+  fullTranscript: 0,
+};
+
+const cachePoolByMap = new Map(
+  Object.entries(CACHE_POOLS).map(([name, map]) => [map, name]),
+);
+
+function getTotalCacheBytes() {
+  return (
+    poolBytes.timeline +
+    poolBytes.activity +
+    poolBytes.model +
+    poolBytes.usage +
+    poolBytes.duration +
+    poolBytes.fullTranscript
+  );
+}
+
+function estimateValueBytes(val, depth = 0, seen = null) {
+  if (val === null || val === undefined) return 8;
+  const t = typeof val;
+  if (t === 'string') return 32 + val.length * 2;
+  if (t === 'number' || t === 'boolean') return 16;
+  if (t !== 'object') return 16;
+  if (depth > 8) return 64;
+  const tracker = seen || new Set();
+  if (tracker.has(val)) return 0;
+  tracker.add(val);
+  if (Array.isArray(val)) {
+    let total = 48;
+    for (let i = 0; i < val.length; i++) {
+      total += estimateValueBytes(val[i], depth + 1, tracker);
+    }
+    return total;
+  }
+  if (val instanceof Map) {
+    let total = 64;
+    for (const [k, v] of val.entries()) {
+      total +=
+        estimateValueBytes(k, depth + 1, tracker) +
+        estimateValueBytes(v, depth + 1, tracker);
+    }
+    return total;
+  }
+  if (val instanceof Set) {
+    let total = 48;
+    for (const v of val.values()) {
+      total += estimateValueBytes(v, depth + 1, tracker);
+    }
+    return total;
+  }
+  let total = 64;
+  for (const [k, v] of Object.entries(val)) {
+    if (k === '_bytes' || k === '_seq') continue;
+    total += 24 + k.length * 2 + estimateValueBytes(v, depth + 1, tracker);
+  }
+  return total;
+}
+
+function cacheDelete(cache, key) {
+  if (!cache.has(key)) return false;
+  const existing = cache.get(key);
+  const poolName = cachePoolByMap.get(cache);
+  if (poolName && Number.isFinite(existing?._bytes)) {
+    poolBytes[poolName] = Math.max(0, poolBytes[poolName] - existing._bytes);
+  }
+  return cache.delete(key);
+}
+
+function evictPoolEntry(poolName, cache, key) {
+  if (key === undefined) return false;
+  const existing = cache.get(key);
+  if (poolName && Number.isFinite(existing?._bytes)) {
+    poolBytes[poolName] = Math.max(0, poolBytes[poolName] - existing._bytes);
+  }
+  return cache.delete(key);
+}
+
+function enforceGlobalByteBudget(maxBytes = activeCacheMaxBytes) {
+  while (getTotalCacheBytes() > maxBytes) {
+    let oldestPoolName = '';
+    let oldestCache = null;
+    let oldestKey = undefined;
+    let oldestSeq = Infinity;
+    for (const [name, pool] of Object.entries(CACHE_POOLS)) {
+      if (pool.size === 0) continue;
+      const firstIter = pool.entries().next();
+      if (firstIter.done) continue;
+      const [candKey, candVal] = firstIter.value;
+      const seq = Number.isFinite(candVal?._seq) ? candVal._seq : 0;
+      if (seq < oldestSeq) {
+        oldestSeq = seq;
+        oldestPoolName = name;
+        oldestCache = pool;
+        oldestKey = candKey;
+      }
+    }
+    if (!oldestCache) break;
+    evictPoolEntry(oldestPoolName, oldestCache, oldestKey);
+  }
+}
+
+function lruGet(cache, key) {
+  if (!cache.has(key)) return undefined;
+  const val = cache.get(key);
+  cache.delete(key);
+  if (val && typeof val === 'object') {
+    val._seq = ++cacheAccessSeq;
+  }
+  cache.set(key, val);
+  return val;
+}
+
+function lruSet(cache, key, val, maxEntries = activeCacheMaxEntries) {
+  const poolName = cachePoolByMap.get(cache);
+  if (cache.has(key)) {
+    cacheDelete(cache, key);
+  }
+  const requestedEntries = Math.floor(Number(maxEntries) || 0);
+  const effectiveEntries = Math.max(0, Math.min(requestedEntries, activeCacheMaxEntries));
+  if (effectiveEntries <= 0 || activeCacheMaxBytes <= 0) {
+    return;
+  }
+  const entryBytes = Math.max(64, estimateValueBytes(val) + estimateValueBytes(key));
+  if (entryBytes > activeCacheMaxBytes) {
+    return;
+  }
+  if (val && typeof val === 'object') {
+    val._bytes = entryBytes;
+    val._seq = ++cacheAccessSeq;
+  }
+  cache.set(key, val);
+  if (poolName) {
+    poolBytes[poolName] += entryBytes;
+  }
+  while (cache.size > effectiveEntries) {
+    const oldestKey = cache.keys().next().value;
+    evictPoolEntry(poolName, cache, oldestKey);
+  }
+  enforceGlobalByteBudget(activeCacheMaxBytes);
+}
+
+export function configureTranscriptCache({ maxEntries, maxBytes } = {}) {
+  if (maxEntries !== undefined) {
+    const n = Number(maxEntries);
+    activeCacheMaxEntries = Number.isFinite(n) && n >= 0 ? Math.floor(n) : TRANSCRIPT_CACHE_MAX_ENTRIES;
+  }
+  if (maxBytes !== undefined) {
+    const b = Number(maxBytes);
+    activeCacheMaxBytes = Number.isFinite(b) && b >= 0 ? Math.floor(b) : resolveDefaultMaxBytes();
+  }
+  for (const [name, pool] of Object.entries(CACHE_POOLS)) {
+    while (pool.size > activeCacheMaxEntries) {
+      const oldestKey = pool.keys().next().value;
+      evictPoolEntry(name, pool, oldestKey);
+    }
+  }
+  enforceGlobalByteBudget(activeCacheMaxBytes);
+  return getTranscriptCacheStats();
+}
+
+export function resetTranscriptCaches({ resetLimits = true } = {}) {
+  timelineCache.clear();
+  activityCache.clear();
+  modelCache.clear();
+  usageCache.clear();
+  durationCache.clear();
+  fullTranscriptCache.clear();
+  poolBytes.timeline = 0;
+  poolBytes.activity = 0;
+  poolBytes.model = 0;
+  poolBytes.usage = 0;
+  poolBytes.duration = 0;
+  poolBytes.fullTranscript = 0;
+  cacheAccessSeq = 0;
+  if (resetLimits !== false) {
+    activeCacheMaxEntries = TRANSCRIPT_CACHE_MAX_ENTRIES;
+    activeCacheMaxBytes = resolveDefaultMaxBytes();
+  }
+}
+
+export function invalidateTranscriptActivity(conversationId) {
+  const cid = String(conversationId || '').trim();
+  if (!cid) return false;
+  const removedActivity = cacheDelete(activityCache, cid);
+  const removedTimeline = cacheDelete(timelineCache, cid);
+  return removedActivity || removedTimeline;
+}
+
+export function getTranscriptCacheStats() {
+  return {
+    capacity: activeCacheMaxEntries,
+    maxEntries: activeCacheMaxEntries,
+    maxBytes: activeCacheMaxBytes,
+    totalBytes: getTotalCacheBytes(),
+    bytesByPool: { ...poolBytes },
+    timeline: timelineCache.size,
+    activity: activityCache.size,
+    model: modelCache.size,
+    usage: usageCache.size,
+    duration: durationCache.size,
+    fullTranscript: fullTranscriptCache.size,
+  };
+}
 
 function fileStamp(filePath) {
   try {
@@ -48,48 +283,78 @@ function isStepTruncated(step) {
   return false;
 }
 
-function readFullTranscriptIndex(fullPath) {
+function isDisplayableTruncatedStep(step) {
+  if (!isStepTruncated(step)) return false;
+  // GENERIC tool outputs are preview-capped in UI (900 chars) and metadata headers sit at line 1-2,
+  // so only non-GENERIC displayable steps ever need transcript_full.jsonl recovery.
+  return step.type !== 'GENERIC';
+}
+
+function readFullTranscriptIndex(fullPath, { onlyNonGeneric = false } = {}) {
   if (!fullPath || !existsSync(fullPath)) return null;
   const stamp = fileStamp(fullPath);
   if (!stamp) return null;
 
-  const cached = fullTranscriptCache.get(fullPath);
-  if (cached && cached.stamp === stamp) return cached;
+  const cached = lruGet(fullTranscriptCache, fullPath);
+  if (cached && cached.stamp === stamp && (!cached.onlyNonGeneric || onlyNonGeneric)) {
+    return cached;
+  }
 
   try {
-    const rawLines = readFileSync(fullPath, 'utf8').split(/\r?\n/).filter(Boolean);
+    const rawText = readFileSync(fullPath, 'utf8');
     const byStepIndex = new Map();
-    const byLine = [];
-    for (let i = 0; i < rawLines.length; i++) {
+    const byLine = new Map();
+    let lineIdx = 0;
+    let pos = 0;
+    const len = rawText.length;
+    while (pos < len) {
+      let nl = rawText.indexOf('\n', pos);
+      if (nl === -1) nl = len;
+      let line = rawText.slice(pos, nl);
+      pos = nl + 1;
+      if (line.endsWith('\r')) line = line.slice(0, -1);
+      if (!line) continue;
+      const currentLineIdx = lineIdx++;
       try {
-        const parsed = JSON.parse(rawLines[i]);
-        byLine.push(parsed);
-        if (Number.isInteger(parsed?.step_index)) {
+        const parsed = JSON.parse(line);
+        if (!parsed || typeof parsed !== 'object') continue;
+        if (onlyNonGeneric && parsed.type === 'GENERIC') {
+          continue;
+        }
+        if (Number.isInteger(parsed.step_index)) {
           byStepIndex.set(parsed.step_index, parsed);
         }
+        byLine.set(currentLineIdx, parsed);
       } catch {
-        byLine.push(null);
+        // Ignore malformed lines while keeping lineIdx aligned with filter(Boolean) lines
       }
     }
-    const entry = { stamp, byStepIndex, byLine };
-    fullTranscriptCache.set(fullPath, entry);
-    if (fullTranscriptCache.size > 16) {
-      fullTranscriptCache.delete(fullTranscriptCache.keys().next().value);
-    }
+    const entry = { stamp, onlyNonGeneric, byStepIndex, byLine };
+    lruSet(fullTranscriptCache, fullPath, entry, activeCacheMaxEntries);
     return entry;
   } catch {
     return null;
   }
 }
 
-function loadTranscriptSteps({ conversationId = '', overrideTranscriptPath = '', tailBytes = 0 } = {}) {
+export function loadTranscriptSteps({
+  conversationId = '',
+  overrideTranscriptPath = '',
+  tailBytes = 0,
+  resolveFull = true,
+  allowFullFallback = undefined,
+  includeFull = undefined,
+  fullOnlyNonGeneric = false,
+} = {}) {
   const path =
     overrideTranscriptPath && existsSync(overrideTranscriptPath)
       ? overrideTranscriptPath
       : getTranscriptPath(conversationId);
-  const stamp = combinedFileStamp(path);
+  const shouldResolveFull =
+    resolveFull !== false && allowFullFallback !== false && includeFull !== false;
+  const stamp = shouldResolveFull ? combinedFileStamp(path) : fileStamp(path);
   if (!stamp) {
-    return { stamp: '', steps: [] };
+    return { stamp: '', steps: [], fullLoaded: false };
   }
 
   let rawText = '';
@@ -112,7 +377,7 @@ function loadTranscriptSteps({ conversationId = '', overrideTranscriptPath = '',
       isFullRead = true;
     }
   } catch {
-    return { stamp: '', steps: [] };
+    return { stamp: '', steps: [], fullLoaded: false };
   }
 
   let steps = rawText
@@ -126,23 +391,34 @@ function loadTranscriptSteps({ conversationId = '', overrideTranscriptPath = '',
       }
     });
 
-  if (steps.length > 0 && steps.some(isStepTruncated)) {
-    const fullIndex = readFullTranscriptIndex(getFullTranscriptPath(path));
+  let fullLoaded = false;
+  const needsFullCheck = fullOnlyNonGeneric ? isDisplayableTruncatedStep : isStepTruncated;
+  if (shouldResolveFull && steps.length > 0 && steps.some(needsFullCheck)) {
+    const fullIndex = readFullTranscriptIndex(getFullTranscriptPath(path), {
+      onlyNonGeneric: fullOnlyNonGeneric,
+    });
     if (fullIndex) {
+      fullLoaded = true;
       steps = steps.map((step, idx) => {
-        if (!isStepTruncated(step)) return step;
+        if (!needsFullCheck(step)) return step;
         if (Number.isInteger(step?.step_index) && fullIndex.byStepIndex.has(step.step_index)) {
           return fullIndex.byStepIndex.get(step.step_index);
         }
-        if (isFullRead && idx < fullIndex.byLine.length && fullIndex.byLine[idx]) {
-          return fullIndex.byLine[idx];
+        if (isFullRead) {
+          const lineMatch =
+            fullIndex.byLine instanceof Map
+              ? fullIndex.byLine.get(idx)
+              : idx < fullIndex.byLine.length
+                ? fullIndex.byLine[idx]
+                : null;
+          if (lineMatch) return lineMatch;
         }
         return step;
       });
     }
   }
 
-  return { stamp, steps };
+  return { stamp, steps, fullLoaded };
 }
 
 function unquoteArg(val) {
@@ -177,6 +453,36 @@ function lowerFirst(s) {
     return str[0].toLowerCase() + str.slice(1);
   }
   return str;
+}
+
+/**
+ * Formats a running command header while avoiding duplicated "Running run ..." verbs.
+ */
+function formatRunningCmdHeader(target) {
+  const raw = String(target || '').trim();
+  if (!raw) return 'Running command';
+  const deduped = raw.replace(/^(?:running|run)\s+/i, '').trim() || raw;
+  return `Running ${lowerFirst(deduped)}`;
+}
+
+/**
+ * Resolves a trace's activeHeader from currently running tool entries,
+ * falling back to trace.lastFocus when all tools have completed.
+ */
+function resolveTraceActiveHeader(trace) {
+  const entries = Array.isArray(trace?.entries)
+    ? trace.entries
+    : Array.isArray(trace?.calls)
+      ? trace.calls
+      : [];
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (!entry || !entry.running) continue;
+    return entry.category === 'cmd'
+      ? formatRunningCmdHeader(entry.rawTarget || entry.target)
+      : trace.lastFocus || entry.target || '';
+  }
+  return trace?.lastFocus || '';
 }
 
 function summarizeToolCall(call) {
@@ -283,7 +589,7 @@ function cleanUserContent(raw) {
   // Extract <USER_REQUEST> if present
   const reqMatch = s.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/);
   if (reqMatch) {
-    return reqMatch[1].trim();
+    return stripSkillTriggerBlocks(reqMatch[1]);
   }
 
   // Extract agentapi [Message] content=... if present
@@ -291,7 +597,7 @@ function cleanUserContent(raw) {
   if (msgIdx !== -1 && s.includes('content=')) {
     let body = s.slice(s.indexOf('content=', msgIdx) + 'content='.length);
     body = body.replace(/<\/SYSTEM_MESSAGE>[\s\S]*$/i, '').trim();
-    if (body) return body;
+    if (body) return stripSkillTriggerBlocks(body);
   }
 
   // Strip system wrappers if raw text
@@ -300,7 +606,7 @@ function cleanUserContent(raw) {
     .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/g, '')
     .replace(/The following is a <SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/g, '')
     .trim();
-  return s;
+  return stripSkillTriggerBlocks(s);
 }
 
 function parseBackgroundTaskMessage(rawContent, cleaned, taskSummaryById) {
@@ -337,18 +643,20 @@ function parseBackgroundTaskMessage(rawContent, cleaned, taskSummaryById) {
   };
 }
 
-function splitWorkerAssignment(text) {
-  if (!text.startsWith('# Worker Thread Assignment:')) return null;
-  const taskHeader = '## Task Instructions';
-  const completionHeader = '## Completion & Handback Protocol';
-  const taskIdx = text.indexOf(taskHeader);
-  if (taskIdx === -1) return null;
+const WORKER_ASSIGNMENT_TITLE_RE = /^#\s*(?:Worker Thread Assignment|子线程任务分配)\s*[:：]/;
+const TASK_INSTRUCTIONS_HEADER_RE = /^##\s*(?:Task Instructions|任务指令)\s*$/m;
+const COMPLETION_PROTOCOL_HEADER_RE = /^##\s*(?:Completion & Handback Protocol|完成与汇报规范)\s*$/m;
 
-  const beforeTask = text.slice(0, taskIdx).trim();
-  let taskBody = text.slice(taskIdx + taskHeader.length);
-  const compIdx = taskBody.indexOf(completionHeader);
-  if (compIdx !== -1) {
-    taskBody = taskBody.slice(0, compIdx);
+export function splitWorkerAssignment(text) {
+  if (!WORKER_ASSIGNMENT_TITLE_RE.test(text)) return null;
+  const taskMatch = TASK_INSTRUCTIONS_HEADER_RE.exec(text);
+  if (!taskMatch) return null;
+
+  const beforeTask = text.slice(0, taskMatch.index).trim();
+  let taskBody = text.slice(taskMatch.index + taskMatch[0].length);
+  const compMatch = COMPLETION_PROTOCOL_HEADER_RE.exec(taskBody);
+  if (compMatch) {
+    taskBody = taskBody.slice(0, compMatch.index);
   }
   return {
     taskText: taskBody.trim(),
@@ -385,36 +693,108 @@ function computeSpanSeconds(startIso, endIso, minSec = 1, maxSec = 86400) {
   return Math.min(maxSec, Math.max(minSec, diff));
 }
 
-function isDaemonToolCall(call) {
-  if (!call || typeof call !== 'object' || !call.args || typeof call.args !== 'object') {
-    return false;
-  }
-  const raw = call.args.IsDaemon !== undefined ? call.args.IsDaemon : call.args.isDaemon;
-  if (raw === true) return true;
-  if (raw === false || raw === undefined || raw === null) return false;
-  return String(unquoteArg(raw)).trim().toLowerCase() === 'true';
-}
+export const FINAL_SUMMARY_HEADING_RE =
+  /#{2,4}\s*(?:Thread Summary|线程总结|線程總結|任务总结|任務總結|核心结论|排查结论|总结|總結)/i;
+const NON_BG_TASK_TOOL_RE =
+  /^(?:read_file|view_file|edit_file|write_file|replace_file_content|multi_replace_file_content|grep_search|find_by_name|list_dir|view_file_outline|view_code_item|manage_task|update_focus|update_steps|enter_plan_mode|exit_plan_mode|ask_question)$/i;
+const ACTIVITY_PENDING_BG_TTL_MS = 5000;
 
 function isServerRestartTaskNotice(text) {
-  return /background tasks have been stopped due to server restart/i.test(String(text || ''));
+  return /background tasks (?:have been|were) stopped due to (?:a )?server restart/i.test(String(text || ''));
 }
 
-export function scanPendingBackgroundTasks(steps, maxAgeMs = 45 * 60 * 1000) {
+function isTruthyFlag(val) {
+  return val === true || String(val || '').trim().toLowerCase() === 'true';
+}
+
+function extractBackgroundTaskLaunch(step, call = null, conversationId = '') {
+  if (!step || step.type !== 'GENERIC' || typeof step.content !== 'string') return '';
+
+  // Real Antigravity background task launch steps stay in status === 'RUNNING' and never contain
+  // synchronous completion markers (`Completed At:`, `Command exited with code`, `Showing lines`).
+  if (typeof step.status === 'string' && step.status && step.status !== 'RUNNING') {
+    return '';
+  }
+  if (/^(?:Completed At:|Command exited with code\b|Showing lines \d+)/m.test(step.content)) {
+    return '';
+  }
+
+  if (call && typeof call === 'object') {
+    const toolName = String(call.name || '').trim();
+    if (toolName && NON_BG_TASK_TOOL_RE.test(toolName)) {
+      return '';
+    }
+    const rawArgs = call.args || {};
+    if (
+      (toolName === 'run_command' || toolName === 'schedule') &&
+      isTruthyFlag(unquoteArg(rawArgs.IsDaemon))
+    ) {
+      return '';
+    }
+  }
+
+  const m = step.content.match(/^Tool is running as a background task with task id:\s*([^\s\r\n]+)/im);
+  if (!m) return '';
+  const taskId = m[1].trim();
+  if (!taskId || /[\\"'*?()[\]{}<>]/.test(taskId)) return '';
+
+  // Reject quoted background task IDs belonging to a different conversation (e.g. inspecting another thread's transcript)
+  if (conversationId) {
+    const convTaskMatch = taskId.match(/^([a-zA-Z0-9_-]{8,128})\/task-\d+$/i);
+    if (convTaskMatch && convTaskMatch[1] !== conversationId) {
+      return '';
+    }
+  }
+
+  return taskId;
+}
+
+function extractManageTaskTerminatedIds(step, call = null) {
+  const ids = [];
+  if (!step || step.type !== 'GENERIC' || typeof step.content !== 'string') return ids;
+
+  const isManageTaskStep =
+    call?.name === 'manage_task' ||
+    (!call &&
+      !/^(?:Showing lines \d+|Command output:)/m.test(step.content) &&
+      /^(?:Task:|Task\s+"|Encountered error in step execution:\s*cannot kill task\s+")/m.test(
+        step.content,
+      ));
+  if (!isManageTaskStep) return ids;
+
+  const notRunningMatch = step.content.match(
+    /cannot kill task\s+"([^"]+)":\s*task is not running/i,
+  );
+  if (notRunningMatch?.[1]) ids.push(notRunningMatch[1].trim());
+
+  const cancelledMatch = step.content.match(/^Task\s+"([^"]+)"\s+cancelled\.?/im);
+  if (cancelledMatch?.[1]) ids.push(cancelledMatch[1].trim());
+
+  const taskLine = step.content.match(/^Task:\s*([^\s\r\n]+)/m);
+  const statusLine = step.content.match(
+    /^Status:\s*(DONE|COMPLETED|ERROR|FAILED|CANCELLED|KILLED|STOPPED|FINISHED)\b/im,
+  );
+  if (taskLine?.[1] && statusLine) {
+    ids.push(taskLine[1].trim());
+  }
+
+  return ids;
+}
+
+export function scanPendingBackgroundTasks(
+  steps,
+  maxAgeMs = 45 * 60 * 1000,
+  {
+    conversationId = '',
+    clearOnFinalSummary = false,
+    canceledAt = '',
+    bgTasksKilledAt = '',
+  } = {},
+) {
   if (!Array.isArray(steps) || steps.length === 0) return [];
 
   const pendingMap = new Map(); // taskId -> { taskId, startedAt, summary }
-  const daemonTaskIds = new Set();
   const seenGenericStepIndices = new Set();
-
-  const isKnownDaemonTask = (targetId) => {
-    const id = String(targetId || '').trim();
-    if (!id) return false;
-    if (daemonTaskIds.has(id)) return true;
-    for (const d of daemonTaskIds) {
-      if (d.endsWith(`/${id}`) || id.endsWith(`/${d}`)) return true;
-    }
-    return false;
-  };
 
   const removeMatchingTask = (targetId) => {
     const id = String(targetId || '').trim();
@@ -433,7 +813,17 @@ export function scanPendingBackgroundTasks(steps, maxAgeMs = 45 * 60 * 1000) {
 
     if (step.type === 'PLANNER_RESPONSE') {
       const calls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
-      if (calls.length === 0) continue;
+      if (calls.length === 0) {
+        if (
+          clearOnFinalSummary &&
+          pendingMap.size > 0 &&
+          typeof step.content === 'string' &&
+          FINAL_SUMMARY_HEADING_RE.test(step.content)
+        ) {
+          pendingMap.clear();
+        }
+        continue;
+      }
 
       const genericResults = [];
       let gIdx = i + 1;
@@ -461,27 +851,18 @@ export function scanPendingBackgroundTasks(steps, maxAgeMs = 45 * 60 * 1000) {
           if (Number.isInteger(nextStep.step_index)) {
             seenGenericStepIndices.add(nextStep.step_index);
           }
-          if (typeof nextStep.content === 'string') {
-            const bgMatch = nextStep.content.match(
-              /Tool is running as a background task with task id:\s*([^\r\n]+)/i,
-            );
-            if (bgMatch) {
-              const taskId = bgMatch[1].trim();
-              if (taskId) {
-                if (isDaemonToolCall(call)) {
-                  daemonTaskIds.add(taskId);
-                  removeMatchingTask(taskId);
-                } else {
-                  const info = summarizeToolCall(call);
-                  const summary = !info.skip && info.target ? String(info.target) : '';
-                  pendingMap.set(taskId, {
-                    taskId,
-                    startedAt: nextStep.created_at || step.created_at || '',
-                    summary,
-                  });
-                }
-              }
-            }
+          for (const doneId of extractManageTaskTerminatedIds(nextStep, call)) {
+            removeMatchingTask(doneId);
+          }
+          const taskId = extractBackgroundTaskLaunch(nextStep, call, conversationId);
+          if (taskId) {
+            const info = summarizeToolCall(call);
+            const summary = !info.skip && info.target ? String(info.target) : '';
+            pendingMap.set(taskId, {
+              taskId,
+              startedAt: nextStep.created_at || step.created_at || '',
+              summary,
+            });
           }
         }
       }
@@ -492,18 +873,16 @@ export function scanPendingBackgroundTasks(steps, maxAgeMs = 45 * 60 * 1000) {
       if (Number.isInteger(step.step_index) && seenGenericStepIndices.has(step.step_index)) {
         continue;
       }
-      const bgMatch = step.content.match(
-        /Tool is running as a background task with task id:\s*([^\r\n]+)/i,
-      );
-      if (bgMatch) {
-        const taskId = bgMatch[1].trim();
-        if (taskId && !isKnownDaemonTask(taskId) && !pendingMap.has(taskId)) {
-          pendingMap.set(taskId, {
-            taskId,
-            startedAt: step.created_at || '',
-            summary: '',
-          });
-        }
+      for (const doneId of extractManageTaskTerminatedIds(step, null)) {
+        removeMatchingTask(doneId);
+      }
+      const taskId = extractBackgroundTaskLaunch(step, null, conversationId);
+      if (taskId && !pendingMap.has(taskId)) {
+        pendingMap.set(taskId, {
+          taskId,
+          startedAt: step.created_at || '',
+          summary: '',
+        });
       }
       continue;
     }
@@ -533,10 +912,27 @@ export function scanPendingBackgroundTasks(steps, maxAgeMs = 45 * 60 * 1000) {
     }
   }
 
+  const cleanBgKilledAt = String(bgTasksKilledAt || '').trim();
+  const cleanCanceledAt = String(canceledAt || '').trim();
+  const cutoffIso =
+    cleanBgKilledAt && cleanCanceledAt
+      ? cleanBgKilledAt > cleanCanceledAt
+        ? cleanBgKilledAt
+        : cleanCanceledAt
+      : cleanBgKilledAt || cleanCanceledAt;
+  const cutoffMs = cutoffIso ? Date.parse(cutoffIso) : NaN;
+
   const nowMs = Date.now();
   const active = [];
   for (const entry of pendingMap.values()) {
     const startedMs = Date.parse(entry.startedAt || '');
+    if (cutoffIso) {
+      if (Number.isFinite(startedMs) && Number.isFinite(cutoffMs)) {
+        if (startedMs <= cutoffMs) continue;
+      } else if (!entry.startedAt) {
+        continue;
+      }
+    }
     if (Number.isFinite(startedMs) && maxAgeMs > 0 && nowMs - startedMs > maxAgeMs) {
       continue;
     }
@@ -545,22 +941,34 @@ export function scanPendingBackgroundTasks(steps, maxAgeMs = 45 * 60 * 1000) {
   return active;
 }
 
-export function parseThreadTranscript(conversationId, pendingUserMessages = []) {
+export function parseThreadTranscript(
+  conversationId,
+  pendingUserMessages = [],
+  { bgTasksKilledAt = '' } = {},
+) {
   const path = getTranscriptPath(conversationId);
   const stamp = path ? combinedFileStamp(path) : '';
+  const cleanBgKilledAt = String(bgTasksKilledAt || '').trim();
+  const killedMs = cleanBgKilledAt ? Date.parse(cleanBgKilledAt) : NaN;
+  const baseCacheStamp = stamp && cleanBgKilledAt ? `${stamp}|bk:${cleanBgKilledAt}` : stamp;
 
   let baseItems = [];
   let activeActivity = '';
   let stepCount = 0;
 
   if (stamp) {
-    const cached = timelineCache.get(conversationId);
-    if (cached && cached.stamp === stamp) {
+    const cached = lruGet(timelineCache, conversationId);
+    if (cached && cached.stamp === baseCacheStamp) {
       baseItems = cached.parsed.items;
       activeActivity = cached.parsed.activeActivity;
       stepCount = cached.parsed.stepCount;
     } else {
-      const { steps: lines } = loadTranscriptSteps({ conversationId, tailBytes: 0 });
+      const { steps: lines } = loadTranscriptSteps({
+        conversationId,
+        tailBytes: 0,
+        resolveFull: true,
+        fullOnlyNonGeneric: true,
+      });
       stepCount = lines.length;
       const items = [];
       const taskSummaryById = new Map();
@@ -588,7 +996,6 @@ export function parseThreadTranscript(conversationId, pendingUserMessages = []) 
             activeHeader: '',
             lastFocus: '',
             entries: [],
-            calls: [],
             thinking: '',
             firstPostTaskNote: null,
             lastProgressNote: null,
@@ -628,11 +1035,9 @@ export function parseThreadTranscript(conversationId, pendingUserMessages = []) 
           });
         }
 
-        if (trace.entries.length > 0 || trace.calls.length > 0 || trace.thinking) {
+        if (trace.entries.length > 0 || trace.thinking) {
           trace.durationSec = computeSpanSeconds(trace.startedAt, trace.endedAt, 1, 86400);
-          if (!trace.activeHeader) {
-            trace.activeHeader = trace.lastFocus || '';
-          }
+          trace.activeHeader = resolveTraceActiveHeader(trace);
           delete trace.firstPostTaskNote;
           delete trace.lastProgressNote;
           items.push(trace);
@@ -663,6 +1068,20 @@ export function parseThreadTranscript(conversationId, pendingUserMessages = []) 
         if (!step || typeof step !== 'object') continue;
         const createdAt = step.created_at || '';
 
+        if (step.type === 'SYSTEM_MESSAGE' && isServerRestartTaskNotice(step.content || '')) {
+          if (pendingBgTaskIds.size > 0) {
+            for (const tid of pendingBgTaskIds) {
+              const launchedEntry = toolEntryByBgTaskId.get(tid);
+              if (launchedEntry) {
+                launchedEntry.running = false;
+                launchedEntry.done = true;
+              }
+            }
+            pendingBgTaskIds.clear();
+          }
+          continue;
+        }
+
         if (
           step.type === 'USER_INPUT' ||
           (step.type === 'SYSTEM_MESSAGE' && String(step.content || '').includes('[Message]'))
@@ -672,6 +1091,7 @@ export function parseThreadTranscript(conversationId, pendingUserMessages = []) 
           if (
             !cleaned ||
             cleaned.startsWith('[Project Coordinator Standing Protocol') ||
+            cleaned.startsWith('[APT Update]') ||
             cleaned.startsWith('[Project Threads Update]')
           ) {
             continue;
@@ -679,7 +1099,7 @@ export function parseThreadTranscript(conversationId, pendingUserMessages = []) 
 
           if (cleaned.startsWith('[THREAD_COMPLETION_SYNC]')) {
             finalizeUserTurn(false);
-            const tidMatch = cleaned.match(/`(thr-[a-z0-9_-]+)`/i);
+            const tidMatch = cleaned.match(/`((?:thr|pt)-[a-z0-9_-]+|#\d+)`/i);
             const titleMatch = cleaned.match(/\*\*(?:Task Title|任务标题)\*\*:\s*([^\r\n]+)/i);
             const bannerTitle =
               tidMatch && titleMatch
@@ -703,19 +1123,8 @@ export function parseThreadTranscript(conversationId, pendingUserMessages = []) 
             continue;
           }
 
-          // Check if this SYSTEM_MESSAGE [Message] is a server-restart task stop notice or async background task notification
+          // Check if this SYSTEM_MESSAGE [Message] is an async background task completion/notification
           if (step.type === 'SYSTEM_MESSAGE') {
-            if (isServerRestartTaskNotice(step.content || '') || isServerRestartTaskNotice(cleaned)) {
-              for (const taskId of pendingBgTaskIds) {
-                const launchedEntry = toolEntryByBgTaskId.get(taskId);
-                if (launchedEntry) {
-                  launchedEntry.running = false;
-                  launchedEntry.done = true;
-                }
-              }
-              pendingBgTaskIds.clear();
-              continue;
-            }
             const bgTask = parseBackgroundTaskMessage(step.content || '', cleaned, taskSummaryById);
             if (bgTask) {
               if (lastStandaloneAssistantInTurn) {
@@ -867,26 +1276,48 @@ export function parseThreadTranscript(conversationId, pendingUserMessages = []) 
                 continue;
               }
 
-              const isDaemon = isDaemonToolCall(calls[c]);
-              let bgTaskId = '';
-              if (nextStep && typeof nextStep.content === 'string') {
-                const bgMatch = nextStep.content.match(
-                  /Tool is running as a background task with task id:\s*([^\r\n]+)/i,
-                );
-                if (bgMatch) {
-                  bgTaskId = bgMatch[1].trim();
-                  if (bgTaskId && info.target) {
+              if (calls[c]?.name === 'manage_task') {
+                const action = String(unquoteArg(calls[c]?.args?.Action || '')).trim().toLowerCase();
+                const killedId = String(unquoteArg(calls[c]?.args?.TaskId || '')).trim();
+                const clearIds = [...extractManageTaskTerminatedIds(nextStep, calls[c])];
+                if (action === 'kill' && killedId) clearIds.push(killedId);
+                for (const cid of clearIds) {
+                  for (const existing of [...pendingBgTaskIds]) {
+                    if (existing === cid || existing.endsWith(`/${cid}`) || cid.endsWith(`/${existing}`)) {
+                      pendingBgTaskIds.delete(existing);
+                      const launchedEntry = toolEntryByBgTaskId.get(existing);
+                      if (launchedEntry) {
+                        launchedEntry.running = false;
+                        launchedEntry.done = true;
+                      }
+                    }
+                  }
+                }
+              }
+
+              const bgTaskId = extractBackgroundTaskLaunch(nextStep, calls[c], conversationId);
+              let bgKilledByWatermark = false;
+              if (bgTaskId) {
+                const launchIso = nextStep?.created_at || createdAt || '';
+                const launchMs = Date.parse(launchIso);
+                if (cleanBgKilledAt) {
+                  if (Number.isFinite(launchMs) && Number.isFinite(killedMs)) {
+                    bgKilledByWatermark = launchMs <= killedMs;
+                  } else if (!launchIso) {
+                    bgKilledByWatermark = true;
+                  }
+                }
+                if (!bgKilledByWatermark) {
+                  if (info.target) {
                     taskSummaryById.set(bgTaskId, info.target);
                   }
-                  if (bgTaskId && !isDaemon) {
-                    pendingBgTaskIds.add(bgTaskId);
-                  }
+                  pendingBgTaskIds.add(bgTaskId);
                 }
               }
 
               const outputPreview = nextStep ? cleanToolOutput(nextStep.content) : '';
               const isRunning = bgTaskId
-                ? !isDaemon
+                ? !bgKilledByWatermark
                 : !nextStep
                   ? isAtTranscriptTail
                   : nextStep.status === 'RUNNING' && isAtTranscriptTail;
@@ -910,13 +1341,9 @@ export function parseThreadTranscript(conversationId, pendingUserMessages = []) 
                 toolEntryByBgTaskId.set(bgTaskId, toolEntry);
               }
               trace.entries.push(toolEntry);
-              trace.calls.push(toolEntry);
 
-              trace.activeHeader =
-                info.category === 'cmd'
-                  ? `Running ${lowerFirst(info.target)}`
-                  : trace.lastFocus || info.target;
-              activeActivity = info.label;
+              trace.activeHeader = resolveTraceActiveHeader(trace);
+              activeActivity = isRunning ? info.label : trace.lastFocus || info.label;
             }
 
             prevStepIso = trace.endedAt || createdAt || prevStepIso;
@@ -938,6 +1365,16 @@ export function parseThreadTranscript(conversationId, pendingUserMessages = []) 
             }
             flushTrace('assistant');
             if (content) {
+              if (FINAL_SUMMARY_HEADING_RE.test(content) && pendingBgTaskIds.size > 0) {
+                for (const tid of pendingBgTaskIds) {
+                  const launchedEntry = toolEntryByBgTaskId.get(tid);
+                  if (launchedEntry) {
+                    launchedEntry.running = false;
+                    launchedEntry.done = true;
+                  }
+                }
+                pendingBgTaskIds.clear();
+              }
               const hasPendingBgTask = pendingBgTaskIds.size > 0;
               const assistantItem = {
                 id: `step-${step.step_index}`,
@@ -987,10 +1424,12 @@ export function parseThreadTranscript(conversationId, pendingUserMessages = []) 
       finalizeUserTurn(true);
 
       const parsed = { items, activeActivity, stepCount };
-      timelineCache.set(conversationId, { stamp, parsed });
-      if (timelineCache.size > 40) {
-        timelineCache.delete(timelineCache.keys().next().value);
-      }
+      lruSet(
+        timelineCache,
+        conversationId,
+        { stamp: baseCacheStamp, parsed },
+        TRANSCRIPT_CACHE_MAX_ENTRIES,
+      );
       baseItems = items;
     }
   }
@@ -1023,18 +1462,10 @@ export function parseThreadTranscript(conversationId, pendingUserMessages = []) 
   };
 }
 
-const SUMMARY_SECTION_HEADING_RE =
-  /(?:^|\n)(#{2,4}\s*(?:Thread Summary|线程总结|核心结论|排查结论|总结)[^\n]*)/gi;
-
-export const DEFAULT_COORDINATOR_REPORT_MAX_CHARS = 6500;
-
-const REPORT_FOLD_MARKER =
-  '\n\n...(中间细节已折叠，如需核查完整末轮报告请调用 `get_thread_detail(threadId, includeFullReport: true)`，勿直接读取原始 `transcript_full.jsonl`；亦可在右侧侧边栏查看)...\n\n';
-
 export function buildCardSummary(fullText) {
   const clean = String(fullText || '').trim();
   if (!clean) return '';
-  const summaryMatch = clean.match(/#{2,4}\s*(?:Thread Summary|线程总结|核心结论|排查结论|总结)[^\n]*\n+([\s\S]+)/i);
+  const summaryMatch = clean.match(new RegExp(`${FINAL_SUMMARY_HEADING_RE.source}[^\\n]*\\n+([\\s\\S]+)`, 'i'));
   const body = summaryMatch ? summaryMatch[1].trim() : clean;
   return body
     .replace(/```[\s\S]*?```/g, '[代码/SQL片段]')
@@ -1044,13 +1475,17 @@ export function buildCardSummary(fullText) {
     .slice(0, 320);
 }
 
+export const DEFAULT_COORDINATOR_REPORT_MAX_CHARS = 6500;
+const REPORT_FOLD_MARKER =
+  '\n\n...(中间细节已折叠，如需核查完整末轮报告请调用 `get_thread_detail(threadId, includeFullReport: true)`，勿直接读取原始 `transcript_full.jsonl`；亦可在右侧侧边栏展开查看)...\n\n';
+const SUMMARY_SECTION_HEADING_RE = /(?:^|\n)#{2,4}\s*(?:Thread Summary|线程总结|線程總結|任务总结|任務總結|核心结论|排查结论|总结|總結)[^\n]*/gi;
+
 export function buildCoordinatorReport(fullText, maxChars = DEFAULT_COORDINATOR_REPORT_MAX_CHARS) {
   const clean = String(fullText || '').trim();
   if (!clean) return '';
   const limit = Math.max(800, Number(maxChars) || DEFAULT_COORDINATOR_REPORT_MAX_CHARS);
   if (clean.length <= limit) return clean;
 
-  // Prefer keeping the closing `### Thread Summary` (or localized summary heading) section intact
   let lastSummaryStart = -1;
   SUMMARY_SECTION_HEADING_RE.lastIndex = 0;
   let match;
@@ -1066,7 +1501,6 @@ export function buildCoordinatorReport(fullText, maxChars = DEFAULT_COORDINATOR_
       if (availableForBefore >= 400) {
         return `${beforeSummary.slice(0, availableForBefore).trim()}${REPORT_FOLD_MARKER}${summaryBlock}`;
       }
-      // Extremely large summary section: keep opening context + preserve as much of summary heading/head/tail as fits
       const beforeCap = Math.min(beforeSummary.length, Math.max(300, Math.floor(limit * 0.2)));
       const summaryBudget = Math.max(300, limit - REPORT_FOLD_MARKER.length - beforeCap);
       let keptSummary = summaryBlock;
@@ -1086,7 +1520,14 @@ export function buildCoordinatorReport(fullText, maxChars = DEFAULT_COORDINATOR_
   return `${clean.slice(0, headLen).trim()}${REPORT_FOLD_MARKER}${clean.slice(-tailLen).trim()}`;
 }
 
-function findLatestStandaloneAssistant(steps) {
+export function extractLatestAssistantText(conversationId, overrideTranscriptPath = '') {
+  const { steps } = loadTranscriptSteps({
+    conversationId,
+    overrideTranscriptPath,
+    tailBytes: 160 * 1024,
+    resolveFull: true,
+    fullOnlyNonGeneric: true,
+  });
   for (let i = steps.length - 1; i >= 0; i--) {
     const entry = steps[i];
     if (entry?.type === 'PLANNER_RESPONSE') {
@@ -1105,35 +1546,6 @@ function findLatestStandaloneAssistant(steps) {
       }
     }
   }
-  return null;
-}
-
-export function extractLatestAssistantText(conversationId, overrideTranscriptPath = '') {
-  const { steps } = loadTranscriptSteps({
-    conversationId,
-    overrideTranscriptPath,
-    tailBytes: 160 * 1024,
-  });
-  let found = findLatestStandaloneAssistant(steps);
-  if (!found) {
-    const path =
-      overrideTranscriptPath && existsSync(overrideTranscriptPath)
-        ? overrideTranscriptPath
-        : getTranscriptPath(conversationId);
-    try {
-      if (path && statSync(path).size > 160 * 1024) {
-        const full = loadTranscriptSteps({
-          conversationId,
-          overrideTranscriptPath,
-          tailBytes: 0,
-        });
-        found = findLatestStandaloneAssistant(full.steps);
-      }
-    } catch {
-      // Ignore stat/read errors
-    }
-  }
-  if (found) return found;
   return {
     stepIndex: -1,
     cardSummary: '',
@@ -1144,33 +1556,81 @@ export function extractLatestAssistantText(conversationId, overrideTranscriptPat
   };
 }
 
-export function extractThreadCompletion(conversationId, overrideTranscriptPath = '') {
+function findLatestUserTurnAndMaxStep(steps) {
+  let latestUserStepIndex = -1;
+  let latestUserStepAt = '';
+  let maxStepIndex = -1;
+  if (!Array.isArray(steps) || steps.length === 0) {
+    return { latestUserStepIndex, latestUserStepAt, maxStepIndex };
+  }
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const entry = steps[i];
+    if (!entry || typeof entry !== 'object') continue;
+    if (Number.isInteger(entry.step_index) && entry.step_index > maxStepIndex) {
+      maxStepIndex = entry.step_index;
+    }
+    if (latestUserStepIndex === -1 && !latestUserStepAt && isUserTurnBoundaryStep(entry)) {
+      latestUserStepIndex = Number.isInteger(entry.step_index) ? entry.step_index : -1;
+      latestUserStepAt = String(entry.created_at || entry.timestamp || '').trim();
+    }
+  }
+  return { latestUserStepIndex, latestUserStepAt, maxStepIndex };
+}
+
+export function extractThreadCompletion(
+  conversationId,
+  overrideTranscriptPath = '',
+  { canceledAt = '', bgTasksKilledAt = '' } = {},
+) {
   const { steps } = loadTranscriptSteps({
     conversationId,
     overrideTranscriptPath,
     tailBytes: 160 * 1024,
+    resolveFull: true,
+    fullOnlyNonGeneric: true,
   });
-  const pendingTasks = scanPendingBackgroundTasks(steps);
+  const { latestUserStepIndex, latestUserStepAt, maxStepIndex } = findLatestUserTurnAndMaxStep(steps);
+  const pendingTasks = scanPendingBackgroundTasks(steps, 45 * 60 * 1000, {
+    conversationId,
+    clearOnFinalSummary: true,
+    canceledAt,
+    bgTasksKilledAt,
+  });
   if (pendingTasks.length > 0) {
     return {
       stepIndex: -1,
       cardSummary: '',
       fullReport: '',
-      rawFullText: '',
-      rawFullTextLength: 0,
-      reportTruncated: false,
       waitingOnBackgroundTask: true,
       pendingTaskIds: pendingTasks.map((x) => x.taskId),
+      latestUserStepIndex,
+      latestUserStepAt,
+      maxStepIndex,
     };
   }
 
-  const found = findLatestStandaloneAssistant(steps);
-  if (found) {
-    return {
-      ...found,
-      waitingOnBackgroundTask: false,
-      pendingTaskIds: [],
-    };
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const entry = steps[i];
+    if (entry?.type === 'PLANNER_RESPONSE') {
+      const calls = Array.isArray(entry.tool_calls) ? entry.tool_calls : [];
+      const text = typeof entry.content === 'string' ? entry.content.trim() : '';
+      if (text && calls.length === 0) {
+        const fullReport = buildCoordinatorReport(text);
+        return {
+          stepIndex: Number.isInteger(entry.step_index) ? entry.step_index : 0,
+          cardSummary: buildCardSummary(text),
+          fullReport,
+          rawFullText: text,
+          rawFullTextLength: text.length,
+          reportTruncated: text.length > fullReport.length,
+          waitingOnBackgroundTask: false,
+          pendingTaskIds: [],
+          latestUserStepIndex,
+          latestUserStepAt,
+          maxStepIndex,
+        };
+      }
+    }
   }
   return {
     stepIndex: -1,
@@ -1181,12 +1641,83 @@ export function extractThreadCompletion(conversationId, overrideTranscriptPath =
     reportTruncated: false,
     waitingOnBackgroundTask: false,
     pendingTaskIds: [],
+    latestUserStepIndex,
+    latestUserStepAt,
+    maxStepIndex,
   };
 }
 
-export function peekLiveActivity(conversationId) {
+function isUserTurnBoundaryStep(step) {
+  if (!step || typeof step !== 'object') return false;
+  const rawContent = typeof step.content === 'string' ? step.content : '';
+
+  if (step.type === 'USER_INPUT') {
+    if (step.source && /^SYSTEM/i.test(String(step.source))) return false;
+    if (/^Error: The stream was interrupted/i.test(rawContent)) return false;
+    const cleaned = cleanUserContent(rawContent);
+    if (
+      !cleaned ||
+      cleaned.startsWith('[Project Coordinator Standing Protocol') ||
+      cleaned.startsWith('[APT Update]') ||
+      cleaned.startsWith('[Project Threads Update]')
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  if (step.type === 'SYSTEM_MESSAGE') {
+    // Hook injections (SYSTEM_SDK) and plain system reminders without [Message] never start a user turn
+    if (step.source && String(step.source).toUpperCase() === 'SYSTEM_SDK') return false;
+    if (!rawContent.includes('[Message]')) return false;
+    if (/^Error: The stream was interrupted/i.test(rawContent)) return false;
+
+    const cleaned = cleanUserContent(rawContent);
+    if (
+      !cleaned ||
+      cleaned.startsWith('[Project Coordinator Standing Protocol') ||
+      cleaned.startsWith('[APT Update]') ||
+      cleaned.startsWith('[Project Threads Update]') ||
+      cleaned.startsWith('[THREAD_COMPLETION_SYNC]') ||
+      cleaned.startsWith('[BROWSER_HOST_FACTS') ||
+      cleaned.startsWith('[Notice]')
+    ) {
+      return false;
+    }
+
+    // Async background task completion / still-running callbacks belong to the active turn
+    if (parseBackgroundTaskMessage(rawContent, cleaned, new Map())) {
+      return false;
+    }
+
+    const msgHeaderMatch = rawContent.match(/\[Message\][^\r\n]*/);
+    const msgHeader = msgHeaderMatch ? msgHeaderMatch[0] : '';
+    // Low-priority host notices never start a new user turn
+    if (/\bpriority=MESSAGE_PRIORITY_LOW\b/i.test(msgHeader)) {
+      return false;
+    }
+
+    // Only agentapi / coordinator follow-up messages (sender=system|agentapi|user) open a new turn;
+    // subagent replies (sender=<uuid>) and messages without an explicit sender stay in the active turn.
+    const senderMatch = msgHeader.match(/\bsender=([^\s\r\n]+)/i);
+    if (!senderMatch) return false;
+    const sender = senderMatch[1].trim();
+    if (!/^(?:system|agentapi|user)$/i.test(sender)) {
+      return false;
+    }
+
+    return true;
+  }
+
+  return false;
+}
+
+export function peekLiveActivity(
+  conversationId,
+  { runState = '', canceledAt = '', bgTasksKilledAt = '' } = {},
+) {
   const path = getTranscriptPath(conversationId);
-  const stamp = path ? combinedFileStamp(path) : '';
+  const stamp = path ? fileStamp(path) : '';
   if (!stamp) {
     return {
       activeTool: '',
@@ -1199,15 +1730,29 @@ export function peekLiveActivity(conversationId) {
       needsUserAction: false,
       lastSummary: '',
       lastStepIndex: -1,
+      latestUserStepIndex: -1,
+      latestUserStepAt: '',
+      maxStepIndex: -1,
     };
   }
 
-  const cached = activityCache.get(conversationId);
-  if (cached && cached.stamp === stamp) return cached.activity;
+  const cleanCanceledAt = String(canceledAt || '').trim();
+  const cleanBgKilledAt = String(bgTasksKilledAt || '').trim();
+  const effectiveCanceledForTasks = runState !== 'RUN_STATE_RUNNING' ? cleanCanceledAt : '';
+  const cacheStamp = `${stamp}|rs:${runState || ''}|ca:${cleanCanceledAt}|bk:${cleanBgKilledAt}`;
+  const cached = lruGet(activityCache, conversationId);
+  if (
+    cached &&
+    cached.stamp === cacheStamp &&
+    (!cached.activity?.hasPendingBgTask || Date.now() - cached.checkedAt < ACTIVITY_PENDING_BG_TTL_MS)
+  ) {
+    return cached.activity;
+  }
 
   const { steps } = loadTranscriptSteps({
     conversationId,
     tailBytes: 160 * 1024,
+    resolveFull: false,
   });
   if (!steps.length) {
     return {
@@ -1221,10 +1766,19 @@ export function peekLiveActivity(conversationId) {
       needsUserAction: false,
       lastSummary: '',
       lastStepIndex: -1,
+      latestUserStepIndex: -1,
+      latestUserStepAt: '',
+      maxStepIndex: -1,
     };
   }
 
-  const pendingTasks = scanPendingBackgroundTasks(steps);
+  const { latestUserStepIndex, latestUserStepAt, maxStepIndex } = findLatestUserTurnAndMaxStep(steps);
+  const pendingTasks = scanPendingBackgroundTasks(steps, 45 * 60 * 1000, {
+    conversationId,
+    clearOnFinalSummary: runState !== 'RUN_STATE_RUNNING',
+    canceledAt: effectiveCanceledForTasks,
+    bgTasksKilledAt: cleanBgKilledAt,
+  });
   const hasPendingBgTask = pendingTasks.length > 0;
   const pendingBgTaskSummary = hasPendingBgTask
     ? pendingTasks[pendingTasks.length - 1]?.summary || ''
@@ -1243,9 +1797,9 @@ export function peekLiveActivity(conversationId) {
   for (let i = steps.length - 1; i >= 0; i--) {
     const entry = steps[i];
     if (!entry || typeof entry !== 'object') continue;
-    if (entry.type === 'USER_INPUT') {
+    if (isUserTurnBoundaryStep(entry)) {
       passedLatestUser = true;
-      if (stepsProgress && (activeTool || lastSummary)) break;
+      if (lastSummary) break;
       continue;
     }
     if (entry.type === 'PLANNER_RESPONSE') {
@@ -1257,14 +1811,14 @@ export function peekLiveActivity(conversationId) {
             needsUserAction = true;
           }
           const info = summarizeToolCall(call);
-          if (info.stepsProgress && !stepsProgress) {
+          if (!passedLatestUser && info.stepsProgress && !stepsProgress) {
             stepsProgress = info.stepsProgress;
             stepsList = info.stepsList || null;
           }
           if (!passedLatestUser && !info.skip) {
             toolStepCount++;
           }
-          if (!activeTool) {
+          if (!passedLatestUser && !activeTool) {
             if (call?.name === 'update_focus' && info.label) {
               activeTool = String(info.label);
               activeToolObj = { category: 'focus', target: activeTool };
@@ -1279,12 +1833,14 @@ export function peekLiveActivity(conversationId) {
       if (!lastSummary && text && calls.length === 0) {
         lastSummary = buildCardSummary(text);
         lastStepIndex = Number.isInteger(entry.step_index) ? entry.step_index : 0;
-        const tailSlice = text.slice(-260);
-        if (
-          /[?？]\s*$/.test(tailSlice) ||
-          /待确认|请确认|需要你确认|是否需要|waiting on you|please confirm|approve|would you like/i.test(tailSlice)
-        ) {
-          needsUserAction = true;
+        if (!passedLatestUser) {
+          const tailSlice = text.slice(-260);
+          if (
+            /[?？]\s*$/.test(tailSlice) ||
+            /待确认|请确认|需要你确认|是否需要|waiting on you|please confirm|approve|would you like/i.test(tailSlice)
+          ) {
+            needsUserAction = true;
+          }
         }
       }
     }
@@ -1319,11 +1875,16 @@ export function peekLiveActivity(conversationId) {
     needsUserAction,
     lastSummary,
     lastStepIndex,
+    latestUserStepIndex,
+    latestUserStepAt,
+    maxStepIndex,
   };
-  activityCache.set(conversationId, { stamp, activity });
-  if (activityCache.size > 60) {
-    activityCache.delete(activityCache.keys().next().value);
-  }
+  lruSet(
+    activityCache,
+    conversationId,
+    { stamp: cacheStamp, checkedAt: Date.now(), activity },
+    TRANSCRIPT_CACHE_MAX_ENTRIES,
+  );
   return activity;
 }
 
@@ -1339,7 +1900,9 @@ export function extractModelFromSteps(steps) {
   let settingsDisplayName = '';
   let settingsIdx = -1;
   let plannerSlug = '';
+  let plannerDisplayName = '';
   let plannerIdx = -1;
+  const postSettingsSlugs = new Set();
 
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i];
@@ -1350,29 +1913,51 @@ export function extractModelFromSteps(steps) {
       if (blocks) {
         for (const block of blocks) {
           const m = block.match(
-            /The user changed setting `Model Selection` from [^\r\n]+? to ([^\r\n]+?)\.(?=\s|$)/i,
+            /The user changed setting `Model Selection` from [^\r\n]+? to ([^\r\n<]+)/i,
           );
-          const candidate = m?.[1]?.trim() || '';
+          const rawCand = m?.[1]?.replace(/\.(?=\s|$)[\s\S]*$/, '').trim() || '';
+          const candidate = sanitizeModelDisplayText(rawCand);
           if (candidate && !/^(?:none|unspecified|auto|default)$/i.test(candidate)) {
             settingsDisplayName = candidate;
             settingsIdx = i;
+            postSettingsSlugs.clear();
           }
         }
       }
-    } else if (step.type === 'PLANNER_RESPONSE' && typeof step.model === 'string') {
-      const slug = step.model.trim();
-      if (slug) {
-        plannerSlug = slug;
+    } else if (step.type === 'PLANNER_RESPONSE') {
+      const slug = typeof step.model === 'string' ? step.model.trim() : '';
+      const stepDisplay = sanitizeModelDisplayText(
+        step.model_display_name || step.modelDisplayName || '',
+      );
+      if (slug || stepDisplay) {
+        if (slug) {
+          if (stepDisplay) {
+            plannerDisplayName = stepDisplay;
+          } else if (slug !== plannerSlug) {
+            plannerDisplayName = '';
+          }
+          plannerSlug = slug;
+          if (settingsIdx >= 0) {
+            postSettingsSlugs.add(slug.toLowerCase().replace(/-tiered-/g, '-'));
+          }
+        } else if (stepDisplay) {
+          plannerDisplayName = stepDisplay;
+        }
         plannerIdx = i;
       }
     }
   }
 
   let displayName = '';
-  if (settingsDisplayName) {
+  if (plannerDisplayName && plannerIdx >= settingsIdx) {
+    displayName = plannerDisplayName;
+  } else if (settingsDisplayName) {
     if (plannerIdx < settingsIdx) {
       displayName = settingsDisplayName;
-    } else if (plannerSlug && isSameModelFamily(settingsDisplayName, plannerSlug)) {
+    } else if (
+      postSettingsSlugs.size <= 1 &&
+      (!plannerSlug || !hasKnownModelConflict(settingsDisplayName, plannerSlug))
+    ) {
       displayName = settingsDisplayName;
     }
   }
@@ -1391,19 +1976,20 @@ export function extractTranscriptModel(conversationId, overrideTranscriptPath = 
     overrideTranscriptPath && existsSync(overrideTranscriptPath)
       ? overrideTranscriptPath
       : getTranscriptPath(conversationId);
-  const stamp = path ? combinedFileStamp(path) : '';
+  const stamp = path ? fileStamp(path) : '';
   if (!stamp) {
     return { displayName: '', modelSlug: '' };
   }
 
   const cacheKey = overrideTranscriptPath || conversationId;
-  const cached = modelCache.get(cacheKey);
+  const cached = lruGet(modelCache, cacheKey);
   if (cached && cached.stamp === stamp) return cached.model;
 
   const { steps } = loadTranscriptSteps({
     conversationId,
     overrideTranscriptPath,
     tailBytes: 160 * 1024,
+    resolveFull: false,
   });
   let model = extractModelFromSteps(steps);
   if (!model.displayName && !model.modelSlug) {
@@ -1413,6 +1999,7 @@ export function extractTranscriptModel(conversationId, overrideTranscriptPath = 
           conversationId,
           overrideTranscriptPath,
           tailBytes: 0,
+          resolveFull: false,
         });
         model = extractModelFromSteps(full.steps);
       }
@@ -1421,70 +2008,85 @@ export function extractTranscriptModel(conversationId, overrideTranscriptPath = 
     }
   }
 
-  modelCache.set(cacheKey, { stamp, model });
-  if (modelCache.size > 60) {
-    modelCache.delete(modelCache.keys().next().value);
-  }
+  lruSet(modelCache, cacheKey, { stamp, model }, TRANSCRIPT_CACHE_MAX_ENTRIES);
   return model;
 }
 
-function round1(num) {
-  if (!Number.isFinite(num) || num < 0) return 0;
-  return Math.round(num * 10) / 10;
+function toNonNegInt(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return Math.round(num);
 }
 
-function snapCompactionThreshold(tokens) {
-  const n = Number(tokens || 0);
-  if (n >= 460000 && n <= 560000) return 512000;
-  if (n >= 220000 && n <= 290000) return 256000;
-  if (n >= 175000 && n <= 220000) return 200000;
-  return n > 0 ? n : 512000;
-}
+const COMPACTION_STEP_TYPE_RE =
+  /^(?:CHECKPOINT|COMPACTION|SUMMARIZATION|CORTEX_STEP_TYPE_CHECKPOINT|CORTEX_STEP_TYPE_COMPACTION|CORTEX_STEP_TYPE_SUMMARIZATION)$/i;
 
-function inferContextThreshold(modelName, rawModelId, lastCompactionBeforeTokens) {
-  const before = Number(lastCompactionBeforeTokens || 0);
-  if (before > 0) {
-    return {
-      limitTokens: snapCompactionThreshold(before),
-      source: 'observed',
-    };
-  }
-  const combined = `${modelName || ''} ${rawModelId || ''}`.toLowerCase();
-  if (/gemini[-_\s]?4|gemini[-_\s]?3|gemini[-_\s]?2\.5|gemini[-_\s]?pro|gemini[-_\s]?flash/.test(combined)) {
-    return { limitTokens: 512000, source: 'estimated' };
-  }
-  if (/claude|sonnet|opus|haiku/.test(combined)) {
-    return { limitTokens: 200000, source: 'estimated' };
-  }
-  if (/gpt[-_\s]?[45]|o[134]/.test(combined)) {
-    return { limitTokens: 256000, source: 'estimated' };
-  }
-  return { limitTokens: 512000, source: 'default' };
-}
+/**
+ * Extracts cumulative token usage, latest context occupancy, and compaction count
+ * from parsed transcript.jsonl steps.
+ */
+export function extractUsageFromSteps(steps) {
+  if (!Array.isArray(steps) || steps.length === 0) return null;
 
-function inferContextWindowLimit(modelName, rawModelId, compactionLimitTokens) {
-  const combined = `${modelName || ''} ${rawModelId || ''}`.toLowerCase();
-  if (/gemini[-_\s]?4|gemini[-_\s]?3|gemini[-_\s]?2\.5|gemini[-_\s]?pro|gemini[-_\s]?flash/.test(combined)) {
-    return 1000000;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheReadTokens = 0;
+  let contextTokens = 0;
+  let explicitCompacts = 0;
+  let dropCompacts = 0;
+  const prevUsedByModel = new Map();
+
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i];
+    if (!step || typeof step !== 'object') continue;
+
+    if (typeof step.type === 'string' && COMPACTION_STEP_TYPE_RE.test(step.type)) {
+      explicitCompacts++;
+      continue;
+    }
+
+    if (step.type !== 'PLANNER_RESPONSE') continue;
+    const inp = toNonNegInt(step.input_tokens);
+    const cache = toNonNegInt(step.cache_read_tokens);
+    const out = toNonNegInt(step.output_tokens);
+
+    inputTokens += inp;
+    cacheReadTokens += cache;
+    outputTokens += out;
+
+    const used = inp + cache;
+    if (used > 0) {
+      const modelKey = String(step.model || '').trim().toLowerCase() || '_default';
+      const prevUsed = prevUsedByModel.get(modelKey) || 0;
+      if (prevUsed > 0 && used < prevUsed * 0.72 && prevUsed - used > 30000) {
+        dropCompacts++;
+      }
+      prevUsedByModel.set(modelKey, used);
+      contextTokens = used;
+    }
   }
-  if (/claude|sonnet|opus|haiku/.test(combined)) {
-    return compactionLimitTokens > 220000 ? 1000000 : 200000;
-  }
-  if (/gpt[-_\s]?[45]|o[134]/.test(combined)) {
-    return 256000;
-  }
-  return Math.max(1000000, Number(compactionLimitTokens || 0));
+
+  const totalTokens = inputTokens + cacheReadTokens + outputTokens;
+  if (totalTokens <= 0 && contextTokens <= 0) return null;
+
+  return {
+    totalTokens,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    contextTokens,
+    compactLimit: 0,
+    compactPercent: null,
+    compactCount: Math.max(explicitCompacts, dropCompacts),
+    source: 'transcript',
+  };
 }
 
 /**
- * Computes compaction count, compaction threshold progress, and cumulative token usage
- * directly from compact `transcript.jsonl` using the exact same accounting formulas as
- * `agy-tps-monitor`. Cached by transcript `mtimeMs:size` for near-zero polling overhead.
+ * Reads token usage & compaction metrics from a conversation's transcript.jsonl as an offline
+ * fallback when LS trajectory generator metadata is unavailable.
  */
-export function extractSessionTelemetry(
-  conversationId,
-  { overrideTranscriptPath = '', modelName = '', rawModelId = '' } = {},
-) {
+export function extractTranscriptUsage(conversationId, overrideTranscriptPath = '') {
   const path =
     overrideTranscriptPath && existsSync(overrideTranscriptPath)
       ? overrideTranscriptPath
@@ -1492,126 +2094,300 @@ export function extractSessionTelemetry(
   const stamp = path ? fileStamp(path) : '';
   if (!stamp) return null;
 
-  const modelHintKey = `${String(modelName || '').trim()}|${String(rawModelId || '').trim()}`;
-  const cacheKey = `${overrideTranscriptPath || conversationId}|${modelHintKey}`;
-  const cached = telemetryCache.get(cacheKey);
-  if (cached && cached.stamp === stamp) {
-    return cached.telemetry;
-  }
+  const cacheKey = overrideTranscriptPath || conversationId;
+  const cached = lruGet(usageCache, cacheKey);
+  if (cached && cached.stamp === stamp) return cached.usage;
 
-  let rawText = '';
+  let steps = [];
   try {
-    rawText = readFileSync(path, 'utf8');
+    steps = readFileSync(path, 'utf8')
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .flatMap((line) => {
+        try {
+          return [JSON.parse(line)];
+        } catch {
+          return [];
+        }
+      });
   } catch {
-    return null;
+    steps = [];
   }
 
-  let totalInputTokens = 0;
-  let totalCacheReadTokens = 0;
-  let totalOutputTokens = 0;
-  let currentContextTokens = 0;
-  let peakContextTokens = 0;
-  let compactionCount = 0;
-  let lastCompactionBeforeTokens = 0;
-  let pendingCompaction = false;
-  let detectedModelName = String(modelName || '').trim();
-  let detectedRawModelId = String(rawModelId || '').trim();
+  const usage = extractUsageFromSteps(steps);
+  lruSet(usageCache, cacheKey, { stamp, usage }, TRANSCRIPT_CACHE_MAX_ENTRIES);
+  return usage;
+}
 
-  const lines = rawText.split(/\r?\n/);
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
-    if (!line) continue;
-    let s;
-    try {
-      s = JSON.parse(line);
-    } catch {
+export function parseStepTimestampMs(value) {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value >= 0 ? value : null;
+  }
+  const str = String(value).trim();
+  if (!str) return null;
+  const parsed = Date.parse(str);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
+
+function isExecutionWorkStep(step) {
+  if (!step || typeof step !== 'object') return false;
+  const type = typeof step.type === 'string' ? step.type : '';
+  return (
+    type === 'PLANNER_RESPONSE' ||
+    type === 'GENERIC' ||
+    COMPACTION_STEP_TYPE_RE.test(type)
+  );
+}
+
+/**
+ * Parses static per-user-turn time boundaries from transcript.jsonl steps (without any dynamic
+ * clock assumptions so results can be cached purely by file `mtimeMs:size`).
+ */
+export function parseDurationTurnsFromSteps(steps) {
+  const turns = [];
+  let currentTurn = null;
+  let hasAnyTimestamp = false;
+  let lastStepMs = null;
+
+  if (!Array.isArray(steps) || steps.length === 0) {
+    return { turns, hasAnyTimestamp, lastStepMs };
+  }
+
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i];
+    if (!step || typeof step !== 'object') continue;
+    const stepMs = parseStepTimestampMs(step.created_at ?? step.timestamp);
+    if (stepMs !== null) {
+      hasAnyTimestamp = true;
+      lastStepMs = lastStepMs === null ? stepMs : Math.max(lastStepMs, stepMs);
+    }
+
+    if (isUserTurnBoundaryStep(step)) {
+      currentTurn = {
+        startMs: stepMs,
+        lastNonUserMs: null,
+        hasNonUserStep: false,
+      };
+      turns.push(currentTurn);
       continue;
     }
-    if (!s || typeof s !== 'object') continue;
 
-    if (s.type === 'USER_INPUT' && typeof s.content === 'string') {
-      const m = /`Model Selection` from [^\n]+? to ([^\n.]+?)\./.exec(s.content);
-      if (m && m[1]) detectedModelName = m[1].trim();
+    if (!currentTurn) {
+      if (!isExecutionWorkStep(step)) continue;
+      currentTurn = {
+        startMs: stepMs,
+        lastNonUserMs: stepMs,
+        hasNonUserStep: true,
+      };
+      turns.push(currentTurn);
       continue;
     }
 
-    if (typeof s.model === 'string' && s.model.trim()) {
-      detectedRawModelId = s.model.trim();
-      if (!detectedModelName) detectedModelName = detectedRawModelId;
+    currentTurn.hasNonUserStep = true;
+    if (currentTurn.startMs === null && stepMs !== null) {
+      currentTurn.startMs = stepMs;
     }
-
-    if (s.type === 'CHECKPOINT') {
-      const cIn = Number(s.input_tokens || 0);
-      const cCache = Number(s.cache_read_tokens || 0);
-      const cOut = Number(s.output_tokens || 0);
-      const cPrompt = cIn + cCache;
-      totalInputTokens += cIn;
-      totalCacheReadTokens += cCache;
-      totalOutputTokens += cOut;
-
-      const beforeCtx = Math.max(cPrompt, currentContextTokens || 0);
-      if (beforeCtx > 0) {
-        lastCompactionBeforeTokens = beforeCtx;
-        if (beforeCtx > peakContextTokens) peakContextTokens = beforeCtx;
-      }
-      compactionCount += 1;
-      pendingCompaction = true;
-      continue;
-    }
-
-    if (s.type === 'PLANNER_RESPONSE') {
-      const inTok = Number(s.input_tokens || 0);
-      const cacheTok = Number(s.cache_read_tokens || 0);
-      const outTok = Number(s.output_tokens || 0);
-      totalInputTokens += inTok;
-      totalCacheReadTokens += cacheTok;
-      totalOutputTokens += outTok;
-
-      const stepCtx = inTok + cacheTok;
-      if (stepCtx > 0) {
-        if (pendingCompaction) pendingCompaction = false;
-        currentContextTokens = stepCtx;
-        if (stepCtx > peakContextTokens) peakContextTokens = stepCtx;
-      }
+    if (stepMs !== null) {
+      currentTurn.lastNonUserMs =
+        currentTurn.lastNonUserMs === null
+          ? stepMs
+          : Math.max(currentTurn.lastNonUserMs, stepMs);
     }
   }
 
-  const totalTokens = totalInputTokens + totalCacheReadTokens + totalOutputTokens;
-  const justCompacted = Boolean(pendingCompaction);
-  const activeContextTokens = justCompacted ? 0 : currentContextTokens;
-  const threshold = inferContextThreshold(
-    detectedModelName,
-    detectedRawModelId,
-    lastCompactionBeforeTokens,
-  );
-  const windowLimitTokens = inferContextWindowLimit(
-    detectedModelName,
-    detectedRawModelId,
-    threshold.limitTokens,
-  );
-  const compactionUsagePct =
-    threshold.limitTokens > 0 && activeContextTokens > 0
-      ? round1((activeContextTokens / threshold.limitTokens) * 100)
-      : 0;
+  return { turns, hasAnyTimestamp, lastStepMs };
+}
 
-  const telemetry = {
-    totalTokens,
-    totalInputTokens,
-    totalCacheReadTokens,
-    totalOutputTokens,
-    currentContextTokens: activeContextTokens,
-    peakContextTokens,
-    compactionThresholdTokens: threshold.limitTokens,
-    compactionThresholdSource: threshold.source,
-    compactionUsagePct,
-    windowLimitTokens,
-    compactionCount,
-    justCompacted,
+export function computeDurationFromParsedTurns(
+  parsed,
+  {
+    fallbackCreatedAt = '',
+    fallbackCompletedAt = '',
+    isRunning = false,
+    nowMs = Date.now(),
+    pendingTurnStartedAt = '',
+    hasFile = false,
+    transcriptSource = 'transcript',
+  } = {},
+) {
+  const safeNowMs = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const rawTurns = Array.isArray(parsed?.turns) ? parsed.turns : [];
+  const turns = rawTurns.map((t) => ({ ...t }));
+  const pendingStartMs = parseStepTimestampMs(pendingTurnStartedAt);
+  const lastStepMs = parsed?.lastStepMs ?? null;
+
+  if (
+    isRunning &&
+    pendingStartMs !== null &&
+    (lastStepMs === null || pendingStartMs > lastStepMs)
+  ) {
+    if (turns.length > 0 && turns[turns.length - 1].startMs === null) {
+      turns[turns.length - 1].startMs = pendingStartMs;
+    } else {
+      turns.push({
+        startMs: pendingStartMs,
+        lastNonUserMs: null,
+        hasNonUserStep: false,
+      });
+    }
+  }
+
+  const hasTranscriptTimestamps = Boolean(parsed?.hasAnyTimestamp) && rawTurns.length > 0;
+  if (hasTranscriptTimestamps && turns.length > 0) {
+    let completedMs = 0;
+    if (isRunning) {
+      for (let i = 0; i < turns.length - 1; i++) {
+        const turn = turns[i];
+        if (turn.startMs !== null && turn.lastNonUserMs !== null) {
+          completedMs += Math.max(0, turn.lastNonUserMs - turn.startMs);
+        }
+      }
+      const activeTurn = turns[turns.length - 1];
+      const activeStartMs =
+        activeTurn.startMs !== null
+          ? activeTurn.startMs
+          : pendingStartMs !== null
+            ? pendingStartMs
+            : turns.length === 1
+              ? parseStepTimestampMs(fallbackCreatedAt)
+              : null;
+      const currentTurnMs = activeStartMs !== null ? Math.max(0, safeNowMs - activeStartMs) : 0;
+      return {
+        totalMs: completedMs + currentTurnMs,
+        completedMs,
+        currentTurnMs,
+        activeRunStartedAt: activeStartMs,
+        turns: turns.length,
+        source: transcriptSource,
+      };
+    } else {
+      let lastTurnMs = 0;
+      for (let i = 0; i < turns.length; i++) {
+        const turn = turns[i];
+        const dur =
+          turn.startMs !== null && turn.lastNonUserMs !== null
+            ? Math.max(0, turn.lastNonUserMs - turn.startMs)
+            : 0;
+        completedMs += dur;
+        lastTurnMs = dur;
+      }
+      return {
+        totalMs: completedMs,
+        completedMs,
+        currentTurnMs: lastTurnMs,
+        activeRunStartedAt: null,
+        turns: turns.length,
+        source: transcriptSource,
+      };
+    }
+  }
+
+  const fallbackStartMs = parseStepTimestampMs(fallbackCreatedAt);
+  if (fallbackStartMs === null) {
+    return {
+      totalMs: 0,
+      completedMs: 0,
+      currentTurnMs: 0,
+      activeRunStartedAt: null,
+      turns: turns.length,
+      source: hasFile ? 'transcript' : 'none',
+    };
+  }
+
+  if (isRunning) {
+    const activeStartMs =
+      pendingStartMs !== null && pendingStartMs > fallbackStartMs
+        ? pendingStartMs
+        : fallbackStartMs;
+    const currentTurnMs = Math.max(0, safeNowMs - activeStartMs);
+    return {
+      totalMs: currentTurnMs,
+      completedMs: 0,
+      currentTurnMs,
+      activeRunStartedAt: activeStartMs,
+      turns: Math.max(1, turns.length),
+      source: 'fallback',
+    };
+  }
+
+  const fallbackEndMs = parseStepTimestampMs(fallbackCompletedAt);
+  const totalMs = fallbackEndMs !== null ? Math.max(0, fallbackEndMs - fallbackStartMs) : 0;
+  return {
+    totalMs,
+    completedMs: totalMs,
+    currentTurnMs: totalMs,
+    activeRunStartedAt: null,
+    turns: fallbackEndMs !== null ? Math.max(1, turns.length) : turns.length,
+    source: 'fallback',
   };
+}
 
-  telemetryCache.set(cacheKey, { stamp, telemetry });
-  if (telemetryCache.size > 120) {
-    telemetryCache.delete(telemetryCache.keys().next().value);
+/**
+ * Extracts active execution duration (excluding inter-turn idle waits) from lightweight
+ * `transcript.jsonl` with an `mtimeMs:size` LRU cache. Never reads `transcript_full.jsonl`.
+ */
+export function extractTranscriptDuration(
+  conversationId,
+  {
+    fallbackCreatedAt = '',
+    fallbackCompletedAt = '',
+    isRunning = false,
+    nowMs = Date.now(),
+    pendingTurnStartedAt = '',
+    overrideTranscriptPath = '',
+  } = {},
+) {
+  const path =
+    overrideTranscriptPath && existsSync(overrideTranscriptPath)
+      ? overrideTranscriptPath
+      : getTranscriptPath(conversationId);
+  const stamp = path ? fileStamp(path) : '';
+
+  if (!stamp) {
+    return computeDurationFromParsedTurns(
+      { turns: [], hasAnyTimestamp: false, lastStepMs: null },
+      {
+        fallbackCreatedAt,
+        fallbackCompletedAt,
+        isRunning,
+        nowMs,
+        pendingTurnStartedAt,
+        hasFile: false,
+      },
+    );
   }
-  return telemetry;
+
+  const cacheKey = overrideTranscriptPath || conversationId;
+  const cached = lruGet(durationCache, cacheKey);
+  let parsed = cached && cached.stamp === stamp ? cached.parsed : null;
+
+  if (!parsed) {
+    let steps = [];
+    try {
+      steps = readFileSync(path, 'utf8')
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .flatMap((line) => {
+          try {
+            return [JSON.parse(line)];
+          } catch {
+            return [];
+          }
+        });
+    } catch {
+      steps = [];
+    }
+    parsed = parseDurationTurnsFromSteps(steps);
+    lruSet(durationCache, cacheKey, { stamp, parsed }, TRANSCRIPT_CACHE_MAX_ENTRIES);
+  }
+
+  return computeDurationFromParsedTurns(parsed, {
+    fallbackCreatedAt,
+    fallbackCompletedAt,
+    isRunning,
+    nowMs,
+    pendingTurnStartedAt,
+    hasFile: true,
+  });
 }

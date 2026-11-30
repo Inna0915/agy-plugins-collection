@@ -1,0 +1,171 @@
+<div align="center">
+  <img src="./assets/logo.svg" width="96" height="96" alt="APT Logo" />
+
+  <h1>APT (Antigravity Project Threads)</h1>
+
+  <p>
+    管理你的注意力，让 <strong>Antigravity 2.0 Desktop</strong> 的多 Agent 并行开发井然有序。
+  </p>
+
+  <p>
+    <img src="https://img.shields.io/badge/version-v2.0.1-38BDF8?style=flat-square" alt="Version v2.0.1" />
+    <img src="https://img.shields.io/badge/dependencies-零依赖%20(Node.js%20ESM)-34D399?style=flat-square" alt="零依赖" />
+    <img src="https://img.shields.io/badge/platform-Antigravity%202.0-818CF8?style=flat-square" alt="Antigravity 2.0" />
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-C084FC?style=flat-square" alt="MIT License" /></a>
+  </p>
+
+  <p>
+    <a href="./README.md">English</a> | <strong>简体中文</strong> | <a href="./README.zh-TW.md">繁體中文</a>
+  </p>
+</div>
+
+---
+
+## 核心亮点
+
+| 亮点 | 带来的体验 |
+| --- | --- |
+| 🧭 **主控专注决策** | 主窗常驻总控专攻拆解与拍板，支持一键唤起总控批量归档已合入的干净 Worktree。 |
+| 🌿 **三轨隔离并行** | Worktree 改代码、只读零拷贝调研与独立 Review 审查三轨并行，实时统计多轮运行时长。 |
+| 🤖 **双引擎与外部会话** | 支持 Antigravity 与独立 **Codex CLI** 双引擎执行，并只读发现预览项目内外部原生 `~/.codex/sessions` 会话（`#32`）。 |
+| 📥 **待决策一键收口** | 完工自动汇总置顶，支持快捷按钮一键响应或直接输入自定义指令。 |
+| 👀 **内联预览与 / 技能** | 侧栏 1:1 预览与 `/` 补全 Skill，支持中止运行、切模型「下条生效」还原与看门狗巡检。 |
+| 🧠 **分层共享记忆** | 多工程独立 `thr-NNN` 隔离，薄索引配按需专题知识库，支持 `legacy` 一键 AI 智能拆分。 |
+| 🔄 **原子迁移与双装守卫** | 从 v1.x（`project-threads` -> `apt`）跨进程原子无损迁移，支持双装冲突识别、切换总控弹窗一键新建总控会话并切换与漂移重载提示（`#33`、`#35`）。 |
+
+## 核心工作流
+
+<p align="center">
+  <img src="./assets/workflow-zh-CN-light.svg#gh-light-mode-only" width="100%" alt="APT (Antigravity Project Threads) 核心工作流" />
+  <img src="./assets/workflow-zh-CN-dark.svg#gh-dark-mode-only" width="100%" alt="APT (Antigravity Project Threads) 核心工作流" />
+</p>
+<p align="center"><sub>你只管拍板，总控按需派发代码、只读与审查三轨并行线程，结果自动回流看板一键处理。</sub></p>
+
+## 快速开始
+
+> 零外部依赖，直接基于 Antigravity 2.0 内置 Node.js ESM 运行，无需 `npm install`。
+
+```bash
+# macOS / Linux（稳定版 main 分支）
+mkdir -p ~/.gemini/config/plugins && git clone https://github.com/agy-plugins/APT.git ~/.gemini/config/plugins/apt
+```
+
+```powershell
+# Windows PowerShell（稳定版 main 分支）
+New-Item -ItemType Directory -Force "$HOME\.gemini\config\plugins" | Out-Null; git clone https://github.com/agy-plugins/APT.git "$HOME\.gemini\config\plugins\apt"
+```
+
+| 1️⃣ 启用插件 | 2️⃣ 固定总控 | 3️⃣ 打开看板 |
+| :---: | :---: | :---: |
+| 在 **Customizations → Plugins** 中启用 **APT**。 | 在主对话输入 `/coord`，固定为常驻项目总控。 | 点击右上角边栏 **`+`**，查看进度、内联预览并处理待决策。 |
+
+<details>
+<summary><strong>v1.x 升级至 v2.0.0 无损迁移说明</strong></summary>
+
+1. **首次启动跨进程原子无损迁移**：APT `v2.0.0` 首次启动时，由 `lib/migration.mjs` 在父目录加锁（`.apt-state-migration.lock`），以严格只读方式完整备份 `~/.gemini/antigravity/project-threads/` 数据至 `~/.gemini/antigravity/apt/`，同步重写 `registry.json` 中指向旧状态目录的 `codex-runs/` 与 `memories/` 路径并校验文件数/大小/JSON 完整性，旧目录保留为只读备份不删不改。
+2. **原地升级与全新目录升级兼容**：
+   - 在已有 `~/.gemini/config/plugins/project-threads` 目录直接 `git pull` 原地升级完全兼容，守卫识别为 `legacy_dir_inplace`，绝不误报红字冲突。
+   - 若另外新克隆至 `~/.gemini/config/plugins/apt` 而旧目录并存，看板顶栏、设置页卡片及 MCP 工具响应会自动发出去重冲突提醒，并提供可复制的一键手动清理命令（插件永不自动删除任何目录）。
+3. **存量总控无缝过渡**：迁移前已绑定的老总控会话会在下次对话时一次性收到 `[APT v2.0 Migration Notice]`（提示已更名为 `apt_coordinator`），并在看板线程页展示可「切换总控」（弹窗支持一键新建总控会话并切换）或「永久关闭」的过渡引导卡片。
+
+</details>
+
+<details>
+<summary><strong>MCP 工具与底层机制（开发者参考）</strong></summary>
+
+### MCP 总控工具（`apt_coordinator`，8 个）
+
+| 工具名 | 作用说明 |
+| --- | --- |
+| `init_project_coordinator` | 将当前会话绑定为 `[Coordinator]`，注册生命周期钩子并初始化薄索引 `.agents/rules/project-memory.md` 与默认合入规范。 |
+| `dispatch_thread` | 按 `threadType`（`worktree` / `readonly` / `review`）与执行引擎（可选 `engine`、`reasoningEffort`、`sandboxMode`）通过 Antigravity `ConversationService` 或独立 `codex` CLI 后台派发线程，按需创建隔离 Git Worktree 并推荐匹配专题。 |
+| `list_threads` | 按项目作用域同步并列出活跃或已归档线程，展示项目内 `thr-NNN` 编号、实时 `runState`、步骤进度、Git 状态与最新摘要。 |
+| `get_thread_detail` | 仅局部刷新并查询单个线程的元数据、Git 状态与总结，支持项目内 `thr-NNN`（兼容旧 `#N`）或会话 UUID。 |
+| `send_thread_message` | 不切走左侧总控会话，向既有工作线程后台发送追问、纠偏或补充指令。 |
+| `archive_thread` | 归档已完成或废弃的线程，并在工作区干净且已合并（含 `cherry-pick` 等价提交）时安全移除 Worktree 与分支。 |
+| `update_project_memory` | 读取、列出、追加、重写或删除双层共享记忆：薄索引（`.agents/rules/project-memory.md`，`<= 60` 行）与按需专题（`.agents/memory/<topic>.md`），自动同步至所有活跃 Worktree。 |
+| `manage_decisions` | 登记（`add`）、列出（`list`）、解决（`resolve`）或忽略（`dismiss`）置顶于右侧看板的 **待决策** 卡片，支持 1–3 个快捷按钮与自定义指令直接回复（`custom_reply`）。 |
+
+### 核心机制与工程约定
+
+- **`v19` 协议、无损迁移与双装守卫（`#33`）**：由 `PreInvocation` / `PreToolUse` / `Stop` 钩子守护；`lib/migration.mjs` 在 MCP / Sidecar / Hook 并发首启下以原子锁完成只读拷贝、符号链接拒跟、路径重写与全量校验（配合 `loadRegistry()` 与 `codex-events.mjs` 运行时路径兜底自愈）；`lib/install-guard.mjs` 精确区分单份正常安装、原地升级（`legacy_dir_inplace` 零误报）与双装冲突（`dual_install`），并通过 `POST /api/migration_notice_dismiss` 支持总控过渡卡片永久关闭。
+- **按模式归档、批量清理与待决策收口**：只读与 Review 线程汇报后可自主归档；Worktree 代码线程（位于 `../.worktrees/<repo>/<thread-slug>`）保留至用户验收通过后自动归档，并兼容常规合并与 `cherry-pick` 清理。工作线程标题栏提供总控级 **`一键归档`** 按钮，经 `#pt-modal` 确认并由服务端实时复核后向总控发送结构化 `[BOARD_ACTION]` 批量清理干净已合入 Worktree；已归档页签新增 **`全部 / 待清理 Worktree`** 胶囊筛选器与实时计数（对无工作树归档保持零 LS/Git 轮询开销）。显式决策支持 `send_coordinator` / `archive_thread` / `dismiss` 快捷按钮与内联 `custom_reply` 自定义指令回复（具备幂等认领与解决后 `merge_ready` 回弹抑制），并与 Worktree 自动提示按线程去重。
+- **双层共享项目记忆与 AI 智能拆分**：将 `.agents/rules/project-memory.md` 保持为常驻薄索引（`<= 60` 行 / `~4KB`），模块细节沉淀至按需 `.agents/memory/<topic>.md` 并在派发时按关键词自动推荐。支持存量单文件记忆一键无损升级（保留校验通过的 `legacy` 归档与原子回滚，并明确归档弹窗仅重置本地状态）、在 `legacy` 专题卡片一键触发 **`智能拆分`**（`[LEGACY_TOPIC_SPLIT_REQUEST]`，由总控语义拆分并自动清理旧归档）、受控默认合入规范以及跨进程文件锁保护。
+- **Fail-Closed 隔离、后台看门狗与前置步骤引导**：基于实时 `GetConversation` 元数据与 Git 主仓库根执行跨项目隔离（`get_thread_detail` / `send_thread_message` / `archive_thread` 默认强制校验作用域，除非显式传 `scope: "*"`；项目内 `thr-NNN` 与兼容旧 `#N` 检索均严格限定于当前项目）。内置按项目独立运行的非阻塞后台看门狗（`lib/watchdog.mjs`），巡检长时卡滞、异步 `run_command` 任务与状态失配并支持静默、冷却与原子认领去重；`buildWorkerPrompt` 顶部前置 `update_steps` 首轮并行引导，让实时进度清单更稳定可见。
+- **三档默认模型、斜杠技能、时长遥测与原生预览**：两级模型家族 + 思考档位悬浮选择器支持线程中途切模型，明确展示「下一条消息生效」草稿态横幅与一键还原，配合 `Extra High` 全链路归一化、三档独立默认模型（Worktree / 只读 / Review）与原生 **`inherit`（跟随总控）**；内联预览支持 `/` 斜杠指令与 Skill 补全（`lib/slash-commands.mjs`、`[pt-skill-trigger]` 触发块注入及主窗口专属命令接力横幅）；零额外 RPC 展示 Token 总量、压缩线进度、压缩次数以及多轮累计/运行中实时递增/归档冻结时长统计。Swarm 风格看板采用 `--pt-*` 独立令牌、结构化状态摘要与卡片元信息徽章、`ReadProject` 真实项目名、防折叠裁剪的 `.chat-stream` / `.trace-box` 布局、1:1 内联 **`Preview`** 抽屉（支持实时停止取消）与 **`Open ↗`** 弹出，界面自动跟随 `English / 简体中文 / 繁體中文`。
+- **独立 Codex CLI 引擎、统一设置与外部原生会话（`#27`、`#30`、`#31`、`#32`、`#34`）**：脱离 Antigravity LS 在隔离 Git Worktree（或只读/审查作用域）调度 `codex exec` / `codex exec resume`，在 Windows 下静态解包 npm `codex.js` shim 直连原生 `codex.exe` 并优选真 CUI `node.exe` 消除黑框闪烁；新增 `lib/engines/codex-external-sessions.mjs`（`#32`），按当前工程主仓及 Worktree 作用域安全发现并只读预览未托管的外部 `~/.codex/sessions` 会话与可复制 `codex resume` 指令。设置页顶部统一配置 `worktree` / `readonly` / `review` 的 `[引擎] + [模型] + [档位]`，配合三层离线目录兜底、`worktree_removed` 隔离、`danger-full-access` 风险确认及白名单 `@openai/codex` 一键安装（`POST /api/codex_install`）。
+- **载荷瘦身、内存上限与版本漂移守护**：精简高频 `/api/state` 载荷并实施懒加载与懒渲染，为 Transcript 与 Codex 事件缓存设置 48 MB / 256 与 16 MB / 128 双上限；双渠道 **`stable`** / **`dev`** 安全 `--ff-only` 升级，配合覆盖 `28` 个核心文件的 `lib/version-drift.mjs` 监控与 `<meta name="pt-client-boot">` 双向漂移检测，在看板顶栏与 MCP 响应中同步提示重载。
+
+</details>
+
+<details>
+<summary><strong>开发版安装、目录结构与测试</strong></summary>
+
+### 开发版 / 先行版渠道（`dev`）
+
+干净的 Git 安装可直接在 Sidecar **设置 → 版本与更新** 中切换 **`stable`** / **`dev`**，也可使用命令行：
+
+```bash
+# 直接克隆 dev 分支
+git clone -b dev https://github.com/agy-plugins/APT.git ~/.gemini/config/plugins/apt
+
+# 或将已有安装切换至 dev 分支
+cd ~/.gemini/config/plugins/apt && git fetch origin && git checkout dev && git pull
+```
+
+### 目录结构
+
+```text
+apt/
+├── plugin.json                             # Antigravity 2.0 插件清单
+├── mcp_config.json                         # Coordinator MCP 工具服务声明
+├── hooks.json                              # PreInvocation / PreToolUse / Stop 生命周期钩子
+├── assets/
+│   ├── logo.svg                            # 矢量插件与仓库 Logo
+│   └── workflow-*.svg                      # 深浅色自适应三语三轨工作流配图
+├── rules/AGENTS.md                         # Coordinator 与 Worktree 隔离规则
+├── skills/coord/SKILL.md                   # /coord 技能工作流指引
+├── mcp/server.mjs                          # Stdio MCP Server（apt-coordinator、8 工具、漂移与双装提醒）
+├── scripts/
+│   ├── hook-handler.mjs                    # 完成提取、原子去重、迁移提示与 v19 指令续期
+│   └── run-hook.{sh,cmd}                   # 跨平台生命周期钩子启动封装脚本
+├── lib/
+│   ├── engines/
+│   │   ├── index.mjs                       # 执行引擎注册表、能力标志与类型归一化
+│   │   ├── antigravity-engine.mjs          # Antigravity LS 线程适配器
+│   │   ├── codex-engine.mjs                # Codex CLI exec/resume 执行器、PID 追踪与标签格式化
+│   │   ├── codex-client.mjs                # 零计费环境探测、离线目录、登录检查与安全一键安装
+│   │   ├── codex-events.mjs                # JSONL 事件流解析、16MB LRU 缓存与路径兜底自愈
+│   │   └── codex-external-sessions.mjs     # 外部原生 ~/.codex/sessions 按作用域只读发现与预览
+│   ├── install-guard.mjs                   # 插件双装冲突检测与安全手动卸载命令生成器
+│   ├── ls-client.mjs                       # 本地 ConversationService 客户端与 apt 状态目录解析
+│   ├── memory.mjs                          # 双层薄索引、按需专题记忆、并发锁与存量无损升级
+│   ├── migration.mjs                       # 跨进程原子无损迁移（project-threads -> apt）与过渡态管理
+│   ├── model-format.mjs                    # 两级模型目录、思考档位格式化与 inherit 解析
+│   ├── slash-commands.mjs                  # 内联 / 指令与 Skill 扫描发现、缓存与双层触发注入
+│   ├── store.mjs                           # 工程隔离注册表、thr-NNN 序号、待决策、时长与批量动作
+│   ├── transcript.mjs                      # 会话日志解析、48MB LRU 缓存、异步任务与运行时长遥测
+│   ├── updater.mjs                         # 双渠道插件版本检查与安全快进本地更新器
+│   ├── version-drift.mjs                   # 28 文件启动指纹与版本漂移重载检测器
+│   └── watchdog.mjs                        # 按项目独立非阻塞后台看门狗巡检与卡滞恢复
+├── sidecars/threads/
+│   ├── sidecar.json                        # Auxiliary Pane Sidecar 视图配置（APT）
+│   ├── package.json
+│   ├── main.mjs                            # 本地 API 服务（rev 18）、双装守卫、一键换绑与 Codex 路由
+│   ├── index.html                          # Swarm 风格 APT 看板、冲突/迁移引导卡片、设置页与预览抽屉
+│   ├── theme.css                           # --pt-* 独立命名空间样式表（深浅色主题）
+│   └── app.js                              # 实时轮询、斜杠菜单、模型草稿态、双装守卫与迁移引导交互
+└── tests/*.test.mjs                        # 零依赖 Node.js 自动化测试套件
+```
+
+### 运行测试
+
+```bash
+node --test tests/*.test.mjs
+```
+
+</details>
+
+---
+
+友情链接：[LINUX DO - 新的理想型社区](https://linux.do) | 开源协议：[MIT License](./LICENSE) © 2026 [ShawnJim](https://github.com/ShawnJim)

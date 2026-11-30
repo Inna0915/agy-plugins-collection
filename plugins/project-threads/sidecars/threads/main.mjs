@@ -1,31 +1,266 @@
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Response, SidecarApp } from 'sidecar_sdk';
-import { getCascadeModelCatalog, resolveLsEndpoint } from '../../lib/ls-client.mjs';
+import { inspectPluginInstallGuard } from '../../lib/install-guard.mjs';
+import {
+  isWorkerDispatchCodexAvailable,
+  openCodexDesktopUrl,
+} from '../../lib/engines/index.mjs';
+import { getAppDataDir, getCascadeModelCatalog, resolveLsEndpoint } from '../../lib/ls-client.mjs';
+import {
+  dismissMigrationNotice,
+  getLastMigrationError,
+  getMigrationNoticeState,
+} from '../../lib/migration.mjs';
+import {
+  applyPluginUpdate,
+  checkPluginUpdate,
+  getPluginUpdateStatus,
+} from '../../lib/updater.mjs';
+import { createDriftMonitor } from '../../lib/version-drift.mjs';
+import {
+  createWatchdogScheduler,
+  getWatchdogStatus,
+  snoozeWatchdogThread,
+  triggerWatchdogPatrol,
+} from '../../lib/watchdog.mjs';
 import {
   archiveThread,
+  assertNotRetiredCoordinator,
+  assertValidConversationIdFormat,
+  cancelThread,
   cleanupThreadWorktree,
+  CODEX_INSTALL_COMMAND,
+  CODEX_LOGIN_COMMAND,
+  createAndRebindCoordinator,
   dispatchThread,
-  getModelSelectorState,
+  executeDecisionAction,
+  finalizeAuthorizedCoordinatorScope,
+  getEffectiveSettings,
+  getExternalCodexSessionDetail,
   getThreadMessages,
   initCoordinator,
+  installCodexFromScope,
+  listCoordinatorCandidates,
+  listExternalCodexSessions,
+  listScopedSlashCommands,
+  loadRegistry,
+  loadSettings,
   markThreadRead,
-  openExternalThread,
+  migrateProjectMemory,
+  parseAndValidateRawScopeInputs,
+  probeCodexEnvironment,
+  readMemoryTopic,
   readProjectMemory,
+  rebindCoordinator,
+  refreshExistingProjectMemoryHygiene,
+  requestBatchArchiveWorktreesToCoordinator,
+  resetCodexProbeCache,
   resolveAppLocale,
   resolveProjectScope,
-  saveCodexDefaults,
+  saveSettingsWithFastResponse,
   sendThreadMessage,
   syncCompletionToCoordinator,
   syncThreads,
   updateProjectMemory,
 } from '../../lib/store.mjs';
 
-const HERE = dirname(fileURLToPath(import.meta.url));
+const THIS_FILE = fileURLToPath(import.meta.url);
+const HERE = dirname(THIS_FILE);
+const DEFAULT_PLUGIN_ROOT = resolve(HERE, '..', '..');
+
+function resolvePluginRoot() {
+  const override = String(
+    process.env.APT_PLUGIN_ROOT || process.env.PROJECT_THREADS_PLUGIN_ROOT || '',
+  ).trim();
+  return override ? resolve(override) : DEFAULT_PLUGIN_ROOT;
+}
+
+const PLUGIN_ROOT = resolvePluginRoot();
+const SERVER_API_REVISION = 18;
+const SERVER_CAPABILITIES = [
+  'settings',
+  'settings_save_fast',
+  'update_status',
+  'update_check',
+  'update_apply',
+  'decisions',
+  'decision_custom_reply',
+  'rebind_coordinator',
+  'create_and_rebind_coordinator',
+  'coordinator_candidates',
+  'review_model',
+  'topic_memory',
+  'legacy_topic_split',
+  'watchdog_patrol',
+  'unified_local_thread_id',
+  'thread_cancel',
+  'slash_commands',
+  'version_drift_details',
+  'compact_state_payload',
+  'batch_archive_worktrees',
+  'codex_engine',
+  'external_codex_sessions',
+  'dual_install_guard',
+  'migration_transition_notice',
+];
 const app = new SidecarApp();
+const watchdogScheduler = createWatchdogScheduler();
 
 resolveLsEndpoint();
+
+const INSTALL_GUARD_THROTTLE_MS = 5000;
+let installGuardCache = { checkedAt: 0, value: null };
+
+function getInstallGuardCached({ force = false } = {}) {
+  const now = Date.now();
+  if (!force && installGuardCache.value && now - installGuardCache.checkedAt < INSTALL_GUARD_THROTTLE_MS) {
+    return installGuardCache.value;
+  }
+  try {
+    const guard = inspectPluginInstallGuard({ pluginRoot: PLUGIN_ROOT });
+    installGuardCache = { checkedAt: now, value: guard };
+    return guard;
+  } catch {
+    return (
+      installGuardCache.value || {
+        status: 'clean',
+        hasConflict: false,
+        severity: 'none',
+        installs: [],
+        conflicts: [],
+        fingerprint: '',
+      }
+    );
+  }
+}
+
+try {
+  const initialGuard = getInstallGuardCached({ force: true });
+  if (initialGuard?.hasConflict) {
+    const conflictSummary = (initialGuard.conflicts || [])
+      .map((c) => `${c.dirPath} (enabled=${c.enabled})`)
+      .join(', ');
+    process.stderr.write(
+      `[apt sidecar] WARNING: Duplicate APT / project-threads plugin install detected (${initialGuard.severity}): ${conflictSummary}\n`,
+    );
+  }
+} catch {
+  // Non-fatal startup guard check
+}
+
+const RAW_DRIFT_THROTTLE = String(
+  process.env.APT_DRIFT_THROTTLE_MS ?? process.env.PROJECT_THREADS_DRIFT_THROTTLE_MS ?? '',
+).trim();
+const DRIFT_THROTTLE_MS =
+  RAW_DRIFT_THROTTLE !== '' && Number.isFinite(Number(RAW_DRIFT_THROTTLE))
+    ? Math.max(0, Number(RAW_DRIFT_THROTTLE))
+    : 1500;
+const driftMonitor = createDriftMonitor({
+  pluginRoot: PLUGIN_ROOT,
+  throttleMs: DRIFT_THROTTLE_MS,
+});
+const STARTED_VERSION = driftMonitor.startedVersion;
+const STARTED_AT = new Date().toISOString();
+const BOOT_TOKEN = randomUUID();
+let startedGitSha = '';
+let appliedPluginUpdate = null;
+
+execFile(
+  'git',
+  ['rev-parse', '--short', 'HEAD'],
+  { cwd: PLUGIN_ROOT, encoding: 'utf8', timeout: 2000, windowsHide: true },
+  (err, stdout) => {
+    if (!err && stdout) {
+      startedGitSha = String(stdout).trim();
+    }
+  },
+);
+
+function buildServerInfo(opts = {}) {
+  const force = Boolean(opts?.force || opts?.forceDriftCheck);
+  const forceInstallGuard = Boolean(opts?.force || opts?.forceInstallGuard || opts?.forceDriftCheck);
+  const drift = driftMonitor.check({ force });
+  const installGuard = getInstallGuardCached({ force: forceInstallGuard });
+  const migrationError = getLastMigrationError(getAppDataDir());
+  const applied = appliedPluginUpdate ? { ...appliedPluginUpdate } : null;
+  const versionDrifted = Boolean(drift.drifted || applied);
+  const branchTransition =
+    applied?.previousBranch &&
+    applied?.currentBranch &&
+    applied.previousBranch !== applied.currentBranch
+      ? `${applied.previousBranch} -> ${applied.currentBranch}`
+      : '';
+  const driftReason = drift.drifted
+    ? drift.driftReason
+    : applied
+      ? 'applied_update'
+      : '';
+  const driftSummary = drift.drifted
+    ? drift.driftSummary
+    : branchTransition || (applied?.currentVersion ? `v${applied.currentVersion}` : '');
+  const diskFiles = [...drift.changedFiles];
+  return {
+    startedVersion: drift.startedVersion,
+    diskVersion: drift.diskVersion || applied?.currentVersion || drift.startedVersion,
+    startedGitSha,
+    startedAt: STARTED_AT,
+    bootToken: BOOT_TOKEN,
+    apiRevision: SERVER_API_REVISION,
+    capabilities: SERVER_CAPABILITIES,
+    versionDrifted,
+    driftReason,
+    changedFiles: diskFiles,
+    driftedFiles: [...diskFiles],
+    driftSummary,
+    diskFingerprint: drift.diskFingerprint,
+    appliedUpdate: applied,
+    installGuard,
+    migrationError,
+  };
+}
+
+function buildStaticHeaders() {
+  return {
+    'Cache-Control': 'no-store',
+    'X-PT-Server-Version': STARTED_VERSION || 'unknown',
+    'X-PT-Api-Revision': String(SERVER_API_REVISION),
+  };
+}
+
+function escapeHtmlAttr(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function buildClientBootMetaPayload() {
+  return {
+    startedVersion: STARTED_VERSION,
+    startedGitSha,
+    apiRevision: SERVER_API_REVISION,
+    bootToken: BOOT_TOKEN,
+  };
+}
+
+function renderIndexHtml() {
+  const rawHtml = readStaticAsset('index.html', '<!doctype html><title>APT</title>');
+  const bootJson = JSON.stringify(buildClientBootMetaPayload());
+  const metaTag = `<meta name="pt-client-boot" content="${escapeHtmlAttr(bootJson)}">`;
+  if (/<\/head>/i.test(rawHtml)) {
+    return rawHtml.replace(/<\/head>/i, `  ${metaTag}\n</head>`);
+  }
+  if (/<head[^>]*>/i.test(rawHtml)) {
+    return rawHtml.replace(/<head[^>]*>/i, (m) => `${m}\n  ${metaTag}`);
+  }
+  return `${metaTag}\n${rawHtml}`;
+}
 
 function readStaticAsset(filename, fallback = '') {
   const target = join(HERE, filename);
@@ -44,107 +279,98 @@ function registerDualApi(basePath, handler) {
 }
 
 app.page('/', () =>
-  new Response(readStaticAsset('index.html', '<!doctype html><title>项目线程</title>'), {
+  new Response(renderIndexHtml(), {
     contentType: 'text/html; charset=utf-8',
-    headers: { 'Cache-Control': 'no-store' },
+    headers: buildStaticHeaders(),
   }),
 );
 
 app.page('/theme.css', () =>
   new Response(readStaticAsset('theme.css', '/* loading */'), {
     contentType: 'text/css; charset=utf-8',
-    headers: { 'Cache-Control': 'no-store' },
+    headers: buildStaticHeaders(),
   }),
 );
 
 app.page('/app.js', () =>
   new Response(readStaticAsset('app.js', '// loading'), {
     contentType: 'application/javascript; charset=utf-8',
-    headers: { 'Cache-Control': 'no-store' },
+    headers: buildStaticHeaders(),
   }),
 );
+
+const stateApiInFlight = new Map(); // scopeSig -> Promise
 
 app.api(
   '/api/state',
   async (data = {}) => {
-    try {
-      resolveLsEndpoint();
-      const workspacePath = data.workspace || '';
-      const conversationId = data.conversationId || '';
-      const coordinatorId = data.coordinatorId || '';
-      const projectId = data.projectId || '';
-      const includeArchived = data.includeArchived === '1' || data.includeArchived === 'true';
-      const allWorkspaces = data.allWorkspaces === '1' || data.allWorkspaces === 'true';
-      return await syncThreads({
-        workspacePath,
-        conversationId,
-        coordinatorId,
-        projectId,
-        includeArchived,
-        allWorkspaces,
-      });
-    } catch (err) {
-      return { error: 'sync_failed', message: err.message, locale: resolveAppLocale() };
+    resolveLsEndpoint();
+    const workspacePath = data.workspace || '';
+    const conversationId = data.conversationId || '';
+    const coordinatorId = data.coordinatorId || '';
+    const projectId = data.projectId || '';
+    const includeArchived =
+      data.includeArchived === '1' || data.includeArchived === 'true' || data.includeArchived === true;
+    const archivedOnly =
+      data.archivedOnly === '1' || data.archivedOnly === 'true' || data.archivedOnly === true;
+    const compact =
+      data.compact === undefined || data.compact === ''
+        ? true
+        : data.compact === '1' || data.compact === 'true' || data.compact === true;
+    const allWorkspaces =
+      data.allWorkspaces === '1' || data.allWorkspaces === 'true' || data.allWorkspaces === true;
+    const scopeSig = JSON.stringify([
+      String(workspacePath || '').trim().toLowerCase(),
+      String(conversationId || '').trim(),
+      String(coordinatorId || '').trim(),
+      String(projectId || '').trim(),
+      includeArchived,
+      archivedOnly,
+      compact,
+      allWorkspaces,
+    ]);
+    const existing = stateApiInFlight.get(scopeSig);
+    if (existing) {
+      return existing;
     }
+
+    const flight = (async () => {
+      try {
+        const snap = await syncThreads({
+          workspacePath,
+          conversationId,
+          coordinatorId,
+          projectId,
+          includeArchived,
+          archivedOnly,
+          compact,
+          allWorkspaces,
+          backgroundSideEffects: true,
+        });
+        const migrationNotice = getMigrationNoticeState({
+          appDataDir: getAppDataDir(),
+          scopeKey: snap?.scopeKey || '',
+          coordinatorId: snap?.coordinator?.conversationId || '',
+        });
+        return { ...snap, migrationNotice, serverInfo: buildServerInfo() };
+      } catch (err) {
+        return {
+          error: 'sync_failed',
+          message: err.message,
+          locale: resolveAppLocale(),
+          serverInfo: buildServerInfo(),
+        };
+      }
+    })().finally(() => {
+      if (stateApiInFlight.get(scopeSig) === flight) {
+        stateApiInFlight.delete(scopeSig);
+      }
+    });
+    stateApiInFlight.set(scopeSig, flight);
+    return flight;
   },
   'GET',
 );
-
-async function handleModels(data = {}) {
-  try {
-    resolveLsEndpoint();
-    const forceRefresh = parseBool(data.refresh, false);
-    const info = await getModelSelectorState({
-      workspacePath: data.workspace || '',
-      conversationId: data.conversationId || '',
-      coordinatorId: data.coordinatorId || '',
-      projectId: data.projectId || '',
-      forceRefresh,
-    });
-    return {
-      ...info,
-      ok: info.ok !== false || (Array.isArray(info.models) && info.models.length > 0),
-    };
-  } catch (err) {
-    const fallbackCatalog = await getCascadeModelCatalog({ allowCachedOnly: true }).catch(() => ({
-      models: [],
-      defaultModel: null,
-    }));
-    return {
-      ok: false,
-      error: err.message,
-      locale: resolveAppLocale(),
-      models: fallbackCatalog.models || [],
-      defaultModelId: fallbackCatalog.defaultModel?.id || '',
-      defaultModelEnum: fallbackCatalog.defaultModel?.modelEnum || '',
-    };
-  }
-}
-registerDualApi('/api/models', handleModels);
-
-async function handleCodexDefaults(data = {}) {
-  try {
-    const reset = parseBool(data.reset, false);
-    const fastVal =
-      data.fast === undefined || data.fast === null || data.fast === ''
-        ? null
-        : parseBool(data.fast, false);
-    const codex = saveCodexDefaults({
-      model: data.model || '',
-      effort: data.effort || '',
-      fast: fastVal,
-      reset,
-    });
-    return {
-      ok: true,
-      locale: resolveAppLocale(),
-      codex,
-    };
-  } catch (err) {
-    return { ok: false, error: err.message, locale: resolveAppLocale() };
-  }
-}
-registerDualApi('/api/codex_defaults', handleCodexDefaults);
 
 app.api(
   '/api/thread_messages',
@@ -154,6 +380,11 @@ app.api(
         threadId: data.threadId || '',
         clientStamp: data.stamp || '',
         markRead: data.markRead === '1' || data.markRead === 'true' || data.markRead === true,
+        workspacePath: data.workspacePath || data.workspace || '',
+        workspaceKey: data.workspaceKey || '',
+        coordinatorId: data.coordinatorId || '',
+        conversationId: data.conversationId || '',
+        projectId: data.projectId || '',
       });
     } catch (err) {
       return { ok: false, error: err.message, locale: resolveAppLocale() };
@@ -161,6 +392,61 @@ app.api(
   },
   'GET',
 );
+
+async function handleModels(data = {}) {
+  try {
+    const forceRefresh = parseBool(data.refresh, false);
+    const catalog = await getCascadeModelCatalog({ forceRefresh });
+    return {
+      ok: catalog.ok,
+      models: catalog.models,
+      defaultModelId: catalog.defaultModel?.id || '',
+      defaultModelEnum: catalog.defaultModel?.modelEnum || '',
+      error: catalog.error || '',
+      locale: resolveAppLocale(),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      models: [],
+      defaultModelId: '',
+      defaultModelEnum: '',
+      error: err.message,
+      locale: resolveAppLocale(),
+    };
+  }
+}
+registerDualApi('/api/models', handleModels);
+
+async function handleCommands(data = {}) {
+  try {
+    const res = await listScopedSlashCommands({
+      threadId: data.threadId || '',
+      workspacePath: data.workspacePath || data.workspace || '',
+      workspaceKey: data.workspaceKey || '',
+      coordinatorId: data.coordinatorId || '',
+      conversationId: data.conversationId || '',
+      projectId: data.projectId || '',
+      forceRefresh: parseBool(data.refresh, false),
+    });
+    return {
+      ...res,
+      locale: res?.locale || resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      skills: [],
+      hostCommands: [],
+      commands: [],
+      error: err.message,
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  }
+}
+registerDualApi('/api/commands', handleCommands);
 
 async function handleThreadSend(data = {}) {
   try {
@@ -175,22 +461,84 @@ async function handleThreadSend(data = {}) {
     const res = await sendThreadMessage({
       threadId: data.threadId || '',
       message: data.message || '',
+      skillName: data.skillName || '',
       model: data.model || '',
       modelEnum: data.modelEnum || '',
       modelOrAlias: parsedModelOrAlias,
       modelDisplayName: data.modelDisplayName || '',
+      reasoningEffort: data.reasoningEffort || '',
+      workspacePath: data.workspacePath || data.workspace || '',
+      workspaceKey: data.workspaceKey || '',
+      coordinatorId: data.coordinatorId || '',
+      conversationId: data.conversationId || '',
+      projectId: data.projectId || '',
     });
-    return { ...res, locale: resolveAppLocale() };
+    return {
+      ...res,
+      action: res?.action || 'send',
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
   } catch (err) {
-    return { ok: false, error: err.message, locale: resolveAppLocale() };
+    return {
+      ok: false,
+      action: 'send',
+      error: err.message,
+      ...(err?.code ? { errorCode: err.code } : {}),
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
   }
 }
 registerDualApi('/api/thread_send', handleThreadSend);
+
+async function handleThreadCancel(data = {}) {
+  try {
+    const hasKillBg =
+      data.killBackgroundTasks !== undefined &&
+      data.killBackgroundTasks !== null &&
+      data.killBackgroundTasks !== '';
+    const hasNotifyParent =
+      data.notifyParent !== undefined &&
+      data.notifyParent !== null &&
+      data.notifyParent !== '';
+    const res = await cancelThread({
+      threadId: data.threadId || '',
+      workspacePath: data.workspacePath || data.workspace || '',
+      workspaceKey: data.workspaceKey || '',
+      coordinatorId: data.coordinatorId || '',
+      conversationId: data.conversationId || '',
+      projectId: data.projectId || '',
+      ...(hasKillBg ? { killBackgroundTasks: parseBool(data.killBackgroundTasks, true) } : {}),
+      ...(hasNotifyParent ? { notifyParent: parseBool(data.notifyParent, false) } : {}),
+    });
+    return {
+      ...res,
+      action: res?.action || 'cancel',
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      action: 'cancel',
+      error: err.message,
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  }
+}
+registerDualApi('/api/thread_cancel', handleThreadCancel);
 
 async function handleThreadSyncCoord(data = {}) {
   try {
     const res = await syncCompletionToCoordinator({
       threadId: data.threadId || '',
+      workspacePath: data.workspacePath || data.workspace || '',
+      workspaceKey: data.workspaceKey || '',
+      coordinatorId: data.coordinatorId || '',
+      conversationId: data.conversationId || '',
+      projectId: data.projectId || '',
       force: true,
     });
     return { ...res, locale: resolveAppLocale() };
@@ -204,24 +552,17 @@ async function handleThreadMarkRead(data = {}) {
   try {
     return await markThreadRead({
       threadId: data.threadId || '',
+      workspacePath: data.workspacePath || data.workspace || '',
+      workspaceKey: data.workspaceKey || '',
+      coordinatorId: data.coordinatorId || '',
+      conversationId: data.conversationId || '',
+      projectId: data.projectId || '',
     });
   } catch (err) {
     return { ok: false, error: err.message, locale: resolveAppLocale() };
   }
 }
 registerDualApi('/api/thread_mark_read', handleThreadMarkRead);
-
-async function handleThreadOpenExternal(data = {}) {
-  try {
-    const res = await openExternalThread({
-      threadId: data.threadId || '',
-    });
-    return { ...res, locale: resolveAppLocale() };
-  } catch (err) {
-    return { ok: false, error: err.message, locale: resolveAppLocale() };
-  }
-}
-registerDualApi('/api/thread_open_external', handleThreadOpenExternal);
 
 async function handleInit(data = {}) {
   try {
@@ -232,6 +573,7 @@ async function handleInit(data = {}) {
       projectId: data.projectId || '',
       title: data.title || '',
     });
+    watchdogScheduler.reconcile();
     return { ok: true, locale: resolveAppLocale(), coordinator: coord };
   } catch (err) {
     return { ok: false, error: err.message, locale: resolveAppLocale() };
@@ -239,8 +581,100 @@ async function handleInit(data = {}) {
 }
 registerDualApi('/api/init', handleInit);
 
+async function handleRebindCoordinator(data = {}) {
+  try {
+    const newCoordinatorId = assertValidConversationIdFormat(
+      data.newCoordinatorId,
+      'newCoordinatorId',
+    );
+    const res = await rebindCoordinator({
+      workspacePath: data.workspacePath || data.workspace || '',
+      workspaceKey: data.workspaceKey || '',
+      projectId: data.projectId || '',
+      coordinatorId: data.coordinatorId || '',
+      conversationId: data.conversationId || '',
+      newCoordinatorId,
+      title: data.title || '',
+      migrateActiveThreads: parseBool(data.migrateActiveThreads, true),
+    });
+    watchdogScheduler.reconcile();
+    return {
+      ...res,
+      action: res?.action || 'rebind_coordinator',
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      action: 'rebind_coordinator',
+      error: err.message,
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  }
+}
+registerDualApi('/api/rebind_coordinator', handleRebindCoordinator);
+
+async function handleCreateAndRebindCoordinator(data = {}) {
+  try {
+    const res = await createAndRebindCoordinator({
+      workspacePath: data.workspacePath || data.workspace || '',
+      scopeKey: data.scopeKey || '',
+      workspaceKey: data.workspaceKey || '',
+      projectId: data.projectId || '',
+      coordinatorId: data.coordinatorId || '',
+      conversationId: data.conversationId || '',
+      title: data.title || '',
+      migrateActiveThreads: parseBool(data.migrateActiveThreads, true),
+    });
+    watchdogScheduler.reconcile();
+    return {
+      ...res,
+      action: res?.action || 'create_and_rebind_coordinator',
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      action: 'create_and_rebind_coordinator',
+      error: err.message,
+      ...(err?.code ? { errorCode: err.code } : {}),
+      ...(err?.code === 'in_progress' ? { deduplicated: true, inProgress: true } : {}),
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  }
+}
+app.api('/api/create_and_rebind_coordinator', handleCreateAndRebindCoordinator, 'POST');
+
+async function handleCoordinatorCandidates(data = {}) {
+  try {
+    const res = await listCoordinatorCandidates({
+      workspacePath: data.workspacePath || data.workspace || '',
+      workspaceKey: data.workspaceKey || '',
+      projectId: data.projectId || '',
+      coordinatorId: data.coordinatorId || '',
+      conversationId: data.conversationId || '',
+    });
+    return { ...res, locale: resolveAppLocale(), serverInfo: buildServerInfo() };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err.message,
+      candidates: [],
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  }
+}
+registerDualApi('/api/coordinator_candidates', handleCoordinatorCandidates);
+
 async function handleDispatch(data = {}) {
   try {
+    const hasExplicitCreateWt =
+      data.createWorktree !== undefined && data.createWorktree !== null && data.createWorktree !== '';
     const thread = await dispatchThread({
       workspacePath: data.workspace || '',
       coordinatorId: data.coordinatorId || data.conversationId || '',
@@ -250,18 +684,20 @@ async function handleDispatch(data = {}) {
       taskPrompt: data.taskPrompt || '',
       branch: data.branch || '',
       baseRef: data.baseRef || '',
-      model: data.model || 'inherit',
-      createWorktree: data.createWorktree !== false && data.createWorktree !== 'false' && data.createWorktree !== '0',
-      engine: data.engine || 'antigravity',
-      taskKind: data.taskKind || 'implement',
-      effort: data.effort || '',
-      fast:
-        data.fast === undefined || data.fast === null || data.fast === ''
-          ? undefined
-          : parseBool(data.fast, false),
-      structuredHandoff: parseBool(data.structuredHandoff, false),
+      worktreePath: data.worktreePath || '',
+      model: data.model || '',
+      threadType: data.threadType || '',
+      engine: data.engine || '',
+      reasoningEffort: data.reasoningEffort || '',
+      sandboxMode: data.sandboxMode || '',
+      ...(data.fast !== undefined && data.fast !== null && data.fast !== '' ? { fast: parseBool(data.fast, false) } : {}),
+      taskKind: data.taskKind || '',
+      ...(data.structuredHandoff !== undefined && data.structuredHandoff !== null && data.structuredHandoff !== ''
+        ? { structuredHandoff: parseBool(data.structuredHandoff, false) }
+        : {}),
+      ...(hasExplicitCreateWt ? { createWorktree: parseBool(data.createWorktree, true) } : {}),
     });
-    return { ok: true, locale: resolveAppLocale(), thread };
+    return { ok: true, locale: resolveAppLocale(), thread, serverInfo: buildServerInfo() };
   } catch (err) {
     return { ok: false, error: err.message, locale: resolveAppLocale() };
   }
@@ -283,6 +719,11 @@ async function handleArchive(data = {}) {
       removeWorktree: parseBool(data.removeWorktree, true),
       forceWorktree: parseBool(data.forceWorktree, false),
       deleteBranch: parseBool(data.deleteBranch, true),
+      workspacePath: data.workspacePath || data.workspace || '',
+      workspaceKey: data.workspaceKey || '',
+      coordinatorId: data.coordinatorId || '',
+      conversationId: data.conversationId || '',
+      projectId: data.projectId || '',
     });
     return { ok: true, locale: resolveAppLocale(), ...res };
   } catch (err) {
@@ -296,6 +737,11 @@ async function handleCleanupWorktree(data = {}) {
     const res = await cleanupThreadWorktree(data.threadId || '', {
       forceWorktree: parseBool(data.forceWorktree, false),
       deleteBranch: parseBool(data.deleteBranch, true),
+      workspacePath: data.workspacePath || data.workspace || '',
+      workspaceKey: data.workspaceKey || '',
+      coordinatorId: data.coordinatorId || '',
+      conversationId: data.conversationId || '',
+      projectId: data.projectId || '',
     });
     return { locale: resolveAppLocale(), ...res };
   } catch (err) {
@@ -304,27 +750,122 @@ async function handleCleanupWorktree(data = {}) {
 }
 registerDualApi('/api/cleanup_worktree', handleCleanupWorktree);
 
+async function handleArchiveReadyWorktrees(data = {}) {
+  try {
+    const res = await requestBatchArchiveWorktreesToCoordinator({
+      workspacePath: data.workspacePath || data.workspace || '',
+      workspaceKey: data.workspaceKey || '',
+      projectId: data.projectId || '',
+      coordinatorId: data.coordinatorId || '',
+      conversationId: data.conversationId || '',
+      ...(data.threadIds !== undefined ? { threadIds: data.threadIds } : {}),
+      locale: data.locale || '',
+    });
+    return {
+      ...res,
+      action: res?.action || 'coordinator_archive_worktrees',
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      action: 'coordinator_archive_worktrees',
+      count: 0,
+      error: err.message,
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  }
+}
+registerDualApi('/api/archive_ready_worktrees', handleArchiveReadyWorktrees);
+
+async function handleDecisionAction(data = {}) {
+  try {
+    const res = await executeDecisionAction({
+      decisionId: data.decisionId || '',
+      optionId: data.optionId || '',
+      action: data.action || '',
+      threadId: data.threadId || '',
+      autoKind: data.autoKind || '',
+      lastCommit: data.lastCommit || '',
+      message: data.message || '',
+      customMessage: data.customMessage ?? data.customReply ?? '',
+      label: data.label || '',
+      title: data.title || '',
+      summary: data.summary || '',
+      workspacePath: data.workspacePath || data.workspace || '',
+      workspaceKey: data.workspaceKey || '',
+      conversationId: data.conversationId || '',
+      coordinatorId: data.coordinatorId || '',
+      projectId: data.projectId || '',
+    });
+    return { ...res, locale: resolveAppLocale(), serverInfo: buildServerInfo() };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err.message,
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  }
+}
+registerDualApi('/api/decision_action', handleDecisionAction);
+
 app.api(
   '/api/memory',
   async (data = {}) => {
     try {
       const scope = await resolveProjectScope({
-        workspacePath: data.workspace || '',
+        workspacePath: data.workspacePath || data.workspace || '',
         conversationId: data.conversationId || '',
         coordinatorId: data.coordinatorId || '',
         projectId: data.projectId || '',
       });
+      const rawTopic = String(data.topic || '').trim();
+      if (scope.scopeKey) {
+        refreshExistingProjectMemoryHygiene(scope.baseDir, scope.scopeKey);
+      }
+      if (rawTopic) {
+        if (!scope.scopeKey) {
+          return {
+            ok: false,
+            error: 'No project scope resolved.',
+            locale: resolveAppLocale(),
+            serverInfo: buildServerInfo(),
+          };
+        }
+        const topic = readMemoryTopic(scope.baseDir, scope.scopeKey, rawTopic);
+        const mem = readProjectMemory(scope.baseDir, scope.scopeKey);
+        return {
+          ok: true,
+          locale: resolveAppLocale(),
+          scopeKey: scope.scopeKey,
+          topic,
+          topics: mem.topics,
+          budget: mem.budget,
+          budgetWarning: mem.budgetWarning,
+          migration: mem.migration,
+          serverInfo: buildServerInfo(),
+        };
+      }
       const mem = scope.scopeKey
         ? readProjectMemory(scope.baseDir, scope.scopeKey)
-        : { path: '', content: '' };
+        : { path: '', content: '', topicsDir: '', topics: [], budget: null, budgetWarning: '', migration: null };
       return {
         ok: true,
         locale: resolveAppLocale(),
         scopeKey: scope.scopeKey,
         ...mem,
+        serverInfo: buildServerInfo(),
       };
     } catch (err) {
-      return { ok: false, error: err.message, locale: resolveAppLocale() };
+      return {
+        ok: false,
+        error: err.message,
+        locale: resolveAppLocale(),
+        serverInfo: buildServerInfo(),
+      };
     }
   },
   'GET',
@@ -332,25 +873,493 @@ app.api(
 
 async function handleSaveMemory(data = {}) {
   try {
+    let keywords = data.keywords;
+    if (typeof keywords === 'string') {
+      const trimmed = keywords.trim();
+      if (trimmed.startsWith('[')) {
+        try {
+          keywords = JSON.parse(trimmed);
+        } catch {
+          // Keep comma-separated string for normalizeKeywords
+        }
+      }
+    }
     const res = await updateProjectMemory({
-      workspacePath: data.workspace || '',
+      workspacePath: data.workspacePath || data.workspace || '',
+      workspaceKey: data.workspaceKey || '',
       conversationId: data.conversationId || '',
       coordinatorId: data.coordinatorId || '',
       projectId: data.projectId || '',
-      content: data.content || '',
+      content: data.content !== undefined ? String(data.content) : '',
       mode: data.mode || 'replace',
       section: data.section || 'Active Decisions & Constraints',
+      topic: data.topic || '',
+      title: data.title || '',
+      summary: data.summary || '',
+      keywords,
+      createOnly: parseBool(data.createOnly, false),
     });
-    return { ok: true, locale: resolveAppLocale(), ...res };
+    return {
+      ok: true,
+      locale: resolveAppLocale(),
+      ...res,
+      serverInfo: buildServerInfo(),
+    };
   } catch (err) {
-    return { ok: false, error: err.message, locale: resolveAppLocale() };
+    return {
+      ok: false,
+      error: err.message,
+      ...(err?.code ? { errorCode: err.code } : {}),
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
   }
 }
 registerDualApi('/api/memory_save', handleSaveMemory);
 
+async function handleMigrateMemory(data = {}) {
+  const normAction = String(data.action || '').trim().toLowerCase();
+  try {
+    const res = await migrateProjectMemory({
+      workspacePath: data.workspacePath || data.workspace || '',
+      workspaceKey: data.workspaceKey || '',
+      conversationId: data.conversationId || '',
+      coordinatorId: data.coordinatorId || '',
+      projectId: data.projectId || '',
+      action: data.action || '',
+      topicId: data.topicId || data.topic || '',
+    });
+    return {
+      ...res,
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      ...(normAction ? { action: normAction } : {}),
+      error: err.message,
+      ...(err?.code ? { errorCode: err.code } : {}),
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  }
+}
+registerDualApi('/api/memory_migrate', handleMigrateMemory);
+
+function buildSettingsScopeOpts(data = {}) {
+  return {
+    workspacePath: data.workspacePath || data.workspace || '',
+    conversationId: data.conversationId || '',
+    coordinatorId: data.coordinatorId || '',
+    projectId: data.projectId || '',
+  };
+}
+
+async function resolveSettingsScopeKey(data = {}) {
+  const explicitKey = String(data.workspaceKey || '').trim();
+  if (explicitKey) return explicitKey;
+  const scope = await resolveProjectScope(buildSettingsScopeOpts(data));
+  return scope.scopeKey || '';
+}
+
+async function handleSettings(data = {}) {
+  try {
+    const scopeOpts = buildSettingsScopeOpts(data);
+    const scopeKey = await resolveSettingsScopeKey(data);
+    const forceRefresh = parseBool(data.refresh, false);
+    const settings = loadSettings();
+    const effective = await getEffectiveSettings({
+      ...scopeOpts,
+      workspaceKey: scopeKey,
+      forceRefresh,
+    });
+    return {
+      ok: true,
+      locale: resolveAppLocale(),
+      settings,
+      effective,
+      scopeKey: effective.scopeKey || scopeKey || '',
+      projectName: effective.projectName || '',
+      scopeLabel: effective.scopeLabel || '',
+      coordinatorModelDisplayName: effective.coordinatorModelDisplayName || '',
+      coordinatorModel: effective.coordinatorModel || '',
+      serverInfo: buildServerInfo({ force: true }),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err.message,
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo({ force: true }),
+    };
+  }
+}
+registerDualApi('/api/settings', handleSettings);
+
+async function handleMigrationNoticeDismiss(data = {}) {
+  try {
+    const rawInputs = parseAndValidateRawScopeInputs(data, 'migration notice dismiss');
+    const reg = loadRegistry({ bypassCache: true });
+    assertNotRetiredCoordinator(reg, {
+      coordinatorId: rawInputs.rawCoordId,
+      conversationId: rawInputs.rawConvId,
+    });
+
+    const initialScope = await resolveProjectScope({
+      workspacePath: rawInputs.rawWsPath,
+      conversationId: rawInputs.rawConvId || rawInputs.rawCoordId,
+      coordinatorId: rawInputs.rawCoordId,
+      projectId: rawInputs.rawProjId,
+      reg,
+    });
+
+    const auth = await finalizeAuthorizedCoordinatorScope({
+      reg,
+      scope: initialScope,
+      ...rawInputs,
+      actionLabel: 'migration notice dismiss',
+    });
+
+    const res = dismissMigrationNotice({
+      appDataDir: getAppDataDir(),
+      scopeKey: auth.scopeKey,
+      coordinatorId: auth.registeredCoordId,
+      dismissAll: false,
+    });
+    return {
+      ...res,
+      action: 'migration_notice_dismiss',
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      action: 'migration_notice_dismiss',
+      error: err.message,
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  }
+}
+registerDualApi('/api/migration_notice_dismiss', handleMigrationNoticeDismiss);
+
+async function handleSaveSettings(data = {}) {
+  try {
+    const res = await saveSettingsWithFastResponse(data);
+    if (res?.ok) {
+      watchdogScheduler.reconcile();
+    }
+    return { ...res, serverInfo: buildServerInfo() };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err.message,
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  }
+}
+registerDualApi('/api/settings_save', handleSaveSettings);
+
+async function handleCodexProbe(data = {}) {
+  try {
+    const forceRefresh = parseBool(data.refresh, false);
+    const configuredPath = String(loadSettings()?.codex?.binaryPath || '').trim();
+    if (forceRefresh) {
+      resetCodexProbeCache();
+    }
+    const probe = await probeCodexEnvironment({
+      configuredPath,
+      forceRefresh,
+    });
+    return {
+      ...probe,
+      installCommand: CODEX_INSTALL_COMMAND,
+      loginCommand: CODEX_LOGIN_COMMAND,
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      installed: false,
+      installCommand: CODEX_INSTALL_COMMAND,
+      loginCommand: CODEX_LOGIN_COMMAND,
+      error: err?.message || 'Codex probe failed.',
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  }
+}
+registerDualApi('/api/codex_probe', async (data = {}) => {
+  const res = await handleCodexProbe(data);
+  return { ...res, workerDispatchAvailable: isWorkerDispatchCodexAvailable() };
+});
+
+async function handleOpenCodexDesktop(data = {}) {
+  try {
+    const target = data.url || data.desktopUrl || data.sessionId || '';
+    const res = await openCodexDesktopUrl(target);
+    return { ok: true, url: res.url, locale: resolveAppLocale(), serverInfo: buildServerInfo() };
+  } catch (err) {
+    return { ok: false, error: err.message, locale: resolveAppLocale(), serverInfo: buildServerInfo() };
+  }
+}
+registerDualApi('/api/open_codex_desktop', handleOpenCodexDesktop);
+
+async function handleCodexInstall(data = {}) {
+  try {
+    const res = await installCodexFromScope(data);
+    return {
+      ...res,
+      action: 'codex_install',
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      action: 'codex_install',
+      errorCode: err?.code || 'codex_install_failed',
+      error: err?.message || 'Codex CLI installation failed.',
+      installCommand: CODEX_INSTALL_COMMAND,
+      loginCommand: CODEX_LOGIN_COMMAND,
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  }
+}
+app.api('/api/codex_install', handleCodexInstall, 'POST');
+
+async function handleExternalCodexSessions(data = {}) {
+  try {
+    const res = listExternalCodexSessions({
+      workspacePath: data.workspacePath || data.workspace || '',
+      workspaceKey: data.workspaceKey || '',
+      coordinatorId: data.coordinatorId || '',
+      conversationId: data.conversationId || '',
+      projectId: data.projectId || '',
+      refresh: parseBool(data.refresh, false),
+    });
+    return {
+      ...res,
+      locale: res?.locale || resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      statusCode: 500,
+      error: err?.message || 'Failed to discover external Codex sessions.',
+      sessions: [],
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  }
+}
+app.api('/api/external_codex_sessions', handleExternalCodexSessions, 'GET');
+
+async function handleExternalCodexSessionDetail(data = {}) {
+  try {
+    const res = getExternalCodexSessionDetail({
+      sessionId: data.sessionId || '',
+      workspacePath: data.workspacePath || data.workspace || '',
+      workspaceKey: data.workspaceKey || '',
+      coordinatorId: data.coordinatorId || '',
+      conversationId: data.conversationId || '',
+      projectId: data.projectId || '',
+    });
+    return {
+      ...res,
+      locale: res?.locale || resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      statusCode: 500,
+      error: err?.message || 'Failed to load external Codex session detail.',
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  }
+}
+app.api('/api/external_codex_session_detail', handleExternalCodexSessionDetail, 'GET');
+
+async function handleWatchdogStatus(data = {}) {
+  try {
+    const res = await getWatchdogStatus({
+      workspacePath: data.workspacePath || data.workspace || '',
+      workspaceKey: data.workspaceKey || '',
+      coordinatorId: data.coordinatorId || '',
+      conversationId: data.conversationId || '',
+      projectId: data.projectId || '',
+    });
+    return { ...res, locale: resolveAppLocale(), serverInfo: buildServerInfo() };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err.message,
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  }
+}
+registerDualApi('/api/watchdog_status', handleWatchdogStatus);
+
+async function handleWatchdogPatrol(data = {}) {
+  try {
+    const res = await triggerWatchdogPatrol({
+      workspacePath: data.workspacePath || data.workspace || '',
+      workspaceKey: data.workspaceKey || '',
+      coordinatorId: data.coordinatorId || '',
+      conversationId: data.conversationId || '',
+      projectId: data.projectId || '',
+      threadId: data.threadId || '',
+      wakeCheck: parseBool(data.wakeCheck, false),
+    });
+    return { ...res, locale: resolveAppLocale(), serverInfo: buildServerInfo() };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err.message,
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  }
+}
+registerDualApi('/api/watchdog_patrol', handleWatchdogPatrol);
+
+async function handleWatchdogSnooze(data = {}) {
+  try {
+    const res = await snoozeWatchdogThread({
+      threadId: data.threadId || '',
+      minutes: data.minutes,
+      clear: parseBool(data.clear, false),
+      workspacePath: data.workspacePath || data.workspace || '',
+      workspaceKey: data.workspaceKey || '',
+      coordinatorId: data.coordinatorId || '',
+      conversationId: data.conversationId || '',
+      projectId: data.projectId || '',
+    });
+    return { ...res, locale: resolveAppLocale(), serverInfo: buildServerInfo() };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err.message,
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  }
+}
+registerDualApi('/api/watchdog_snooze', handleWatchdogSnooze);
+
+async function handleUpdateStatus(data = {}) {
+  try {
+    const status = await getPluginUpdateStatus({
+      channel: data.channel || '',
+      backgroundRefresh: parseBool(data.bg, true),
+      pluginDir: PLUGIN_ROOT,
+    });
+    return { ...status, locale: resolveAppLocale(), serverInfo: buildServerInfo({ force: true }) };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err.message,
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo({ force: true }),
+    };
+  }
+}
+registerDualApi('/api/update_status', handleUpdateStatus);
+
+async function handleUpdateCheck(data = {}) {
+  try {
+    const status = await checkPluginUpdate({
+      channel: data.channel || '',
+      force: parseBool(data.force, true),
+      persistChannel: parseBool(data.persistChannel, true),
+      pluginDir: PLUGIN_ROOT,
+    });
+    return { ...status, locale: resolveAppLocale(), serverInfo: buildServerInfo({ force: true }) };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err.message,
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo({ force: true }),
+    };
+  }
+}
+registerDualApi('/api/update_check', handleUpdateCheck);
+
+async function handleUpdateApply(data = {}) {
+  try {
+    const res = await applyPluginUpdate({
+      channel: data.channel || '',
+      persistChannel: parseBool(data.persistChannel, true),
+      pluginDir: PLUGIN_ROOT,
+    });
+    if (res?.ok && (res.updated || res.needsReload)) {
+      appliedPluginUpdate = {
+        appliedAt: new Date().toISOString(),
+        previousVersion: String(res.previousVersion || ''),
+        currentVersion: String(
+          res.currentVersion || res.status?.currentVersion || STARTED_VERSION || '',
+        ),
+        previousBranch: String(res.previousBranch || ''),
+        currentBranch: String(res.currentBranch || ''),
+        previousSha: String(res.previousSha || ''),
+        currentSha: String(res.currentSha || ''),
+        codeChanged: Boolean(res.currentSha && res.previousSha && res.currentSha !== res.previousSha),
+      };
+    }
+    return {
+      ...res,
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo({ force: true }),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err.message,
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo({ force: true }),
+    };
+  }
+}
+registerDualApi('/api/update_apply', handleUpdateApply);
+
 // Background watcher: ensures thread completions sync back to Coordinator even when side panel is collapsed
-setInterval(() => {
-  syncThreads({ allWorkspaces: true }).catch(() => {});
-}, 10000);
+let completionSyncInFlight = false;
+const completionSyncTimer = setInterval(() => {
+  if (completionSyncInFlight) return;
+  completionSyncInFlight = true;
+  syncThreads({ allWorkspaces: true, backgroundSideEffects: true })
+    .catch(() => {})
+    .finally(() => {
+      completionSyncInFlight = false;
+    });
+}, 3500);
+completionSyncTimer.unref?.();
+
+// Per-project non-blocking Watchdog patrol scheduler (zero LLM token idle loop)
+watchdogScheduler.start();
+
+function shutdownBackgroundLoops() {
+  clearInterval(completionSyncTimer);
+  watchdogScheduler.stop();
+}
+process.once('exit', shutdownBackgroundLoops);
+process.once('SIGINT', () => {
+  shutdownBackgroundLoops();
+  process.exit(0);
+});
+process.once('SIGTERM', () => {
+  shutdownBackgroundLoops();
+  process.exit(0);
+});
 
 app.run();

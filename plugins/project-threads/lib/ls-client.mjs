@@ -1,27 +1,94 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
-import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { ensureStateDirMigrated } from './migration.mjs';
+import { isTierAlias, sanitizeModelDisplayText } from './model-format.mjs';
 
-function getAppDataDir(env = process.env, homeDir = homedir()) {
-  const geminiDir = (env.ANTIGRAVITY_GEMINI_DIR || '').trim();
-  const appDataEnv = (env.ANTIGRAVITY_APP_DATA_DIR || '').trim();
-  if (geminiDir) {
-    const derived = join(geminiDir, 'antigravity');
-    if (appDataEnv && appDataEnv.startsWith(geminiDir)) return appDataEnv;
-    return derived;
+function isSameFsPath(a, b) {
+  if (!a || !b) return false;
+  const na = resolve(a);
+  const nb = resolve(b);
+  return process.platform === 'win32' ? na.toLowerCase() === nb.toLowerCase() : na === nb;
+}
+
+export function getGeminiDir(env = process.env, homeDir = homedir()) {
+  const geminiDir = String(env?.ANTIGRAVITY_GEMINI_DIR || '').trim();
+  if (geminiDir) return geminiDir;
+  const appDataEnv = String(env?.ANTIGRAVITY_APP_DATA_DIR || '').trim();
+  if (appDataEnv) {
+    const base = basename(appDataEnv).toLowerCase();
+    const parentDir = dirname(appDataEnv);
+    if (base === 'antigravity') return parentDir;
+    const hasSelfConfig = existsSync(join(appDataEnv, 'config'));
+    if (!hasSelfConfig && parentDir && parentDir !== appDataEnv) {
+      const parentBase = basename(parentDir).toLowerCase();
+      if (
+        parentBase === '.gemini' ||
+        (!isSameFsPath(parentDir, tmpdir()) && existsSync(join(parentDir, 'config')))
+      ) {
+        return parentDir;
+      }
+    }
+    return appDataEnv;
   }
-  return appDataEnv || join(homeDir, '.gemini', 'antigravity');
+  return join(homeDir, '.gemini');
+}
+
+export function getAppDataDir(env = process.env, homeDir = homedir()) {
+  const appDataEnv = String(env?.ANTIGRAVITY_APP_DATA_DIR || '').trim();
+  if (appDataEnv) return appDataEnv;
+  const geminiDir = String(env?.ANTIGRAVITY_GEMINI_DIR || '').trim();
+  if (geminiDir) return join(geminiDir, 'antigravity');
+  return join(homeDir, '.gemini', 'antigravity');
 }
 
 export function getStateDir() {
-  const dir = join(getAppDataDir(), 'project-threads');
+  const appDataDir = getAppDataDir();
+  ensureStateDirMigrated(appDataDir);
+  const dir = join(appDataDir, 'apt');
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
   return dir;
 }
 
 const ENDPOINT_CACHE_PATH = () => join(getStateDir(), 'ls-endpoint.json');
+const LS_ENDPOINT_MEM_TTL_MS = 2000;
+let lsEndpointMemCache = {
+  sig: '',
+  expiresAt: 0,
+  writtenEnvSig: '',
+  endpoint: null,
+};
+
+export function resetLsEndpointCache() {
+  lsEndpointMemCache = {
+    sig: '',
+    expiresAt: 0,
+    writtenEnvSig: '',
+    endpoint: null,
+  };
+}
+
+function safeEndpointFileStamp(p) {
+  try {
+    const st = statSync(p);
+    return `${st.mtimeMs}:${st.ctimeMs}:${st.size}`;
+  } catch {
+    return '-';
+  }
+}
+
+function safeDaemonDirStamp(daemonDir) {
+  try {
+    const st = statSync(daemonDir);
+    if (!st.isDirectory()) return '-';
+    return `${st.mtimeMs}:${st.ctimeMs}`;
+  } catch {
+    return '-';
+  }
+}
 
 function isProcessAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -89,8 +156,31 @@ export function resolveLsEndpoint() {
   const envAddr = (process.env.ANTIGRAVITY_LS_ADDRESS || '').trim();
   const envCsrf = (process.env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
   const envAgentApi = (process.env.ANTIGRAVITY_AGENTAPI_EXE || '').trim();
-
+  const appDataDir = getAppDataDir();
   const cachePath = ENDPOINT_CACHE_PATH();
+  const daemonDir = join(appDataDir, 'daemon');
+  const nowMs = Date.now();
+  const cacheStamp = safeEndpointFileStamp(cachePath);
+  const daemonStamp = envAddr && envCsrf ? '-' : safeDaemonDirStamp(daemonDir);
+  const memSig = `${appDataDir}|${envAddr}|${envCsrf}|${envAgentApi}|${cacheStamp}|${daemonStamp}`;
+
+  if (lsEndpointMemCache.sig === memSig && lsEndpointMemCache.expiresAt > nowMs) {
+    return lsEndpointMemCache.endpoint ? { ...lsEndpointMemCache.endpoint } : null;
+  }
+
+  const storeMemCache = (endpoint, writtenEnvSig = lsEndpointMemCache.writtenEnvSig) => {
+    const refreshedCacheStamp = safeEndpointFileStamp(cachePath);
+    const refreshedDaemonStamp = envAddr && envCsrf ? '-' : safeDaemonDirStamp(daemonDir);
+    const finalSig = `${appDataDir}|${envAddr}|${envCsrf}|${envAgentApi}|${refreshedCacheStamp}|${refreshedDaemonStamp}`;
+    lsEndpointMemCache = {
+      sig: finalSig,
+      expiresAt: Date.now() + LS_ENDPOINT_MEM_TTL_MS,
+      writtenEnvSig,
+      endpoint: endpoint ? { ...endpoint } : null,
+    };
+    return endpoint ? { ...endpoint } : null;
+  };
+
   let cached = null;
   let cachedStatMtimeMs = 0;
   try {
@@ -102,24 +192,27 @@ export function resolveLsEndpoint() {
 
   const agentApiExe = envAgentApi || cached?.agentApiExe || '';
   if (envAddr && envCsrf) {
-    try {
-      writeFileSync(
-        cachePath,
-        JSON.stringify({
-          address: envAddr,
-          csrfToken: envCsrf,
-          agentApiExe,
-          updatedAt: new Date().toISOString(),
-        }),
-        { mode: 0o600 },
-      );
-    } catch {
-      // Ignore cache write errors
+    const envWriteSig = `${cachePath}|${envAddr}|${envCsrf}|${agentApiExe}`;
+    if (lsEndpointMemCache.writtenEnvSig !== envWriteSig || cacheStamp === '-') {
+      try {
+        writeFileSync(
+          cachePath,
+          JSON.stringify({
+            address: envAddr,
+            csrfToken: envCsrf,
+            agentApiExe,
+            updatedAt: new Date().toISOString(),
+          }),
+          { mode: 0o600 },
+        );
+      } catch {
+        // Ignore cache write errors
+      }
     }
-    return { address: envAddr, csrfToken: envCsrf, agentApiExe };
+    return storeMemCache({ address: envAddr, csrfToken: envCsrf, agentApiExe }, envWriteSig);
   }
 
-  const hubs = discoverDaemonHubEndpoints();
+  const hubs = discoverDaemonHubEndpoints(appDataDir);
   const liveHubs = hubs.filter((h) => h.alive === true);
   const unknownPidHubs = hubs.filter((h) => h.alive === null);
   const bestHub = liveHubs[0] || unknownPidHubs[0] || null;
@@ -146,31 +239,31 @@ export function resolveLsEndpoint() {
 
     if (cachedMatchesDead || supersededByNewerLive) {
       if (bestHub) {
-        return {
+        return storeMemCache({
           address: bestHub.address,
           csrfToken: bestHub.csrfToken,
           agentApiExe: fallbackExe,
-        };
+        });
       }
-      return null;
+      return storeMemCache(null);
     }
 
-    return {
+    return storeMemCache({
       address: cached.address,
       csrfToken: cached.csrfToken,
       agentApiExe: envAgentApi || cached.agentApiExe || '',
-    };
+    });
   }
 
   if (bestHub) {
-    return {
+    return storeMemCache({
       address: bestHub.address,
       csrfToken: bestHub.csrfToken,
       agentApiExe: fallbackExe,
-    };
+    });
   }
 
-  return null;
+  return storeMemCache(null);
 }
 
 function isRegularFile(filePath) {
@@ -194,23 +287,30 @@ function getShimCandidates(binDir, platform) {
   return [join(binDir, 'agentapi')];
 }
 
+export function resolveAgentApiShimTargetFile(shimPath) {
+  const filePath = String(shimPath || '').trim();
+  if (!filePath || !isRegularFile(filePath) || /\.exe$/i.test(filePath)) return '';
+  try {
+    const content = readFileSync(filePath, 'utf8');
+    const patterns = [
+      /"([^"\r\n]*language_server(?:[._-][a-z0-9_-]+)?(?:\.exe)?)"/i,
+      /'([^'\r\n]*language_server(?:[._-][a-z0-9_-]+)?(?:\.exe)?)'/i,
+      /([^\s"'`]*language_server(?:[._-][a-z0-9_-]+)?(?:\.exe)?)/i,
+    ];
+    for (const re of patterns) {
+      const m = content.match(re);
+      if (m?.[1] && isRegularFile(m[1])) return m[1];
+    }
+  } catch {
+    // Ignore shim read errors
+  }
+  return '';
+}
+
 function parseAgentApiShimTarget(binDir, platform = process.platform) {
   for (const shim of getShimCandidates(binDir, platform)) {
-    if (!isRegularFile(shim) || /\.exe$/i.test(shim)) continue;
-    try {
-      const content = readFileSync(shim, 'utf8');
-      const patterns = [
-        /"([^"\r\n]*language_server(?:[._-][a-z0-9_-]+)?(?:\.exe)?)"/i,
-        /'([^'\r\n]*language_server(?:[._-][a-z0-9_-]+)?(?:\.exe)?)'/i,
-        /([^\s"'`]*language_server(?:[._-][a-z0-9_-]+)?(?:\.exe)?)/i,
-      ];
-      for (const re of patterns) {
-        const m = content.match(re);
-        if (m?.[1] && isRegularFile(m[1])) return m[1];
-      }
-    } catch {
-      // Ignore shim read errors
-    }
+    const target = resolveAgentApiShimTargetFile(shim);
+    if (target) return target;
   }
   return '';
 }
@@ -396,8 +496,32 @@ export function connectPost(service, method, body = {}, timeoutMs = 8000) {
   const base = new URL(urlStr);
   const payload = JSON.stringify(body);
   const transport = base.protocol === 'https:' ? https : http;
+  const effectiveTimeoutMs = Math.max(50, Number(timeoutMs) || 8000);
 
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let gotResponse = false;
+    let hardTimer = null;
+
+    const clearHardTimer = () => {
+      if (hardTimer) {
+        clearTimeout(hardTimer);
+        hardTimer = null;
+      }
+    };
+    const finishResolve = (val) => {
+      if (settled) return;
+      settled = true;
+      clearHardTimer();
+      resolve(val);
+    };
+    const finishReject = (err) => {
+      if (settled) return;
+      settled = true;
+      clearHardTimer();
+      reject(err instanceof Error ? err : new Error(String(err || `${service}/${method} failed`)));
+    };
+
     const req = transport.request(
       {
         hostname: base.hostname,
@@ -411,29 +535,72 @@ export function connectPost(service, method, body = {}, timeoutMs = 8000) {
           'x-codeium-csrf-token': ep.csrfToken,
           'Content-Length': Buffer.byteLength(payload),
         },
-        timeout: timeoutMs,
+        timeout: effectiveTimeoutMs,
         rejectUnauthorized: false,
       },
       (res) => {
+        gotResponse = true;
+        let ended = false;
         let text = '';
+        res.setEncoding('utf8');
         res.on('data', (chunk) => {
           text += chunk;
         });
         res.on('end', () => {
+          ended = true;
           if (res.statusCode < 200 || res.statusCode >= 300) {
-            reject(new Error(`${service}/${method} failed (HTTP ${res.statusCode}): ${text.slice(0, 300)}`));
+            finishReject(new Error(`${service}/${method} failed (HTTP ${res.statusCode}): ${text.slice(0, 300)}`));
             return;
           }
           try {
-            resolve(text ? JSON.parse(text) : {});
+            finishResolve(text ? JSON.parse(text) : {});
           } catch (err) {
-            reject(new Error(`${service}/${method} invalid JSON: ${err.message}`));
+            finishReject(new Error(`${service}/${method} invalid JSON: ${err.message}`));
+          }
+        });
+        res.on('error', (err) => {
+          finishReject(err || new Error(`${service}/${method} response stream error`));
+        });
+        res.on('aborted', () => {
+          if (!ended) {
+            const err = new Error(`${service}/${method} response aborted prematurely`);
+            err.code = 'ECONNRESET';
+            finishReject(err);
+          }
+        });
+        res.on('close', () => {
+          if (!ended && !res.complete) {
+            const err = new Error(`${service}/${method} connection closed before response ended`);
+            err.code = 'ECONNRESET';
+            finishReject(err);
           }
         });
       },
     );
-    req.on('timeout', () => req.destroy(new Error(`${service}/${method} timed out after ${timeoutMs}ms`)));
-    req.on('error', reject);
+
+    const triggerTimeout = () => {
+      const err = new Error(`${service}/${method} timed out after ${effectiveTimeoutMs}ms`);
+      err.code = 'ETIMEDOUT';
+      finishReject(err);
+      try {
+        req.destroy(err);
+      } catch {
+        // Ignore destroy errors
+      }
+    };
+
+    hardTimer = setTimeout(triggerTimeout, effectiveTimeoutMs);
+    if (typeof hardTimer.unref === 'function') hardTimer.unref();
+
+    req.on('timeout', triggerTimeout);
+    req.on('error', finishReject);
+    req.on('close', () => {
+      if (!gotResponse && !settled) {
+        const err = new Error(`${service}/${method} connection closed before response`);
+        err.code = 'ECONNRESET';
+        finishReject(err);
+      }
+    });
     req.end(payload);
   });
 }
@@ -442,19 +609,325 @@ const CONV_SVC = 'product.v1.ConversationService';
 const LS_SVC = 'exa.language_server_pb.LanguageServerService';
 const MODEL_CONFIG_TTL_MS = 5 * 60_000;
 const MODEL_CONFIG_FAIL_TTL_MS = 15_000;
+const PROJECT_META_TTL_MS = 60_000;
+const PROJECT_META_FAIL_TTL_MS = 15_000;
+const PROJECT_META_MAX_ENTRIES = 120;
 
 let modelConfigCache = { endpoint: '', expiresAt: 0, data: null, lookup: null, models: null };
+const projectMetaCache = new Map(); // cacheKey -> { expiresAt, diskStamp, meta }
 
 export function resetModelConfigCache() {
   modelConfigCache = { endpoint: '', expiresAt: 0, data: null, lookup: null, models: null };
 }
 
-export async function createConversation({ projectId, environmentId, title, model, tags, promptText }) {
-  const buildBody = (includeProject) => {
+export function resetProjectMetadataCache() {
+  projectMetaCache.clear();
+}
+
+function normalizeProjectId(raw) {
+  const id = String(raw || '').trim();
+  if (!id || id.toLowerCase() === 'outside-of-project') return '';
+  return id;
+}
+
+function isSafeProjectFileId(id) {
+  return Boolean(id && /^[A-Za-z0-9._-]+$/.test(id) && !id.includes('..'));
+}
+
+function extractProjectNameFromRecord(projectObj, expectedId = '') {
+  if (!projectObj || typeof projectObj !== 'object') return '';
+  const recId = String(projectObj.id || expectedId || '').trim().toLowerCase();
+  if (recId === 'outside-of-project') return '';
+  const rawName = String(
+    projectObj.name ?? projectObj.displayName ?? projectObj.title ?? '',
+  ).trim();
+  if (!rawName || rawName.toLowerCase() === 'outside-of-project') return '';
+  return rawName;
+}
+
+function extractProjectFolderUris(projectObj) {
+  const resources = Array.isArray(projectObj?.projectResources?.resources)
+    ? projectObj.projectResources.resources
+    : [];
+  const uris = [];
+  const seen = new Set();
+  for (const r of resources) {
+    const uri = String(
+      r?.gitFolder?.folderUri || r?.folder?.folderUri || r?.folderUri || '',
+    ).trim();
+    if (uri && !seen.has(uri)) {
+      seen.add(uri);
+      uris.push(uri);
+    }
+  }
+  return uris;
+}
+
+function getProjectConfigFilePath(projectId, env = process.env, homeDir = homedir()) {
+  if (!isSafeProjectFileId(projectId)) return '';
+  return join(getGeminiDir(env, homeDir), 'config', 'projects', `${projectId}.json`);
+}
+
+function readProjectDiskStamp(filePath) {
+  if (!filePath) return '-';
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile()) return '-';
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return '-';
+  }
+}
+
+function readProjectFromDisk(filePath) {
+  if (!filePath || !existsSync(filePath)) return { found: false, project: null };
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object') return { found: false, project: null };
+    return { found: true, project: parsed };
+  } catch {
+    return { found: false, project: null };
+  }
+}
+
+function setProjectMetaCacheEntry(cacheKey, entry) {
+  if (!projectMetaCache.has(cacheKey) && projectMetaCache.size >= PROJECT_META_MAX_ENTRIES) {
+    projectMetaCache.delete(projectMetaCache.keys().next().value);
+  }
+  projectMetaCache.set(cacheKey, entry);
+}
+
+export async function readProject(projectId, timeoutMs = 3000) {
+  const id = normalizeProjectId(projectId);
+  if (!id) return { notFoundOnDisk: true };
+  return connectPost(LS_SVC, 'ReadProject', { id }, timeoutMs);
+}
+
+/**
+ * Resolves Antigravity Project metadata for `projectId` with lightweight TTL caching.
+ * Primary source: `exa.language_server_pb.LanguageServerService/ReadProject` (`{ id }`).
+ * Offline fallback: `<geminiDir>/config/projects/<projectId>.json`.
+ * Never throws; returns empty `name` when outside a project or metadata is unavailable.
+ */
+export async function getProjectMetadata(projectId, options = {}) {
+  const {
+    timeoutMs = 2500,
+    forceRefresh = false,
+    allowCachedOnly = false,
+    allowDiskFallback = true,
+    env = process.env,
+    homeDir = homedir(),
+  } = options || {};
+
+  const id = normalizeProjectId(projectId);
+  const emptyMeta = {
+    ok: false,
+    id: '',
+    name: '',
+    source: '',
+    found: false,
+    notFound: false,
+    isWorkspaceOnly: false,
+    folderUris: [],
+  };
+  if (!id) return emptyMeta;
+
+  const nowMs = Date.now();
+  const usingDefaultEnv = env === process.env && homeDir === homedir();
+  const ep = usingDefaultEnv ? resolveLsEndpoint() : null;
+  const endpointKey = ep?.address || '';
+  const geminiDir = getGeminiDir(env, homeDir);
+  const cacheKey = `${endpointKey}|${geminiDir}|${id}`;
+  const diskPath = allowDiskFallback ? getProjectConfigFilePath(id, env, homeDir) : '';
+  const diskStamp = diskPath ? readProjectDiskStamp(diskPath) : '-';
+
+  const cached = projectMetaCache.get(cacheKey);
+  if (!forceRefresh && cached && cached.expiresAt > nowMs && cached.diskStamp === diskStamp) {
+    return cached.meta;
+  }
+  if (allowCachedOnly) {
+    return cached ? cached.meta : { ...emptyMeta, id };
+  }
+
+  let lsNotFound = false;
+  if (ep) {
+    try {
+      const res = await readProject(id, timeoutMs);
+      if (!res?.notFoundOnDisk && res?.project && typeof res.project === 'object') {
+        const name = extractProjectNameFromRecord(res.project, id);
+        const meta = {
+          ok: Boolean(name),
+          id,
+          name,
+          source: 'ls',
+          found: true,
+          notFound: false,
+          isWorkspaceOnly: Boolean(res.project.isWorkspaceOnly),
+          folderUris: extractProjectFolderUris(res.project),
+        };
+        setProjectMetaCacheEntry(cacheKey, {
+          expiresAt: nowMs + (name ? PROJECT_META_TTL_MS : PROJECT_META_FAIL_TTL_MS),
+          diskStamp,
+          meta,
+        });
+        return meta;
+      }
+      if (res?.notFoundOnDisk) {
+        lsNotFound = true;
+      }
+    } catch {
+      // LS offline, busy, or ReadProject unsupported; fall through to local disk metadata
+    }
+  }
+
+  if (allowDiskFallback && diskPath) {
+    const disk = readProjectFromDisk(diskPath);
+    if (disk.found && disk.project) {
+      const name = extractProjectNameFromRecord(disk.project, id);
+      const meta = {
+        ok: Boolean(name),
+        id,
+        name,
+        source: 'disk',
+        found: true,
+        notFound: false,
+        isWorkspaceOnly: Boolean(disk.project.isWorkspaceOnly),
+        folderUris: extractProjectFolderUris(disk.project),
+      };
+      setProjectMetaCacheEntry(cacheKey, {
+        expiresAt: nowMs + (name ? PROJECT_META_TTL_MS : PROJECT_META_FAIL_TTL_MS),
+        diskStamp,
+        meta,
+      });
+      return meta;
+    }
+  }
+
+  const missMeta = {
+    ok: false,
+    id,
+    name: '',
+    source: '',
+    found: false,
+    notFound: lsNotFound,
+    isWorkspaceOnly: false,
+    folderUris: [],
+  };
+  setProjectMetaCacheEntry(cacheKey, {
+    expiresAt: nowMs + PROJECT_META_FAIL_TTL_MS,
+    diskStamp,
+    meta: missMeta,
+  });
+  return missMeta;
+}
+
+export async function resolveProjectName(projectId, options = {}) {
+  const meta = await getProjectMetadata(projectId, options);
+  return meta?.name || '';
+}
+
+const MODEL_REJECTION_EXCLUDE_RE =
+  /timed\s*out|ETIMEDOUT|ECONNREFUSED|ECONNRESET|ENOTFOUND|EHOSTUNREACH|EAI_AGAIN|EPIPE|ERR_ABORTED|unauthenticated|permission_denied|\bHTTP\s+(?:401|403|408|429|501|502|503|504)\b|not\s+available\s+yet|404\s+page\s+not\s+found|\bunimplemented\b/i;
+const MODEL_REJECTION_SCOPE_ONLY_RE =
+  /(?:project|environment|workspace)(?:Id)?\b.*(?:not\s+found|invalid|unknown|missing)|(?:not\s+found|invalid|unknown)\s+(?:project|environment|workspace)\b/i;
+const MODEL_REJECTION_HTTP_RE = /\bHTTP\s+(?:400|404|422)\b/i;
+const MODEL_REJECTION_CONNECT_RE =
+  /\b(?:invalid_argument|unrecognized\s+enum|failed_precondition|out_of_range)\b|(?:invalid|unsupported|unknown|unrecognized|not\s+found|not\s+allowed|not\s+available|cannot\s+resolve|failed\s+to\s+resolve|disallowed|forbidden|rejected)[^\r\n]{0,80}(?:model|enum|alias|slug|variant)|(?:model|enum|alias|slug|variant)[^\r\n]{0,80}(?:invalid|unsupported|unknown|unrecognized|not\s+found|not\s+allowed|not\s+available|cannot\s+resolve|failed\s+to\s+resolve|disallowed|forbidden|rejected)|\bHTTP\s+500\b[^\r\n]*(?:model|enum|resolveProductAPIModel|unrecognized)/i;
+
+const TRANSPORT_ERROR_CODES = new Set([
+  'ETIMEDOUT',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ENOTFOUND',
+  'EHOSTUNREACH',
+  'EAI_AGAIN',
+  'EPIPE',
+  'ERR_ABORTED',
+]);
+
+function isTransportOrAuthError(err) {
+  if (!err) return false;
+  const code = String(err.code || '').trim().toUpperCase();
+  if (TRANSPORT_ERROR_CODES.has(code)) {
+    return true;
+  }
+  const msg = String(err.message || err || '').trim();
+  return !msg || MODEL_REJECTION_EXCLUDE_RE.test(msg);
+}
+
+/**
+ * Classifies whether a CreateConversation error reflects a rejected model/enum argument
+ * (safe to fall back to empty CreateConversation + SendUserCascadeMessage) rather than a
+ * network timeout, auth failure, missing route, or invalid project/environment scope.
+ */
+export function isModelRejectionError(err) {
+  if (isTransportOrAuthError(err)) return false;
+  const msg = String(err.message || err || '').trim();
+  if (MODEL_REJECTION_SCOPE_ONLY_RE.test(msg) && !/\bmodel\b|\benum\b/i.test(msg)) {
+    return false;
+  }
+  return MODEL_REJECTION_HTTP_RE.test(msg) || MODEL_REJECTION_CONNECT_RE.test(msg);
+}
+
+function toWorkspaceFileUri(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (/^file:/i.test(s)) return s;
+  try {
+    return pathToFileURL(resolve(s)).href;
+  } catch {
+    return '';
+  }
+}
+
+function normalizeWorkspaceUrisInput(workspacePath, workspaceUris) {
+  const out = [];
+  const seen = new Set();
+  const push = (val) => {
+    const uri = toWorkspaceFileUri(val);
+    if (uri && !seen.has(uri)) {
+      seen.add(uri);
+      out.push(uri);
+    }
+  };
+  if (Array.isArray(workspaceUris)) {
+    for (const item of workspaceUris) push(item);
+  }
+  if (workspacePath) push(workspacePath);
+  return out;
+}
+
+const UNKNOWN_CREATE_CONV_OPTIONAL_FIELD_RE =
+  /(?:(?:unknown\s+field|cannot\s+find\s+field|no\s+field\s+named|invalid\s+field|unmarshal|field[^\r\n]*not\s+found)[^\r\n]*(?:workspaceUris|conversationGroupId)|(?:workspaceUris|conversationGroupId)[^\r\n]*(?:is\s+unknown|unknown(?:\s+field)?|cannot\s+find\s+field|not\s+found|invalid\s+field))/i;
+
+export async function createConversation({
+  projectId,
+  environmentId,
+  workspacePath,
+  workspaceUris,
+  conversationGroupId,
+  title,
+  model,
+  tags,
+  promptText,
+}) {
+  const resolvedWorkspaceUris = normalizeWorkspaceUrisInput(workspacePath, workspaceUris);
+  const cleanGroupId = String(conversationGroupId || '').trim();
+  const buildBody = ({
+    includeProject = true,
+    includeWorkspaceUris = true,
+    includeGroupId = true,
+  } = {}) => {
     const body = {};
     if (includeProject && projectId && projectId !== 'outside-of-project') {
       body.projectId = projectId;
       if (environmentId) body.environmentId = environmentId;
+    }
+    if (includeWorkspaceUris && resolvedWorkspaceUris.length > 0) {
+      body.workspaceUris = resolvedWorkspaceUris;
+    }
+    if (includeGroupId && cleanGroupId) {
+      body.conversationGroupId = cleanGroupId;
     }
     if (title) body.title = title;
     if (model) body.model = model;
@@ -464,19 +937,80 @@ export async function createConversation({ projectId, environmentId, title, mode
   };
 
   try {
-    const res = await connectPost(CONV_SVC, 'CreateConversation', buildBody(true), 15000);
+    const res = await connectPost(
+      CONV_SVC,
+      'CreateConversation',
+      buildBody({ includeProject: true, includeWorkspaceUris: true, includeGroupId: true }),
+      15000,
+    );
     return res.conversation || res;
   } catch (err) {
-    if (projectId && projectId !== 'outside-of-project') {
-      const retryRes = await connectPost(CONV_SVC, 'CreateConversation', buildBody(false), 15000);
-      return retryRes.conversation || retryRes;
+    if (isTransportOrAuthError(err) || (model && !isTierAlias(model) && isModelRejectionError(err))) {
+      throw err;
+    }
+    const errMsg = String(err?.message || '');
+    const hasOptionalFields = resolvedWorkspaceUris.length > 0 || Boolean(cleanGroupId);
+    const canRetryWithoutProject = Boolean(projectId && projectId !== 'outside-of-project');
+
+    if (hasOptionalFields && UNKNOWN_CREATE_CONV_OPTIONAL_FIELD_RE.test(errMsg)) {
+      try {
+        const retryRes = await connectPost(
+          CONV_SVC,
+          'CreateConversation',
+          buildBody({ includeProject: true, includeWorkspaceUris: false, includeGroupId: false }),
+          15000,
+        );
+        return retryRes.conversation || retryRes;
+      } catch (retryErr) {
+        if (
+          canRetryWithoutProject &&
+          !isTransportOrAuthError(retryErr) &&
+          !(model && !isTierAlias(model) && isModelRejectionError(retryErr))
+        ) {
+          const fallbackRes = await connectPost(
+            CONV_SVC,
+            'CreateConversation',
+            buildBody({ includeProject: false, includeWorkspaceUris: false, includeGroupId: false }),
+            15000,
+          );
+          return fallbackRes.conversation || fallbackRes;
+        }
+        throw retryErr;
+      }
+    }
+
+    if (canRetryWithoutProject) {
+      try {
+        const retryRes = await connectPost(
+          CONV_SVC,
+          'CreateConversation',
+          buildBody({ includeProject: false, includeWorkspaceUris: true, includeGroupId: true }),
+          15000,
+        );
+        return retryRes.conversation || retryRes;
+      } catch (retryErr) {
+        if (
+          hasOptionalFields &&
+          !isTransportOrAuthError(retryErr) &&
+          UNKNOWN_CREATE_CONV_OPTIONAL_FIELD_RE.test(String(retryErr?.message || ''))
+        ) {
+          const fallbackRes = await connectPost(
+            CONV_SVC,
+            'CreateConversation',
+            buildBody({ includeProject: false, includeWorkspaceUris: false, includeGroupId: false }),
+            15000,
+          );
+          return fallbackRes.conversation || fallbackRes;
+        }
+        throw retryErr;
+      }
     }
     throw err;
   }
 }
 
-export async function getConversation(conversationId) {
-  return connectPost(CONV_SVC, 'GetConversation', { conversationId }, 6000);
+export async function getConversation(conversationId, timeoutMs = 6000) {
+  return connectPost(CONV_SVC, 'GetConversation', { conversationId }, timeoutMs);
 }
 
 export async function listConversations(params = {}) {
@@ -500,7 +1034,7 @@ export function extractModelInfoFromGeneratorMetadata(res) {
   for (let i = list.length - 1; i >= 0; i--) {
     const chat = list[i]?.chatModel;
     if (!chat || typeof chat !== 'object') continue;
-    const displayName = String(chat.modelDisplayName || '').trim();
+    const displayName = sanitizeModelDisplayText(chat.modelDisplayName || '');
     const responseModel = String(chat.responseModel || '').trim();
     const modelEnum = String(
       chat.model || chat.usage?.model || chat.customMetadata?.model_enum || '',
@@ -510,6 +1044,105 @@ export function extractModelInfoFromGeneratorMetadata(res) {
     }
   }
   return null;
+}
+
+function toNonNegInt(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return Math.round(num);
+}
+
+function normalizeUsageModelKey(chat) {
+  const raw = String(chat?.modelDisplayName || chat?.responseModel || chat?.model || '').trim();
+  if (!raw) return '_default';
+  return raw.replace(/\s*\([^)]*\)\s*/g, ' ').trim().toLowerCase() || '_default';
+}
+
+/**
+ * Extracts cumulative token usage, current context window occupancy, compact limit,
+ * and compaction count from GetCascadeTrajectoryGeneratorMetadata output.
+ */
+export function extractUsageFromGeneratorMetadata(res) {
+  const list = Array.isArray(res?.generatorMetadata) ? res.generatorMetadata : [];
+  if (list.length === 0) return null;
+
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheReadTokens = 0;
+  let contextTokens = 0;
+  let compactLimit = 0;
+  let dropCompacts = 0;
+  const checkpointIndices = new Set();
+  const prevUsedByModel = new Map();
+
+  for (let i = 0; i < list.length; i++) {
+    const chat = list[i]?.chatModel;
+    if (!chat || typeof chat !== 'object') continue;
+
+    const usage = chat.usage && typeof chat.usage === 'object' ? chat.usage : {};
+    const inp = toNonNegInt(usage.inputTokens);
+    const out = toNonNegInt(usage.outputTokens);
+    const cache = toNonNegInt(usage.cacheReadTokens);
+
+    inputTokens += inp;
+    outputTokens += out;
+    cacheReadTokens += cache;
+
+    const startMeta =
+      chat.chatStartMetadata && typeof chat.chatStartMetadata === 'object'
+        ? chat.chatStartMetadata
+        : null;
+    const cpRaw = startMeta?.checkpointIndex;
+    const cpIdx = cpRaw !== undefined && cpRaw !== null && cpRaw !== '' ? Number(cpRaw) : -1;
+    if (Number.isInteger(cpIdx) && cpIdx >= 0) {
+      checkpointIndices.add(cpIdx);
+    }
+
+    const ctxMeta =
+      startMeta?.contextWindowMetadata && typeof startMeta.contextWindowMetadata === 'object'
+        ? startMeta.contextWindowMetadata
+        : null;
+    const reportedMax = toNonNegInt(ctxMeta?.maxContextTokens);
+    if (reportedMax > 0) {
+      compactLimit = reportedMax;
+    }
+
+    const providerInput = inp + cache;
+    const estimatedUsed = toNonNegInt(ctxMeta?.estimatedTokensUsed);
+    const used = providerInput > 0 ? providerInput : estimatedUsed;
+    if (used > 0) {
+      const modelKey = normalizeUsageModelKey(chat);
+      const prevUsed = prevUsedByModel.get(modelKey) || 0;
+      if (prevUsed > 0 && used < prevUsed * 0.72 && prevUsed - used > 30000) {
+        dropCompacts++;
+      }
+      prevUsedByModel.set(modelKey, used);
+      contextTokens = used;
+    }
+  }
+
+  const totalTokens = inputTokens + cacheReadTokens + outputTokens;
+  if (totalTokens <= 0 && contextTokens <= 0) {
+    return null;
+  }
+
+  const compactCount = Math.max(checkpointIndices.size, dropCompacts);
+  const compactPercent =
+    compactLimit > 0
+      ? Math.min(100, Math.max(0, Math.round((contextTokens / compactLimit) * 100)))
+      : null;
+
+  return {
+    totalTokens,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    contextTokens,
+    compactLimit,
+    compactPercent,
+    compactCount,
+    source: 'ls',
+  };
 }
 
 export async function getCascadeTrajectoryGeneratorMetadata(cascadeId, timeoutMs = 4000) {
@@ -523,57 +1156,42 @@ export async function getCascadeTrajectoryGeneratorMetadata(cascadeId, timeoutMs
 }
 
 /**
- * Safely fetches the latest generator model metadata for a conversation without throwing on
+ * Safely fetches the latest generator model & usage metadata for a conversation without throwing on
  * offline/busy LS instances. Distinguishes `{ ok: true }` from `{ ok: false }` for caching.
  */
 export async function getThreadGeneratorModel(cascadeId, timeoutMs = 4000) {
-  if (!cascadeId) return { ok: false, info: null, count: 0 };
+  if (!cascadeId) return { ok: false, info: null, usage: null, count: 0 };
   try {
     const res = await getCascadeTrajectoryGeneratorMetadata(cascadeId, timeoutMs);
     const list = Array.isArray(res?.generatorMetadata) ? res.generatorMetadata : [];
-    return { ok: true, info: extractModelInfoFromGeneratorMetadata(res), count: list.length };
+    return {
+      ok: true,
+      info: extractModelInfoFromGeneratorMetadata(res),
+      usage: extractUsageFromGeneratorMetadata(res),
+      count: list.length,
+    };
   } catch {
-    return { ok: false, info: null, count: 0 };
+    return { ok: false, info: null, usage: null, count: 0 };
   }
 }
 
-/** Builds an enum/modelId -> label lookup and concrete selectable model catalog from GetCascadeModelConfigData output. */
+/** Builds an enum/modelId -> label lookup from GetCascadeModelConfigData output. */
 export function buildModelConfigLookup(data) {
   const byEnum = new Map();
   const byId = new Map();
-  const enumToId = new Map();
-  const labelToId = new Map();
-  const models = [];
-  const seenIds = new Set();
   const configs = Array.isArray(data?.clientModelConfigs) ? data.clientModelConfigs : [];
   for (const cfg of configs) {
-    const label = String(cfg?.label || '').trim();
+    const label = sanitizeModelDisplayText(cfg?.label || '');
     if (!label) continue;
     const modelEnum = String(cfg?.modelOrAlias?.model || '').trim();
     if (modelEnum) byEnum.set(modelEnum, label);
-    const rawModelId = String(cfg?.modelId || '').trim();
-    const modelId = rawModelId.toLowerCase();
+    const modelId = String(cfg?.modelId || cfg?.id || '').trim().toLowerCase();
     if (modelId) {
       byId.set(modelId, label);
       byId.set(modelId.replace(/-tiered-/g, '-'), label);
-      if (modelEnum && !enumToId.has(modelEnum)) {
-        enumToId.set(modelEnum, rawModelId);
-      }
-      const lowerLabel = label.toLowerCase();
-      if (!labelToId.has(lowerLabel)) {
-        labelToId.set(lowerLabel, rawModelId);
-      }
-      if (cfg?.disabled !== true && !seenIds.has(modelId)) {
-        seenIds.add(modelId);
-        models.push({
-          id: rawModelId,
-          label,
-          modelEnum,
-        });
-      }
     }
   }
-  return { byEnum, byId, enumToId, labelToId, models };
+  return { byEnum, byId };
 }
 
 /** Resolves a model enum or slug against a prebuilt GetCascadeModelConfigData lookup. */
@@ -585,32 +1203,6 @@ export function resolveModelLabelFromLookup(rawModel, lookup) {
   if (lookup.byId?.has(lower)) return lookup.byId.get(lower);
   const untiered = lower.replace(/-tiered-/g, '-');
   if (lookup.byId?.has(untiered)) return lookup.byId.get(untiered);
-  return '';
-}
-
-/**
- * Resolves a concrete selectable `modelId` (preserving effort suffix such as `-xhigh`)
- * from generator metadata or displayName/slug using a prebuilt GetCascadeModelConfigData lookup.
- */
-export function resolveConcreteModelIdFromLookup(info, lookup) {
-  if (!info || !lookup) return '';
-  const modelEnum = String(info.modelEnum || '').trim();
-  if (modelEnum && lookup.enumToId?.has(modelEnum)) {
-    return lookup.enumToId.get(modelEnum);
-  }
-  const displayName = String(info.displayName || '').trim().toLowerCase();
-  if (displayName && lookup.labelToId?.has(displayName)) {
-    return lookup.labelToId.get(displayName);
-  }
-  const rawSlug = String(info.responseModel || info.modelSlug || '').trim();
-  if (rawSlug) {
-    const lower = rawSlug.toLowerCase();
-    const untiered = lower.replace(/-tiered-/g, '-');
-    const matched = (lookup.models || []).find(
-      (m) => m.id.toLowerCase() === lower || m.id.toLowerCase() === untiered,
-    );
-    if (matched) return matched.id;
-  }
   return '';
 }
 
@@ -676,13 +1268,16 @@ export function extractSelectableModels(data) {
 
   const groupedRaw = data?.groupedModels && typeof data.groupedModels === 'object' ? data.groupedModels : {};
   const groupedEntries = Object.entries(groupedRaw).map(([familyKey, meta]) => {
-    const displayName = String(meta?.displayName || '').trim();
+    const displayName = sanitizeModelDisplayText(meta?.displayName || '');
     const levelsRaw = Array.isArray(meta?.supportedThinkingLevels) ? meta.supportedThinkingLevels : [];
-    const levels = levelsRaw.map((lv) => ({
-      suffix: String(lv?.thinkingSuffix || '').trim().toLowerCase(),
-      displayName: String(lv?.thinkingDisplayName || '').trim(),
-      displayLower: String(lv?.thinkingDisplayName || '').trim().toLowerCase(),
-    }));
+    const levels = levelsRaw.map((lv) => {
+      const levelDisplay = sanitizeModelDisplayText(lv?.thinkingDisplayName || '');
+      return {
+        suffix: String(lv?.thinkingSuffix || '').trim().toLowerCase(),
+        displayName: levelDisplay,
+        displayLower: levelDisplay.toLowerCase(),
+      };
+    });
     return {
       familyKey,
       familyKeyLower: familyKey.toLowerCase(),
@@ -703,12 +1298,12 @@ export function extractSelectableModels(data) {
 
   for (const cfg of configs) {
     if (!cfg || cfg.disabled) continue;
-    const label = String(cfg.label || '').trim();
+    const label = sanitizeModelDisplayText(cfg.label || '');
     if (!label) continue;
 
     const modelEnum = String(cfg?.modelOrAlias?.model || '').trim();
     const modelAlias = String(cfg?.modelOrAlias?.alias || '').trim();
-    const modelId = String(cfg?.modelId || '').trim();
+    const modelId = String(cfg?.modelId || cfg?.id || '').trim();
     const id = modelId || modelEnum || modelAlias || label;
     const dedupKey = modelEnum || modelAlias || modelId.toLowerCase() || label.toLowerCase();
     if (seenKeys.has(dedupKey)) continue;
@@ -743,11 +1338,11 @@ export function extractSelectableModels(data) {
       modelOrAlias,
       label,
       familyId: groupMeta.familyId,
-      familyName: groupMeta.familyName,
-      thinkingLevel: groupMeta.thinkingDisplayName || groupMeta.thinkingSuffix || '',
-      tagTitle: String(cfg.tagTitle || '').trim(),
-      tagDescription: String(cfg.tagDescription || '').trim(),
-      description: String(cfg.description || '').trim(),
+      familyName: sanitizeModelDisplayText(groupMeta.familyName),
+      thinkingLevel: sanitizeModelDisplayText(groupMeta.thinkingDisplayName || groupMeta.thinkingSuffix || ''),
+      tagTitle: sanitizeModelDisplayText(cfg.tagTitle || ''),
+      tagDescription: sanitizeModelDisplayText(cfg.tagDescription || ''),
+      description: sanitizeModelDisplayText(cfg.description || ''),
       quotaInfo,
       isDefault,
       isRecommended: Boolean(cfg.isRecommended),
@@ -776,10 +1371,10 @@ export function extractSelectableModels(data) {
     ordered = [];
     const placed = new Set();
     for (const grp of sortGroups) {
-      const groupName = String(grp?.groupName || '').trim();
+      const groupName = sanitizeModelDisplayText(grp?.groupName || '');
       const labels = Array.isArray(grp?.modelLabels) ? grp.modelLabels : [];
       for (const rawLbl of labels) {
-        const lbl = String(rawLbl || '').trim();
+        const lbl = sanitizeModelDisplayText(rawLbl || '');
         if (!lbl) continue;
         const hit = byLabelExact.get(lbl) || byLabelLower.get(lbl.toLowerCase()) || null;
         if (hit && !placed.has(hit)) {
@@ -820,16 +1415,6 @@ export function extractSelectableModels(data) {
   return ordered.map(({ _thinkingRank, ...cleanItem }) => cleanItem);
 }
 
-function emptyLookup() {
-  return {
-    byEnum: new Map(),
-    byId: new Map(),
-    enumToId: new Map(),
-    labelToId: new Map(),
-    models: [],
-  };
-}
-
 async function getModelConfigDataCached({
   timeoutMs = 3000,
   allowCachedOnly = false,
@@ -862,7 +1447,7 @@ async function getModelConfigDataCached({
     return {
       ok: false,
       data: null,
-      lookup: emptyLookup(),
+      lookup: { byEnum: new Map(), byId: new Map() },
       models: [],
       error: 'No cached model catalog',
     };
@@ -882,7 +1467,7 @@ async function getModelConfigDataCached({
     return { ok: true, data: res, lookup, models, error: '' };
   } catch (err) {
     const preserved = sameEndpoint && modelConfigCache.data ? modelConfigCache : null;
-    const lookup = preserved?.lookup || emptyLookup();
+    const lookup = preserved?.lookup || { byEnum: new Map(), byId: new Map() };
     const models = preserved?.models || [];
     modelConfigCache = {
       endpoint: endpointKey,
@@ -932,10 +1517,6 @@ export async function getSelectableModels({
   return catalog.models;
 }
 
-export async function listAvailableModels({ timeoutMs = 3000, forceRefresh = false } = {}) {
-  return getSelectableModels({ timeoutMs, forceRefresh });
-}
-
 /**
  * Constructs a protobuf-JSON payload for `LanguageServerService/SendUserCascadeMessage`.
  * Sets `cascadeConfig.plannerConfig.planModel` and `requestedModel` when a concrete model
@@ -958,9 +1539,15 @@ export function buildSendUserCascadeMessagePayload(conversationId, message, opti
 
   const rawOrAlias =
     options.modelOrAlias && typeof options.modelOrAlias === 'object' ? options.modelOrAlias : null;
-  let modelEnum = String(options.modelEnum || rawOrAlias?.model || '').trim();
+  const rawEnumCandidate = String(options.modelEnum || rawOrAlias?.model || '').trim();
+  let modelEnum = /^MODEL_(?!ALIAS_)/i.test(rawEnumCandidate) ? rawEnumCandidate : '';
   let modelAlias = String(options.modelAlias || rawOrAlias?.alias || '').trim();
-  const rawModel = String(options.model || options.modelId || '').trim();
+  const rawModel = String(
+    options.modelId ||
+      options.model ||
+      (!modelEnum && rawEnumCandidate && !/^MODEL_ALIAS_/i.test(rawEnumCandidate) ? rawEnumCandidate : '') ||
+      '',
+  ).trim();
 
   if (!modelEnum && !modelAlias && rawModel) {
     if (/^MODEL_ALIAS_/i.test(rawModel)) {
@@ -975,6 +1562,8 @@ export function buildSendUserCascadeMessagePayload(conversationId, message, opti
     requestedModel = { model: modelEnum };
   } else if (modelAlias) {
     requestedModel = { alias: modelAlias };
+  } else if (rawModel && !isTierAlias(rawModel) && !/\s|[()（）]/.test(rawModel)) {
+    requestedModel = { model: rawModel };
   }
 
   const hasCustomCascadeConfig =
@@ -1010,28 +1599,35 @@ export async function sendUserCascadeMessage(conversationId, message, options = 
       resolvedOpts.modelOrAlias?.alias,
   );
   const rawModel = String(resolvedOpts.model || resolvedOpts.modelId || '').trim();
+  const cleanLabel = sanitizeModelDisplayText(rawModel);
 
   if (!hasExplicitEnumOrAlias && rawModel && !/^MODEL_/i.test(rawModel)) {
     const models = await getSelectableModels({ timeoutMs: 2500 });
     const lower = rawModel.toLowerCase();
+    const cleanLower = cleanLabel.toLowerCase();
     const matched =
       models.find(
         (m) =>
           m.id === rawModel ||
           m.modelId === rawModel ||
           m.modelEnum === rawModel ||
-          m.label === rawModel,
+          m.label === rawModel ||
+          (cleanLabel && m.label === cleanLabel),
       ) ||
       models.find(
         (m) =>
           m.id.toLowerCase() === lower ||
           m.modelId.toLowerCase() === lower ||
-          m.label.toLowerCase() === lower,
+          m.label.toLowerCase() === lower ||
+          (cleanLower && m.label.toLowerCase() === cleanLower),
       ) ||
       null;
     if (matched) {
       if (matched.modelEnum) resolvedOpts.modelEnum = matched.modelEnum;
       if (matched.modelOrAlias) resolvedOpts.modelOrAlias = matched.modelOrAlias;
+      if (matched.modelId || matched.id) {
+        resolvedOpts.modelId = matched.modelId || matched.id;
+      }
     }
   }
 
@@ -1042,4 +1638,69 @@ export async function sendUserCascadeMessage(conversationId, message, options = 
     payload,
     resolvedOpts.timeoutMs || 10000,
   );
+}
+
+const CASCADE_NOT_RUNNING_ERR_RE =
+  /cascade\s+not\s+found|run\s+state\s+not\s+found|not\s+running|already\s+idle|no\s+active\s+(?:cascade|invocation|run)/i;
+const TRANSPORT_OR_AUTH_ERR_RE =
+  /not\s+available\s+yet|timed\s+out|ETIMEDOUT|ECONNREFUSED|ECONNRESET|ENOTFOUND|EHOSTUNREACH|invalid_argument|unauthenticated|permission_denied|unimplemented|404\s+page\s+not\s+found|\bHTTP\s+(?:401|403|501|502|503|504)\b/i;
+
+/**
+ * Classifies whether an error returned by CancelCascadeInvocation indicates the target
+ * cascade has already finished / has no active run state rather than a transport, auth,
+ * validation, or generic 5xx server failure.
+ */
+export function isCascadeNotRunningError(err) {
+  if (!err) return false;
+  const code = String(err.code || '').trim().toUpperCase();
+  if (
+    code === 'ETIMEDOUT' ||
+    code === 'ECONNREFUSED' ||
+    code === 'ECONNRESET' ||
+    code === 'ENOTFOUND' ||
+    code === 'EHOSTUNREACH'
+  ) {
+    return false;
+  }
+  const msg = String(err.message || err || '');
+  if (!msg || TRANSPORT_OR_AUTH_ERR_RE.test(msg)) {
+    return false;
+  }
+  return CASCADE_NOT_RUNNING_ERR_RE.test(msg);
+}
+
+/**
+ * Cancels an active cascade invocation via `exa.language_server_pb.LanguageServerService/CancelCascadeInvocation`.
+ * Request payload strictly uses `{ cascadeId, killBackgroundTasks, notifyParent? }`.
+ * Propagates transport/auth/5xx errors without swallowing them.
+ */
+export async function cancelCascadeInvocation(
+  conversationId,
+  { killBackgroundTasks = true, notifyParent, timeoutMs = 8000 } = {},
+) {
+  const cascadeId = String(conversationId || '').trim();
+  if (!cascadeId) {
+    throw new Error('conversationId is required for CancelCascadeInvocation.');
+  }
+  const payload = {
+    cascadeId,
+    killBackgroundTasks: Boolean(killBackgroundTasks),
+  };
+  if (notifyParent !== undefined && notifyParent !== null) {
+    payload.notifyParent = Boolean(notifyParent);
+  }
+  return connectPost(LS_SVC, 'CancelCascadeInvocation', payload, timeoutMs);
+}
+
+/**
+ * Force-stops an entire conversation and nested subagent cascade tree via
+ * `exa.language_server_pb.LanguageServerService/ForceStopCascadeTree`.
+ * Request payload strictly uses `{ conversationId }`.
+ */
+export async function forceStopCascadeTree(conversationId, { timeoutMs = 8000 } = {}) {
+  const convId = String(conversationId || '').trim();
+  if (!convId) {
+    throw new Error('conversationId is required for ForceStopCascadeTree.');
+  }
+  return connectPost(LS_SVC, 'ForceStopCascadeTree', { conversationId: convId }, timeoutMs);
 }

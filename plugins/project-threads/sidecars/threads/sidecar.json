@@ -2,16 +2,16 @@
   "command": "node",
   "args": ["main.mjs"],
   "restart_policy": "always",
-  "display_name": "项目线程",
-  "description": "项目多线协同看板：监控并行 Git 工作树与只读工作线程、查看提交与上下文消耗、派发后台线程并管理共享项目记忆。",
+  "display_name": "APT",
+  "description": "APT (Antigravity Project Threads) — Attention-first parallel engineering workspace live thread board: monitor parallel Git worktree threads, inspect commit/dirty status, dispatch background threads, and manage Shared Project Memory.",
   "has_web_ui": true,
   "ui_config": {
-    "display_name": "项目线程",
+    "display_name": "APT",
     "views": [
       {
         "path": "/",
         "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
-        "title": "项目线程"
+        "title": "APT"
       }
     ]
   }
