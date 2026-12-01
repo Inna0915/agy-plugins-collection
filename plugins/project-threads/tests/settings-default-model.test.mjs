@@ -1100,7 +1100,7 @@ test('static and protocol checks: hook DIRECTIVE_VERSION=18, skill, MCP, Sidecar
   const hookOut = JSON.parse(hookRes.stdout.trim());
   const injectedDirective = hookOut?.injectSteps?.[0]?.systemMessage?.systemMessage || '';
   assert.ok(injectedDirective.includes('dispatch_thread'), 'upgraded v15 -> v16 coordinator receives new directive');
-  assert.match(injectedDirective, /Read-only.*`createWorktree: false`.*autonomously decide.*`archive_thread`/i);
+  assert.match(injectedDirective, /Read-only.*`createWorktree: false`.*NOT.*silently auto-archive.*`archive_thread`/i);
   assert.match(
     injectedDirective,
     /Worktree threads.*`createWorktree: true`.*NOT.*auto-archive before user acceptance.*once the user confirms acceptance.*automatically call `archive_thread`/i,

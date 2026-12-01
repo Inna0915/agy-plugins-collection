@@ -513,6 +513,10 @@ test('No-schedule polling rule is enforced across AGENTS.md, SKILL.md, and hook-
   assert.match(agentsMd, /\[THREAD_COMPLETION_SYNC\]/);
   assert.match(skillMd, /schedule.*list_threads|严禁.*schedule/);
   assert.match(hookJs, /NEVER use `schedule` to poll worker threads.*list_threads/);
+  // No silent auto-archive on read-only research/review threads
+  assert.match(agentsMd, /read-only.*`createWorktree: false`.*NOT.*silently auto-archive/i);
+  assert.match(skillMd, /Read-only.*`createWorktree: false`.*NOT.*silently auto-archive/i);
+  assert.match(hookJs, /Read-only.*createWorktree: false.*NOT.*silently auto-archive/i);
 });
 
 test('Coordinator session telemetry extracts M-tokens, compaction, total steps, and avg TPS from transcript & SessionMonitor JSON, and renders cleanly on goal card', () => {

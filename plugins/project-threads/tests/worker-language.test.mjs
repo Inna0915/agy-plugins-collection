@@ -61,7 +61,7 @@ test('hook-handler v18 directive, SKILL.md, rules/AGENTS.md, and MCP schema enfo
   assert.match(hookHandler, /const\s+DIRECTIVE_VERSION\s*=\s*20\s*;/);
   assert.match(skillMd, /Follow the User's Language/i);
   assert.match(skillMd, /title.*taskPrompt.*active conversation language/i);
-  assert.match(skillMd, /Read-only.*`createWorktree:\s*false`.*autonomously decide.*`archive_thread`.*without asking the user/i);
+  assert.match(skillMd, /Read-only.*`createWorktree:\s*false`.*NOT.*silently auto-archive.*`archive_thread`.*user acknowledges/i);
   assert.match(
     skillMd,
     /Worktree threads.*`createWorktree:\s*true`.*NOT.*auto-archive before user acceptance.*once the user confirms acceptance.*automatically call `archive_thread`/i,
@@ -69,7 +69,7 @@ test('hook-handler v18 directive, SKILL.md, rules/AGENTS.md, and MCP schema enfo
   assert.doesNotMatch(skillMd, /NEVER auto-archive/i);
   assert.doesNotMatch(skillMd, /archive Worktree code threads once confirmed merged/i);
   assert.match(rulesMd, /title.*taskPrompt.*active conversation language/i);
-  assert.match(rulesMd, /read-only.*`createWorktree:\s*false`.*autonomously decide.*`archive_thread`.*without asking the user/i);
+  assert.match(rulesMd, /read-only.*`createWorktree:\s*false`.*NOT.*silently auto-archive.*`archive_thread`.*user acknowledges/i);
   assert.match(
     rulesMd,
     /Worktree threads.*`createWorktree:\s*true`.*NOT.*auto-archive before user acceptance.*once the user confirms acceptance.*automatically call `archive_thread`/i,
@@ -118,7 +118,7 @@ test('hook-handler v18 directive, SKILL.md, rules/AGENTS.md, and MCP schema enfo
   assert.match(directive, /Match the user's language/i);
   assert.match(directive, /`title` and `taskPrompt`/);
   assert.match(directive, /same language/i);
-  assert.match(directive, /Read-only.*`createWorktree: false`.*autonomously decide.*`archive_thread`.*without asking the user/i);
+  assert.match(directive, /Read-only.*`createWorktree: false`.*NOT.*silently auto-archive.*`archive_thread`.*user acknowledges/i);
   assert.match(
     directive,
     /Worktree threads.*`createWorktree: true`.*NOT.*auto-archive before user acceptance.*once the user confirms acceptance.*automatically call `archive_thread`/i,
