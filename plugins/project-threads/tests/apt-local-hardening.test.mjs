@@ -250,9 +250,14 @@ test('B2/B4: PreInvocation throttles lastStepCount writes, catches Round 2+ foll
   }
 });
 
-test('edit-integrity-guard, zh-CN default, 6500 summary preservation & getThreadDetail(includeFullReport)', async () => {
+test('edit-integrity-guard, no-schedule-polling rule, zh-CN default, 6500 summary preservation & getThreadDetail(includeFullReport)', async () => {
   const agentsMd = readFileSync(join(ROOT, 'rules', 'AGENTS.md'), 'utf8');
+  const skillMd = readFileSync(join(ROOT, 'skills', 'coord', 'SKILL.md'), 'utf8');
+  const hookJs = readFileSync(join(ROOT, 'scripts', 'hook-handler.mjs'), 'utf8');
   assert.match(agentsMd, /agy-fs\.mjs/);
+  assert.match(agentsMd, /No `schedule` Polling for Worker Threads/);
+  assert.match(skillMd, /No `schedule` Polling/);
+  assert.match(hookJs, /NEVER use `schedule` to poll worker threads/);
 
   const zhPrompt = buildWorkerPrompt({
     threadId: 'thr-001',
