@@ -37,6 +37,8 @@ const modelCache = new Map(); // cacheKey -> { stamp, model, _bytes, _seq }
 const usageCache = new Map(); // cacheKey -> { stamp, usage, _bytes, _seq }
 const durationCache = new Map(); // cacheKey -> { stamp, parsed, _bytes, _seq }
 const fullTranscriptCache = new Map(); // fullPath -> { stamp, onlyNonGeneric, byStepIndex, byLine, _bytes, _seq }
+const coordinatorMetricsCache = new Map(); // cacheKey -> { stamp, metrics, _bytes, _seq }
+const tpsMonitorSessionCache = new Map(); // filePath -> { stamp, data, _bytes, _seq }
 
 const CACHE_POOLS = {
   timeline: timelineCache,
@@ -221,6 +223,8 @@ export function resetTranscriptCaches({ resetLimits = true } = {}) {
   usageCache.clear();
   durationCache.clear();
   fullTranscriptCache.clear();
+  coordinatorMetricsCache.clear();
+  tpsMonitorSessionCache.clear();
   poolBytes.timeline = 0;
   poolBytes.activity = 0;
   poolBytes.model = 0;
@@ -2117,6 +2121,220 @@ export function extractTranscriptUsage(conversationId, overrideTranscriptPath = 
   const usage = extractUsageFromSteps(steps);
   lruSet(usageCache, cacheKey, { stamp, usage }, TRANSCRIPT_CACHE_MAX_ENTRIES);
   return usage;
+}
+
+export function extractCoordinatorMetricsFromSteps(steps) {
+  if (!Array.isArray(steps) || steps.length === 0) return null;
+  const base = extractUsageFromSteps(steps);
+  let plannerSteps = 0;
+  let maxStepIndex = -1;
+  let timedOutputTokens = 0;
+  let timedDurationMs = 0;
+  let prevStepTsMs = null;
+
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i];
+    if (!step || typeof step !== 'object') continue;
+    if (Number.isInteger(step.step_index) && step.step_index > maxStepIndex) {
+      maxStepIndex = step.step_index;
+    }
+    const curTsMs = parseStepTimestampMs(step.created_at ?? step.timestamp);
+    if (step.type === 'PLANNER_RESPONSE') {
+      const inp = toNonNegInt(step.input_tokens);
+      const cache = toNonNegInt(step.cache_read_tokens);
+      const out = toNonNegInt(step.output_tokens);
+      if (inp > 0 || cache > 0 || out > 0) {
+        plannerSteps++;
+      }
+      if (out > 0 && curTsMs !== null && prevStepTsMs !== null) {
+        const deltaMs = curTsMs - prevStepTsMs;
+        if (deltaMs >= 500 && deltaMs <= 600_000) {
+          timedOutputTokens += out;
+          timedDurationMs += deltaMs;
+        }
+      }
+    }
+    if (curTsMs !== null) prevStepTsMs = curTsMs;
+  }
+
+  const totalSteps = Math.max(steps.length, maxStepIndex >= 0 ? maxStepIndex + 1 : 0);
+  if (!base && totalSteps <= 0) return null;
+  const avgTps =
+    timedDurationMs > 0 && timedOutputTokens > 0
+      ? Math.round((timedOutputTokens / (timedDurationMs / 1000)) * 10) / 10
+      : null;
+
+  return {
+    totalTokens: base?.totalTokens || 0,
+    inputTokens: base?.inputTokens || 0,
+    outputTokens: base?.outputTokens || 0,
+    cacheReadTokens: base?.cacheReadTokens || 0,
+    contextTokens: base?.contextTokens || 0,
+    compactLimit: base?.compactLimit || 0,
+    compactPercent: base?.compactPercent ?? null,
+    compactCount: base?.compactCount || 0,
+    totalSteps,
+    plannerSteps,
+    maxStepIndex,
+    avgTps,
+    tpsMode: avgTps !== null ? 'e2e' : '',
+    source: 'transcript',
+  };
+}
+
+function extractCoordinatorTranscriptMetrics(conversationId, overrideTranscriptPath = '') {
+  const filePath =
+    overrideTranscriptPath && existsSync(overrideTranscriptPath)
+      ? overrideTranscriptPath
+      : getTranscriptPath(conversationId);
+  const stamp = filePath ? fileStamp(filePath) : '';
+  if (!stamp) return null;
+
+  const cacheKey = `${conversationId || ''}|${filePath}`;
+  const cached = lruGet(coordinatorMetricsCache, cacheKey);
+  if (cached && cached.stamp === stamp) {
+    return cached.metrics;
+  }
+
+  let steps = [];
+  try {
+    steps = readFileSync(filePath, 'utf8')
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .flatMap((line) => {
+        try {
+          return [JSON.parse(line)];
+        } catch {
+          return [];
+        }
+      });
+  } catch {
+    steps = [];
+  }
+  const metrics = extractCoordinatorMetricsFromSteps(steps);
+  lruSet(coordinatorMetricsCache, cacheKey, { stamp, metrics }, TRANSCRIPT_CACHE_MAX_ENTRIES);
+  return metrics;
+}
+
+function readTpsMonitorSession(conversationId, geminiDir = '') {
+  const cid = String(conversationId || '').trim();
+  if (!cid || !geminiDir) return null;
+  const safeId = cid.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const filePath = join(geminiDir, 'tmp', 'tps', 'sessions', `${safeId}.json`);
+  const stamp = fileStamp(filePath);
+  if (!stamp) return null;
+  const cached = lruGet(tpsMonitorSessionCache, filePath);
+  if (cached && cached.stamp === stamp) return cached.data;
+  let data = null;
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    if (parsed && typeof parsed === 'object' && String(parsed.conversationId || '').trim() === cid) {
+      const ctx = parsed.contextStats || parsed.contextUsage || {};
+      const lastStepIdx = Number.isInteger(ctx.lastStepIndex)
+        ? ctx.lastStepIndex
+        : Number.isInteger(parsed.lastTpsStepIdx)
+          ? parsed.lastTpsStepIdx
+          : -1;
+      data = {
+        avgTps:
+          Number.isFinite(Number(parsed.avgTps)) && Number(parsed.avgTps) > 0
+            ? Math.round(Number(parsed.avgTps) * 10) / 10
+            : null,
+        tpsMode: String(parsed.tpsMode || '').trim(),
+        stepCount: toNonNegInt(parsed.stepCount),
+        lastStepIdx,
+        totalTokens: toNonNegInt(parsed.totalTokens),
+        inputTokens: toNonNegInt(parsed.totalInputTokens),
+        outputTokens: toNonNegInt(parsed.totalOutputTokens),
+        cacheReadTokens: toNonNegInt(parsed.totalCacheReadTokens),
+        compactCount: toNonNegInt(parsed.compactionStats?.count),
+        contextTokens: toNonNegInt(ctx.currentTokens),
+        compactLimit: toNonNegInt(
+          ctx.compactionThresholdTokens || ctx.referenceLimitTokens,
+        ),
+      };
+    }
+  } catch {
+    data = null;
+  }
+  lruSet(tpsMonitorSessionCache, filePath, { stamp, data }, 32);
+  return data;
+}
+
+export function extractCoordinatorTelemetry(
+  conversationId,
+  { overrideTranscriptPath = '', compactLimitHint = 0, geminiDir = '', fallbackStepCount = 0 } = {},
+) {
+  const tx = extractCoordinatorTranscriptMetrics(conversationId, overrideTranscriptPath);
+  const tpsData = readTpsMonitorSession(conversationId, geminiDir);
+  if (!tx && !tpsData) return null;
+
+  const txTotal = toNonNegInt(tx?.totalTokens);
+  const tpsTotal = toNonNegInt(tpsData?.totalTokens);
+  const preferTpsTotals = tpsTotal > txTotal;
+  const totalTokens = preferTpsTotals ? tpsTotal : txTotal;
+  const inputTokens = preferTpsTotals
+    ? toNonNegInt(tpsData?.inputTokens)
+    : toNonNegInt(tx?.inputTokens);
+  const outputTokens = preferTpsTotals
+    ? toNonNegInt(tpsData?.outputTokens)
+    : toNonNegInt(tx?.outputTokens);
+  const cacheReadTokens = preferTpsTotals
+    ? toNonNegInt(tpsData?.cacheReadTokens)
+    : toNonNegInt(tx?.cacheReadTokens);
+
+  const tpsNewer = Boolean(
+    tpsData && tpsData.contextTokens > 0 && tpsData.lastStepIdx >= (tx?.maxStepIndex ?? -1),
+  );
+  const contextTokens = tpsNewer
+    ? toNonNegInt(tpsData.contextTokens)
+    : toNonNegInt(tx?.contextTokens) || toNonNegInt(tpsData?.contextTokens);
+  const compactLimit =
+    toNonNegInt(compactLimitHint) ||
+    toNonNegInt(tpsData?.compactLimit) ||
+    (contextTokens > 0 ? 512000 : 0);
+  const compactPercent =
+    compactLimit > 0 && contextTokens > 0
+      ? Math.min(100, Math.max(0, Math.round((contextTokens / compactLimit) * 100)))
+      : null;
+  const compactCount = Math.max(
+    toNonNegInt(tx?.compactCount),
+    toNonNegInt(tpsData?.compactCount),
+  );
+  const totalSteps = Math.max(
+    toNonNegInt(tx?.totalSteps),
+    tpsData && tpsData.lastStepIdx >= 0 ? tpsData.lastStepIdx + 1 : 0,
+    toNonNegInt(fallbackStepCount),
+  );
+  const plannerSteps = Math.max(
+    toNonNegInt(tx?.plannerSteps),
+    toNonNegInt(tpsData?.stepCount),
+  );
+  const avgTps =
+    tpsData?.avgTps !== null && tpsData?.avgTps !== undefined
+      ? tpsData.avgTps
+      : tx?.avgTps ?? null;
+  const tpsMode =
+    tpsData?.avgTps !== null && tpsData?.avgTps !== undefined
+      ? tpsData.tpsMode || 'e2e'
+      : tx?.tpsMode || '';
+  const source = tx && tpsData ? 'tps+transcript' : tx ? 'transcript' : 'tps';
+
+  return {
+    totalTokens,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    contextTokens,
+    compactLimit,
+    compactPercent,
+    compactCount,
+    totalSteps,
+    plannerSteps,
+    avgTps,
+    tpsMode,
+    source,
+  };
 }
 
 export function parseStepTimestampMs(value) {

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 
 import {
   assertCodexWorktreeAvailableForFollowUp,
@@ -34,7 +35,10 @@ import {
 import {
   buildCoordinatorReport,
   DEFAULT_COORDINATOR_REPORT_MAX_CHARS,
+  extractCoordinatorMetricsFromSteps,
+  extractCoordinatorTelemetry,
   parseThreadTranscript,
+  resetTranscriptCaches,
   scanPendingBackgroundTasks,
 } from '../lib/transcript.mjs';
 
@@ -63,18 +67,21 @@ function runHook(eventName, payload, env) {
   });
 }
 
-test('A1 & UI defaults: app.js bounds getWorkspaceUris, defaults zh-CN, collapses trace boxes, and exposes Codex desktop/fast UI', () => {
+test('A1 & UI defaults: app.js bounds getWorkspaceUris (#38), defaults zh-CN, collapses trace boxes, and exposes Codex & coordinator telemetry UI', () => {
   const appJs = readFileSync(join(ROOT, 'sidecars', 'threads', 'app.js'), 'utf8');
   const html = readFileSync(join(ROOT, 'sidecars', 'threads', 'index.html'), 'utf8');
-  assert.match(appJs, /INITIAL_WORKSPACE_TIMEOUT_MS\s*=\s*800/);
+  assert.match(appJs, /WORKSPACE_URIS_TIMEOUT_MS\s*=\s*3500/);
+  assert.match(appJs, /async function readInitialWorkspaceUrisWithTimeout\(/);
   assert.match(appJs, /applyLocale\('zh-CN'\)/);
   assert.match(appJs, /const shouldOpen = openTraceIds\.has\(it\.id\);/);
   const onWsIdx = appJs.indexOf('window.sidecar.onWorkspaceChange(');
-  const getWsIdx = appJs.indexOf('window.sidecar.getWorkspaceUris()');
-  assert.ok(onWsIdx > 0 && getWsIdx > onWsIdx, 'onWorkspaceChange must register before getWorkspaceUris race');
+  const readWsIdx = appJs.indexOf('await readInitialWorkspaceUrisWithTimeout(');
+  assert.ok(onWsIdx > 0 && readWsIdx > onWsIdx, 'onWorkspaceChange must register before readInitialWorkspaceUrisWithTimeout');
   assert.ok(html.includes('id="btn-open-codex-desktop"'));
   assert.ok(html.includes('id="f-codex-fast"'));
   assert.ok(html.includes('id="set-codex-fast"'));
+  assert.ok(html.includes('id="goal-coord-usage"'));
+  assert.match(appJs, /function renderCoordinatorUsageHtml\(/);
 });
 
 test('8e88d3e: server restart task notice clears pending background tasks in scanPendingBackgroundTasks & parseThreadTranscript', () => {
@@ -166,7 +173,7 @@ test('B2/B4: PreInvocation throttles lastStepCount writes, catches Round 2+ foll
         title: '[Coordinator] test',
         workspacePath: 'd:/repo-b2b4',
         repoRoot: 'd:/repo-b2b4',
-        directiveVersion: 19,
+        directiveVersion: 20,
         lastStepCount: 10,
       },
     },
@@ -250,14 +257,9 @@ test('B2/B4: PreInvocation throttles lastStepCount writes, catches Round 2+ foll
   }
 });
 
-test('edit-integrity-guard, no-schedule-polling rule, zh-CN default, 6500 summary preservation & getThreadDetail(includeFullReport)', async () => {
+test('edit-integrity-guard, zh-CN default, 6500 summary preservation & getThreadDetail(includeFullReport)', async () => {
   const agentsMd = readFileSync(join(ROOT, 'rules', 'AGENTS.md'), 'utf8');
-  const skillMd = readFileSync(join(ROOT, 'skills', 'coord', 'SKILL.md'), 'utf8');
-  const hookJs = readFileSync(join(ROOT, 'scripts', 'hook-handler.mjs'), 'utf8');
   assert.match(agentsMd, /agy-fs\.mjs/);
-  assert.match(agentsMd, /No `schedule` Polling for Worker Threads/);
-  assert.match(skillMd, /No `schedule` Polling/);
-  assert.match(hookJs, /NEVER use `schedule` to poll worker threads/);
 
   const zhPrompt = buildWorkerPrompt({
     threadId: 'thr-001',
@@ -499,6 +501,186 @@ test('Scheme 2 Codex backend: Invoke-CodexTask args, multi-repo worktree guard, 
     else process.env.ANTIGRAVITY_APP_DATA_DIR = prevApp;
     resetLsEndpointCache();
     resetCodexEventsCache();
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('No-schedule polling rule is enforced across AGENTS.md, SKILL.md, and hook-handler.mjs', () => {
+  const agentsMd = readFileSync(join(ROOT, 'rules', 'AGENTS.md'), 'utf8');
+  const skillMd = readFileSync(join(ROOT, 'skills', 'coord', 'SKILL.md'), 'utf8');
+  const hookJs = readFileSync(join(ROOT, 'scripts', 'hook-handler.mjs'), 'utf8');
+  assert.match(agentsMd, /No `schedule` Polling for Worker Threads/);
+  assert.match(agentsMd, /\[THREAD_COMPLETION_SYNC\]/);
+  assert.match(skillMd, /schedule.*list_threads|严禁.*schedule/);
+  assert.match(hookJs, /NEVER use `schedule` to poll worker threads.*list_threads/);
+});
+
+test('Coordinator session telemetry extracts M-tokens, compaction, total steps, and avg TPS from transcript & SessionMonitor JSON, and renders cleanly on goal card', () => {
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'apt-coord-telemetry-'));
+  const appData = join(tmpRoot, 'antigravity');
+  const convId = 'coord-telemetry-test-01';
+  const logsDir = join(appData, 'brain', convId, '.system_generated', 'logs');
+  const tpsDir = join(tmpRoot, 'tmp', 'tps', 'sessions');
+  mkdirSync(logsDir, { recursive: true });
+  mkdirSync(tpsDir, { recursive: true });
+
+  const steps = [
+    { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-01T00:00:00.000Z', content: 'start' },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-01T00:00:10.000Z',
+      model: 'gemini-4-neon-medium',
+      input_tokens: 120000,
+      cache_read_tokens: 380000,
+      output_tokens: 600,
+    },
+    { step_index: 2, type: 'CHECKPOINT', created_at: '2026-12-01T00:00:15.000Z' },
+    {
+      step_index: 5,
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-01T00:00:25.000Z',
+      model: 'gemini-4-neon-medium',
+      input_tokens: 40000,
+      cache_read_tokens: 260000,
+      output_tokens: 400,
+    },
+  ];
+  const txPath = join(logsDir, 'transcript.jsonl');
+  writeFileSync(txPath, steps.map((s) => JSON.stringify(s)).join('\n') + '\n', 'utf8');
+
+  const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
+  try {
+    process.env.ANTIGRAVITY_APP_DATA_DIR = appData;
+    resetTranscriptCaches();
+
+    // 1. Offline transcript-only mode
+    const stepMetrics = extractCoordinatorMetricsFromSteps(steps);
+    assert.equal(stepMetrics.totalTokens, 801000);
+    assert.equal(stepMetrics.contextTokens, 300000);
+    assert.equal(stepMetrics.compactCount, 1);
+    assert.equal(stepMetrics.totalSteps, 6);
+    assert.equal(stepMetrics.plannerSteps, 2);
+    assert.equal(stepMetrics.avgTps, 50);
+
+    const offline = extractCoordinatorTelemetry(convId, { geminiDir: '' });
+    assert.equal(offline.source, 'transcript');
+    assert.equal(offline.totalTokens, 801000);
+    assert.equal(offline.compactLimit, 512000);
+    assert.equal(offline.compactPercent, 59);
+    assert.equal(offline.compactCount, 1);
+    assert.equal(offline.totalSteps, 6);
+    assert.equal(offline.plannerSteps, 2);
+    assert.equal(offline.avgTps, 50);
+
+    // 2. Combined SessionMonitor (agy-tps-monitor) + transcript mode
+    writeFileSync(
+      join(tpsDir, `${convId}.json`),
+      JSON.stringify({
+        conversationId: convId,
+        avgTps: 63.4,
+        tpsMode: 'decode',
+        stepCount: 42,
+        lastTpsStepIdx: 119,
+        totalTokens: 52173525,
+        totalInputTokens: 4350339,
+        totalOutputTokens: 236182,
+        totalCacheReadTokens: 47587004,
+        compactionStats: { count: 2 },
+        contextStats: {
+          currentTokens: 420000,
+          compactionThresholdTokens: 512000,
+          lastStepIndex: 119,
+        },
+      }),
+      'utf8',
+    );
+
+    const enriched = extractCoordinatorTelemetry(convId, { geminiDir: tmpRoot });
+    assert.equal(enriched.source, 'tps+transcript');
+    assert.equal(enriched.totalTokens, 52173525);
+    assert.equal(enriched.contextTokens, 420000);
+    assert.equal(enriched.compactLimit, 512000);
+    assert.equal(enriched.compactPercent, 82);
+    assert.equal(enriched.compactCount, 2);
+    assert.equal(enriched.totalSteps, 120);
+    assert.equal(enriched.plannerSteps, 42);
+    assert.equal(enriched.avgTps, 63.4);
+    assert.equal(enriched.tpsMode, 'decode');
+
+    // 3. UI renderer verification via VM (zh-CN / zh-TW / en, zero middle-dot)
+    const appSource = readFileSync(join(ROOT, 'sidecars', 'threads', 'app.js'), 'utf8');
+    const extractFn = (name) => {
+      const start = appSource.indexOf(`function ${name}(`);
+      assert.notEqual(start, -1, `missing ${name}`);
+      const bodyStart = appSource.indexOf('{', appSource.indexOf(')', start));
+      let depth = 0;
+      for (let i = bodyStart; i < appSource.length; i++) {
+        if (appSource[i] === '{') depth++;
+        else if (appSource[i] === '}') {
+          depth--;
+          if (depth === 0) return appSource.slice(start, i + 1);
+        }
+      }
+      throw new Error(`unclosed ${name}`);
+    };
+    const i18nStart = appSource.indexOf('const I18N = {');
+    let depth = 0;
+    let inBrace = false;
+    let i18nEnd = -1;
+    for (let i = i18nStart; i < appSource.length; i++) {
+      if (appSource[i] === '{') {
+        depth++;
+        inBrace = true;
+      } else if (appSource[i] === '}') {
+        depth--;
+        if (inBrace && depth === 0) {
+          i18nEnd = i + 1;
+          break;
+        }
+      }
+    }
+    const ctx = {};
+    vm.runInNewContext(
+      `
+      ${appSource.slice(i18nStart, i18nEnd)};
+      let curLocale = 'zh-CN';
+      const L = () => I18N[curLocale] || I18N.en;
+      const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      ${extractFn('formatTokenCount')}
+      ${extractFn('formatTokenMillions')}
+      ${extractFn('renderCoordinatorUsageHtml')}
+      this.setLocale = (loc) => { curLocale = loc; };
+      this.formatTokenMillions = formatTokenMillions;
+      this.renderCoordinatorUsageHtml = renderCoordinatorUsageHtml;
+      `,
+      ctx,
+    );
+    assert.equal(ctx.formatTokenMillions(52173525), '52.17M');
+    assert.equal(ctx.formatTokenMillions(5000), '0.0050M');
+    assert.equal(ctx.renderCoordinatorUsageHtml(null), '');
+
+    ctx.setLocale('zh-CN');
+    const zhHtml = ctx.renderCoordinatorUsageHtml({ usage: enriched });
+    assert.match(zhHtml, /52\.17M/);
+    assert.match(zhHtml, /420K \/ 512K \(82%\)/);
+    assert.match(zhHtml, /class="warn" style="width:82%"/);
+    assert.match(zhHtml, /2 次压缩/);
+    assert.match(zhHtml, /总步数.*120/);
+    assert.match(zhHtml, /平均TPS.*63\.4 tok\/s/);
+    assert.equal(zhHtml.includes('·'), false, 'Coordinator usage row must never contain middle dot');
+
+    ctx.setLocale('en');
+    const enHtml = ctx.renderCoordinatorUsageHtml({ usage: enriched });
+    assert.match(enHtml, /52\.17M/);
+    assert.match(enHtml, /2 compacts/);
+    assert.match(enHtml, /Steps.*120/);
+    assert.match(enHtml, /Avg TPS.*63\.4 tok\/s/);
+    assert.equal(enHtml.includes('·'), false);
+  } finally {
+    if (prevApp === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevApp;
+    resetTranscriptCaches();
     rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

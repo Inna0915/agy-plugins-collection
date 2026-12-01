@@ -13,11 +13,23 @@ import {
   resolveCodexCompactLimit,
 } from './codex-engine.mjs';
 import {
+  archiveExternalCodexSessionsInStore,
+  EXTERNAL_CODEX_ARCHIVES_FILENAME,
+  getExternalCodexArchivesPath,
+  listArchivedExternalCodexSessions,
+  normalizeArchiveScopeKey,
+  readExternalCodexArchives,
+  unarchiveExternalCodexSessionsInStore,
+} from './codex-external-archives.mjs';
+import {
+  buildProjectPathMatcher,
   collectGitWorktreePathsFromDotGit,
   discoverExternalCodexSessions,
   getCodexSessionsDir,
+  getExternalCodexSessionCacheStats,
   loadExternalCodexSessionDetail,
   resetExternalCodexSessionsCache,
+  resolveExternalCodexSessionSummariesByIds,
   resolveGitRepoRootPureFs,
 } from './codex-external-sessions.mjs';
 import {
@@ -92,8 +104,10 @@ export function getDefaultCodexAdapter() {
 }
 
 export {
+  archiveExternalCodexSessionsInStore,
   assertCodexWorktreeAvailableForFollowUp,
   buildCodexDesktopUrl,
+  buildProjectPathMatcher,
   cleanupWorkerDispatchWorktree,
   CODEX_INSTALL_COMMAND,
   formatWorkerDispatchErrorBanner,
@@ -105,15 +119,23 @@ export {
   createAntigravityEngineAdapter,
   createCodexEngineAdapter,
   discoverExternalCodexSessions,
+  EXTERNAL_CODEX_ARCHIVES_FILENAME,
   formatCodexModelDisplay,
   getCodexSessionsDir,
+  getExternalCodexArchivesPath,
+  getExternalCodexSessionCacheStats,
   installCodexCli,
   isCodexThreadProcessRunning,
+  listArchivedExternalCodexSessions,
   loadExternalCodexSessionDetail,
+  normalizeArchiveScopeKey,
   parseCodexModelAndEffort,
   probeCodexEnvironment,
+  readExternalCodexArchives,
   resetCodexProbeCache,
   resetExternalCodexSessionsCache,
   resolveCodexCompactLimit,
+  resolveExternalCodexSessionSummariesByIds,
   resolveGitRepoRootPureFs,
+  unarchiveExternalCodexSessionsInStore,
 };
