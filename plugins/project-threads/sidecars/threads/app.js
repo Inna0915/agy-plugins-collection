@@ -10753,7 +10753,7 @@
     if (threadOpenState.has(th.threadId)) {
       return Boolean(threadOpenState.get(th.threadId));
     }
-    return th.bucket === 'working' || th.bucket === 'waiting';
+    return true;
   }
 
   function renderSegmentedMbar(th, isWorking) {
@@ -15196,7 +15196,7 @@
       openStates: active.map((x) =>
         typeof threadOpenState !== 'undefined' && threadOpenState.has(x.threadId)
           ? threadOpenState.get(x.threadId)
-          : x.bucket === 'working' || x.bucket === 'waiting',
+          : true,
       ),
       active: active.map((x) => [
         x.threadId,

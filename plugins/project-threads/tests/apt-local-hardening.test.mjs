@@ -82,6 +82,7 @@ test('A1 & UI defaults: app.js bounds getWorkspaceUris (#38), defaults zh-CN, co
   assert.ok(html.includes('id="set-codex-fast"'));
   assert.ok(html.includes('id="goal-coord-usage"'));
   assert.match(appJs, /function renderCoordinatorUsageHtml\(/);
+  assert.match(appJs, /function isThreadCardOpen\(th\)\s*\{[\s\S]*?return true;\s*\}/);
 });
 
 test('8e88d3e: server restart task notice clears pending background tasks in scanPendingBackgroundTasks & parseThreadTranscript', () => {
