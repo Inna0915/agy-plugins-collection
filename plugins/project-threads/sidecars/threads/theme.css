@@ -951,10 +951,20 @@ button.row-act.away:hover:not(:disabled) {
   margin-top: 3px;
 }
 .goal-coord-usage {
-  margin-top: 8px;
-  padding-top: 7px;
-  border-top: 1px dashed var(--pt-line);
-  gap: 5px 10px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px solid color-mix(in srgb, var(--pt-line) 78%, transparent);
+  font-size: 11.5px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  color: var(--pt-sub);
+}
+.goal-coord-usage[hidden] {
+  display: none;
 }
 .goal-sub-empty {
   font-size: 12.5px;
