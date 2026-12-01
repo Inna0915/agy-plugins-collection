@@ -10416,7 +10416,7 @@
 
   function openThreadPrimary(threadId) {
     if (!threadId) return;
-    openThreadDrawer(threadId);
+    popoutThreadToMain(threadId);
   }
 
   /**
@@ -11912,12 +11912,17 @@
           .join('')}</ul>`
       : '';
 
-    const actions = [
-      `<button type="button" class="row-act act-primary" data-action="preview" data-id="${esc(th.threadId)}">${esc(t.actPreview)}</button>`,
-    ];
+    const actions = [];
     if (canOpenInMain) {
       actions.push(
-        `<button type="button" class="row-act" data-action="popout" data-id="${esc(th.threadId)}" title="${esc(t.popoutTip)}">${esc(t.actPopoutMain)}</button>`,
+        `<button type="button" class="row-act act-primary" data-action="popout" data-id="${esc(th.threadId)}" title="${esc(t.popoutTip)}">${esc(t.actPopoutMain)}</button>`,
+      );
+      actions.push(
+        `<button type="button" class="row-act" data-action="preview" data-id="${esc(th.threadId)}">${esc(t.actPreview)}</button>`,
+      );
+    } else {
+      actions.push(
+        `<button type="button" class="row-act act-primary" data-action="preview" data-id="${esc(th.threadId)}">${esc(t.actPreview)}</button>`,
       );
     }
     if (isWaiting && !isErrorState) {
@@ -14190,7 +14195,12 @@
           }
           return;
         }
-        if (action === 'open-primary' || action === 'preview' || action === 'open-wt') {
+        if (action === 'open-primary') {
+          e.stopPropagation?.();
+          popoutThreadToMain(actionEl.dataset?.id);
+          return;
+        }
+        if (action === 'preview' || action === 'open-wt') {
           e.stopPropagation?.();
           openThreadDrawer(actionEl.dataset?.id);
           return;
@@ -14310,7 +14320,7 @@
 
       const row = e.target?.closest?.('.qrow');
       if (row && row.dataset?.tid) {
-        openThreadDrawer(row.dataset.tid);
+        popoutThreadToMain(row.dataset.tid);
         return;
       }
 
@@ -14324,7 +14334,7 @@
         ) {
           return;
         }
-        openThreadDrawer(card.dataset.thCard);
+        popoutThreadToMain(card.dataset.thCard);
       }
     });
   }
