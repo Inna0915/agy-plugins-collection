@@ -788,7 +788,7 @@ export function getProjectMeta(workspacePath) {
 // Actions: Start, Stop, Restart, Logs
 // ============================================================
 
-function buildSbRunArgs(opts) {
+export function buildSbRunArgs(opts) {
   const args = [SB_CLI_PATH, 'run', path.resolve(opts.workspace)];
   if (opts.id) args.push('--id', sanitizeId(opts.id));
   if (opts.app) args.push('--app', String(opts.app));
@@ -826,6 +826,14 @@ function buildSbRunArgs(opts) {
     }
   }
   if (opts.noBuild) args.push('--no-build');
+  const shouldUpdateSnapshots = opts.updateSnapshots !== undefined
+    ? Boolean(opts.updateSnapshots)
+    : !opts.noBuild;
+  const shouldRefreshCp = opts.refreshCp !== undefined
+    ? Boolean(opts.refreshCp)
+    : shouldUpdateSnapshots;
+  if (shouldUpdateSnapshots) args.push('--update-snapshots');
+  if (shouldRefreshCp) args.push('--refresh-cp');
   if (opts.save) args.push('--save');
   return args;
 }
