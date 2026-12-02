@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -27,7 +27,9 @@ import {
   buildWorkerPrompt,
   getEffectiveSettings,
   getThreadDetail,
+  inspectWorktreeGit,
   loadRegistry,
+  resetStorePerfCaches,
   resolveAppLocale,
   saveRegistry,
   saveSettings,
@@ -689,6 +691,53 @@ test('Coordinator session telemetry extracts M-tokens, compaction, total steps, 
     if (prevApp === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
     else process.env.ANTIGRAVITY_APP_DATA_DIR = prevApp;
     resetTranscriptCaches();
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('inspectWorktreeGit poll cache deduplicates git spawns on unchanged worktrees and immediately invalidates on new commit', async () => {
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'apt-wt-git-cache-'));
+  const repoDir = join(tmpRoot, 'repo');
+  const wtDir = join(tmpRoot, 'wt-1');
+  mkdirSync(repoDir, { recursive: true });
+  try {
+    const g = (args, cwd) => execFileSync('git', args, { cwd, stdio: 'ignore' });
+    g(['init', '-b', 'main'], repoDir);
+    g(['config', 'user.email', 'test@example.com'], repoDir);
+    g(['config', 'user.name', 'Test User'], repoDir);
+    writeFileSync(join(repoDir, 'README.md'), 'init\n', 'utf8');
+    g(['add', '.'], repoDir);
+    g(['commit', '-m', 'init'], repoDir);
+    g(['worktree', 'add', '-b', 'thread/cache-test', wtDir, 'main'], repoDir);
+
+    resetStorePerfCaches();
+    const first = await inspectWorktreeGit(wtDir, { baseRef: 'main', repoRoot: repoDir, cacheTtlMs: 15000 });
+    assert.equal(first.exists, true);
+    assert.equal(first.branch, 'thread/cache-test');
+    assert.equal(first.aheadCount, 0);
+    assert.equal(first.dirtyCount, 0);
+
+    // Second call within TTL with no git changes must hit fast stamp cache (< 50ms)
+    const t0 = Date.now();
+    const second = await inspectWorktreeGit(wtDir, { baseRef: 'main', repoRoot: repoDir, cacheTtlMs: 15000 });
+    const cachedMs = Date.now() - t0;
+    assert.deepEqual(second, first);
+    assert.ok(cachedMs < 150, `Expected fast cache hit < 150ms, got ${cachedMs}ms`);
+
+    // New commit in worktree changes fast stamp -> immediate invalidation even within TTL
+    writeFileSync(join(wtDir, 'feature.txt'), 'hello\n', 'utf8');
+    g(['add', 'feature.txt'], wtDir);
+    g(['commit', '-m', 'feat: add feature'], wtDir);
+    const third = await inspectWorktreeGit(wtDir, { baseRef: 'main', repoRoot: repoDir, cacheTtlMs: 15000 });
+    assert.equal(third.aheadCount, 1);
+    assert.equal(third.merged, false);
+    assert.match(third.lastCommit, /feat: add feature/);
+
+    // Verify sidecars/threads/main.mjs wires worktreeGitCacheTtlMs into /api/state
+    const mainSrc = readFileSync(join(ROOT, 'sidecars', 'threads', 'main.mjs'), 'utf8');
+    assert.match(mainSrc, /worktreeGitCacheTtlMs:\s*resolveWorktreeGitCacheTtlMs\(\)/);
+  } finally {
+    resetStorePerfCaches();
     rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

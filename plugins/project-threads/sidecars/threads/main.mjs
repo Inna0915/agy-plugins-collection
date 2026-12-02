@@ -336,6 +336,15 @@ app.page('/app.js', () =>
 const STATE_SYNC_BUDGET_MS = 7000;
 const STATE_INFLIGHT_STALE_MS = 8000;
 const SLOW_STATE_LOG_THRESHOLD_MS = 5000;
+const DEFAULT_WORKTREE_GIT_CACHE_TTL_MS = 30_000;
+
+function resolveWorktreeGitCacheTtlMs() {
+  const raw = String(process.env.APT_WORKTREE_GIT_CACHE_TTL_MS ?? '').trim();
+  if (raw !== '' && Number.isFinite(Number(raw))) {
+    return Math.max(0, Math.floor(Number(raw)));
+  }
+  return DEFAULT_WORKTREE_GIT_CACHE_TTL_MS;
+}
 const stateApiInFlight = new Map(); // scopeSig -> { promise, startedAt }
 
 function logSidecarStderr(message) {
@@ -422,6 +431,7 @@ app.api(
           allWorkspaces,
           backgroundSideEffects: true,
           inflightStaleMs: staleMs,
+          worktreeGitCacheTtlMs: resolveWorktreeGitCacheTtlMs(),
         });
         syncPromise.catch((bgErr) => {
           if (timedOut) {

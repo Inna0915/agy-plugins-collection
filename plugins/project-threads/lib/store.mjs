@@ -2673,11 +2673,17 @@ export function resetRepoInfoCache() {
   repoInfoGitSpawnCount = 0;
 }
 
+const WORKTREE_GIT_POLL_CACHE_MAX = 64;
+const worktreeGitPollCache = new Map(); // cacheKey -> { at, stamp, info }
+const worktreeGitInFlight = new Map(); // cacheKey -> Promise<info>
+
 export function resetStorePerfCaches() {
   repoInfoCache.clear();
   threadModelCache.clear();
   convMetaCache.clear();
   lastClaimsPruneAtByDir.clear();
+  worktreeGitPollCache.clear();
+  worktreeGitInFlight.clear();
   registryReadCache = null;
   repoInfoGitSpawnCount = 0;
   registryDiskReads = 0;
@@ -5481,6 +5487,82 @@ async function checkCherryPickMerged(repoRoot, baseRef, targetRef) {
   return { ok: true, cherryMerged, error: '' };
 }
 
+function statStampSafe(p) {
+  if (!p) return '';
+  try {
+    const st = statSync(p);
+    return `${Math.trunc(st.mtimeMs)}:${st.size}`;
+  } catch {
+    return '';
+  }
+}
+
+function readGitHeadRefStamp(gitDir, commonDir) {
+  if (!gitDir) return '';
+  const headPath = join(gitDir, 'HEAD');
+  const headStamp = statStampSafe(headPath);
+  if (!headStamp) return '';
+  try {
+    const headText = readFileSync(headPath, 'utf8').trim();
+    if (headText.startsWith('ref:')) {
+      const refRel = headText.slice(4).trim();
+      const refPath = join(commonDir || gitDir, refRel);
+      return `${headStamp}|${refRel}:${statStampSafe(refPath)}`;
+    }
+    return `${headStamp}|${headText.slice(0, 16)}`;
+  } catch {
+    return headStamp;
+  }
+}
+
+function readWorktreeGitFastStamp(worktreePath, repoCwd = '') {
+  try {
+    const dotGit = join(worktreePath, '.git');
+    const dotSt = statSync(dotGit);
+    let gitDir = dotGit;
+    if (dotSt.isFile()) {
+      const raw = readFileSync(dotGit, 'utf8').trim();
+      const m = raw.match(/^gitdir:\s*(.+)$/i);
+      if (m?.[1]) gitDir = resolve(worktreePath, m[1].trim());
+    }
+    let commonDir = '';
+    const commonFile = join(gitDir, 'commondir');
+    if (existsSync(commonFile)) {
+      try {
+        const rel = readFileSync(commonFile, 'utf8').trim();
+        if (rel) commonDir = resolve(gitDir, rel);
+      } catch {
+        commonDir = '';
+      }
+    }
+    if (!commonDir && repoCwd) {
+      const candidate = join(repoCwd, '.git');
+      if (existsSync(candidate)) commonDir = candidate;
+    }
+    if (!commonDir) commonDir = gitDir;
+    return [
+      readGitHeadRefStamp(gitDir, commonDir),
+      statStampSafe(join(gitDir, 'index')),
+      commonDir !== gitDir ? readGitHeadRefStamp(commonDir, commonDir) : '',
+      statStampSafe(join(commonDir, 'packed-refs')),
+    ].join('#');
+  } catch {
+    return '';
+  }
+}
+
+function setWorktreeGitPollCache(cacheKey, entry) {
+  if (worktreeGitPollCache.has(cacheKey)) {
+    worktreeGitPollCache.delete(cacheKey);
+  }
+  worktreeGitPollCache.set(cacheKey, entry);
+  while (worktreeGitPollCache.size > WORKTREE_GIT_POLL_CACHE_MAX) {
+    const oldestKey = worktreeGitPollCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    worktreeGitPollCache.delete(oldestKey);
+  }
+}
+
 export async function inspectWorktreeGit(worktreePath, baseRefOrOpts = '', extraOpts = {}) {
   if (!worktreePath || !existsSync(worktreePath)) return null;
   const opts =
@@ -5491,89 +5573,158 @@ export async function inspectWorktreeGit(worktreePath, baseRefOrOpts = '', extra
   const defaultBranch = String(opts.defaultBranch || '').trim();
   const passedRepoRoot = String(opts.repoRoot || '').trim();
   const initialRepoCwd = passedRepoRoot && existsSync(passedRepoRoot) ? passedRepoRoot : '';
+  const cacheTtlMs =
+    Number.isFinite(Number(opts.cacheTtlMs)) && Number(opts.cacheTtlMs) > 0
+      ? Math.floor(Number(opts.cacheTtlMs))
+      : 0;
+  const staleWhileRevalidate = Boolean(opts.staleWhileRevalidate && cacheTtlMs > 0);
+  const fallbackGit =
+    opts.fallbackGit && typeof opts.fallbackGit === 'object' && opts.fallbackGit.exists
+      ? opts.fallbackGit
+      : null;
+  const cacheKey = JSON.stringify([
+    normalizeKey(worktreePath),
+    preferredRef,
+    defaultBranch,
+    initialRepoCwd ? normalizeKey(initialRepoCwd) : '',
+  ]);
 
-  try {
-    const [porcelainRes, logRes, branchRes, headShaRes, commonRes] = await Promise.all([
-      runGitResult(['--no-optional-locks', 'status', '--porcelain', '-uall'], worktreePath, 5000),
-      runGitResult(['log', '-1', '--pretty=format:%h %s'], worktreePath, 5000),
-      runGitResult(['rev-parse', '--abbrev-ref', 'HEAD'], worktreePath, 5000),
-      runGitResult(['rev-parse', 'HEAD'], worktreePath, 5000),
-      initialRepoCwd
-        ? Promise.resolve(null)
-        : runGitResult(['rev-parse', '--git-common-dir'], worktreePath, 5000),
-    ]);
-
-    const porcelain = porcelainRes.ok ? porcelainRes.stdout : '';
-    const dirtyLines = porcelain
-      ? porcelain
-          .split(/\r?\n/)
-          .filter((l) => l.trim() && !INJECTED_RULE_UNTRACKED_RE.test(l))
-      : [];
-    const lastCommit = logRes.ok ? logRes.stdout.trim() : '';
-    const branch = branchRes.ok ? branchRes.stdout.trim() : '';
-    const wtHeadSha = headShaRes.ok ? headShaRes.stdout.trim() : '';
-
-    let repoCwd = initialRepoCwd;
-    if (!repoCwd && commonRes?.ok && commonRes.stdout.trim()) {
-      const commonPath = resolve(worktreePath, commonRes.stdout.trim());
-      if (basename(commonPath).toLowerCase() === '.git') {
-        repoCwd = normalize(dirname(commonPath));
-      }
+  const cached = cacheTtlMs > 0 ? worktreeGitPollCache.get(cacheKey) : null;
+  if (cached && Date.now() - cached.at < cacheTtlMs) {
+    const curStamp = readWorktreeGitFastStamp(worktreePath, initialRepoCwd);
+    if (curStamp && curStamp === cached.stamp) {
+      return { ...cached.info };
     }
-    const baseGitCwd = repoCwd || worktreePath;
-
-    let aheadCount = 0;
-    let merged = true;
-    let mergeMethod = '';
-    const countRef = await resolveBaseBranchRef(baseGitCwd, {
-      preferredRef,
-      defaultBranch,
-      excludeBranch: branch && branch !== 'HEAD' ? branch : '',
-    });
-
-    if (countRef && wtHeadSha) {
-      const cntRes = await runGitResult(
-        ['rev-list', '--count', `${countRef}..${wtHeadSha}`],
-        baseGitCwd,
-        5000,
-      );
-      aheadCount = cntRes.ok ? Number(cntRes.stdout.trim()) || 0 : 0;
-      if (aheadCount > 0) {
-        const targetRef = branch && branch !== 'HEAD' ? `refs/heads/${branch}` : wtHeadSha;
-        const cherryCheck = await checkCherryPickMerged(baseGitCwd, countRef, targetRef);
-        if (cherryCheck.ok && cherryCheck.cherryMerged) {
-          merged = true;
-          mergeMethod = 'cherry-pick';
-        } else {
-          merged = false;
-        }
-      } else {
-        merged = true;
-      }
-    } else if (!countRef) {
-      merged = false;
-    }
-
-    return {
-      exists: true,
-      branch,
-      dirtyCount: dirtyLines.length,
-      aheadCount,
-      merged,
-      mergeMethod,
-      lastCommit,
-    };
-  } catch {
-    return {
-      exists: false,
-      branch: '',
-      dirtyCount: 0,
-      aheadCount: 0,
-      merged: false,
-      mergeMethod: '',
-      lastCommit: '',
-    };
   }
+
+  const existingFlight = worktreeGitInFlight.get(cacheKey);
+  if (existingFlight) {
+    if (staleWhileRevalidate && (cached?.info || fallbackGit)) {
+      return { ...(cached?.info || fallbackGit) };
+    }
+    const shared = await existingFlight;
+    return shared ? { ...shared } : shared;
+  }
+
+  const flight = (async () => {
+    try {
+      const revArgs = initialRepoCwd
+        ? ['rev-parse', '--abbrev-ref', 'HEAD']
+        : ['rev-parse', '--abbrev-ref', 'HEAD', '--git-common-dir'];
+      const [porcelainRes, logRes, revRes] = await Promise.all([
+        runGitResult(['--no-optional-locks', 'status', '--porcelain', '-uall'], worktreePath, 5000),
+        runGitResult(['log', '-1', '--pretty=format:%H%x1f%h %s'], worktreePath, 5000),
+        runGitResult(revArgs, worktreePath, 5000),
+      ]);
+
+      const porcelain = porcelainRes.ok ? porcelainRes.stdout : '';
+      const dirtyLines = porcelain
+        ? porcelain
+            .split(/\r?\n/)
+            .filter((l) => l.trim() && !INJECTED_RULE_UNTRACKED_RE.test(l))
+        : [];
+      let wtHeadSha = '';
+      let lastCommit = '';
+      if (logRes.ok && logRes.stdout) {
+        const sepIdx = logRes.stdout.indexOf('\x1f');
+        if (sepIdx >= 0) {
+          wtHeadSha = logRes.stdout.slice(0, sepIdx).trim();
+          lastCommit = logRes.stdout.slice(sepIdx + 1).trim();
+        } else {
+          lastCommit = logRes.stdout.trim();
+        }
+      }
+      let branch = '';
+      let commonDirOut = '';
+      if (revRes.ok && revRes.stdout) {
+        const revLines = revRes.stdout.trim().split(/\r?\n/);
+        branch = (revLines[0] || '').trim();
+        if (!initialRepoCwd && revLines.length >= 2) {
+          commonDirOut = (revLines[1] || '').trim();
+        }
+      } else if (!initialRepoCwd) {
+        const fallbackCommon = await runGitResult(['rev-parse', '--git-common-dir'], worktreePath, 5000);
+        if (fallbackCommon.ok) commonDirOut = fallbackCommon.stdout.trim();
+      }
+
+      let repoCwd = initialRepoCwd;
+      if (!repoCwd && commonDirOut) {
+        const commonPath = resolve(worktreePath, commonDirOut);
+        if (basename(commonPath).toLowerCase() === '.git') {
+          repoCwd = normalize(dirname(commonPath));
+        }
+      }
+      const baseGitCwd = repoCwd || worktreePath;
+
+      let aheadCount = 0;
+      let merged = true;
+      let mergeMethod = '';
+      const countRef = await resolveBaseBranchRef(baseGitCwd, {
+        preferredRef,
+        defaultBranch,
+        excludeBranch: branch && branch !== 'HEAD' ? branch : '',
+      });
+
+      if (countRef && wtHeadSha) {
+        const cntRes = await runGitResult(
+          ['rev-list', '--count', `${countRef}..${wtHeadSha}`],
+          baseGitCwd,
+          5000,
+        );
+        aheadCount = cntRes.ok ? Number(cntRes.stdout.trim()) || 0 : 0;
+        if (aheadCount > 0) {
+          const targetRef = branch && branch !== 'HEAD' ? `refs/heads/${branch}` : wtHeadSha;
+          const cherryCheck = await checkCherryPickMerged(baseGitCwd, countRef, targetRef);
+          if (cherryCheck.ok && cherryCheck.cherryMerged) {
+            merged = true;
+            mergeMethod = 'cherry-pick';
+          } else {
+            merged = false;
+          }
+        } else {
+          merged = true;
+        }
+      } else if (!countRef) {
+        merged = false;
+      }
+
+      const info = {
+        exists: true,
+        branch,
+        dirtyCount: dirtyLines.length,
+        aheadCount,
+        merged,
+        mergeMethod,
+        lastCommit,
+      };
+      const stamp = readWorktreeGitFastStamp(worktreePath, repoCwd || initialRepoCwd);
+      if (stamp) {
+        setWorktreeGitPollCache(cacheKey, { at: Date.now(), stamp, info });
+      }
+      return info;
+    } catch {
+      return {
+        exists: false,
+        branch: '',
+        dirtyCount: 0,
+        aheadCount: 0,
+        merged: false,
+        mergeMethod: '',
+        lastCommit: '',
+      };
+    }
+  })().finally(() => {
+    if (worktreeGitInFlight.get(cacheKey) === flight) {
+      worktreeGitInFlight.delete(cacheKey);
+    }
+  });
+  flight.catch(() => {});
+  worktreeGitInFlight.set(cacheKey, flight);
+  if (staleWhileRevalidate && (cached?.info || fallbackGit)) {
+    return { ...(cached?.info || fallbackGit) };
+  }
+  const result = await flight;
+  return result ? { ...result } : result;
 }
 
 function hasActiveSyncClaimForThread(threadId) {
@@ -8140,7 +8291,7 @@ export async function resolveScopedThreadTarget({
 async function syncSingleThreadRecord(
   t,
   reg,
-  { coordinator = null, becameArchivedIds = null, pendingAutoSyncIds = null } = {},
+  { coordinator = null, becameArchivedIds = null, pendingAutoSyncIds = null, worktreeGitCacheTtlMs = 0 } = {},
 ) {
   let dirty = false;
   const prevArchived = Boolean(t.archived);
@@ -8172,6 +8323,9 @@ async function syncSingleThreadRecord(
         baseRef: t.baseRef,
         defaultBranch: resolveThreadCoordDefaultBranch(t, reg),
         repoRoot: t.repoRoot || coordinator?.repoRoot || '',
+        ...(worktreeGitCacheTtlMs > 0
+          ? { cacheTtlMs: worktreeGitCacheTtlMs, staleWhileRevalidate: true, fallbackGit: t.git || null }
+          : {}),
       });
       if (JSON.stringify(gitInfo) !== JSON.stringify(t.git)) {
         t.git = gitInfo;
@@ -8343,6 +8497,9 @@ async function syncSingleThreadRecord(
       baseRef: t.baseRef,
       defaultBranch: resolveThreadCoordDefaultBranch(t, reg),
       repoRoot: t.repoRoot || coordinator?.repoRoot || '',
+      ...(worktreeGitCacheTtlMs > 0
+        ? { cacheTtlMs: worktreeGitCacheTtlMs, staleWhileRevalidate: true, fallbackGit: t.git || null }
+        : {}),
     });
     if (JSON.stringify(gitInfo) !== JSON.stringify(t.git)) {
       t.git = gitInfo;
@@ -8820,8 +8977,14 @@ export function syncThreads({
   backgroundSideEffects = false,
   strictScopeChecks = false,
   inflightStaleMs = SYNC_THREADS_INFLIGHT_STALE_MS,
+  worktreeGitCacheTtlMs = 0,
 } = {}) {
+  const normalizedWtGitTtlMs =
+    Number.isFinite(Number(worktreeGitCacheTtlMs)) && Number(worktreeGitCacheTtlMs) > 0
+      ? Math.floor(Number(worktreeGitCacheTtlMs))
+      : 0;
   const syncSig = JSON.stringify([
+    normalizedWtGitTtlMs > 0,
     getStateDir(),
     Boolean(allWorkspaces),
     Boolean(includeArchived),
@@ -8861,6 +9024,7 @@ export function syncThreads({
     allWorkspaces,
     strictScopeChecks,
     backgroundSideEffects,
+    worktreeGitCacheTtlMs: normalizedWtGitTtlMs,
   }).finally(() => {
     if (syncThreadsInFlight.get(syncSig) === entry) {
       syncThreadsInFlight.delete(syncSig);
@@ -8906,6 +9070,7 @@ async function syncThreadsImpl({
   allWorkspaces = false,
   strictScopeChecks = false,
   backgroundSideEffects = false,
+  worktreeGitCacheTtlMs = 0,
 } = {}) {
   const reg = loadRegistry();
   const rawTaskFilter = String(taskId || '').trim();
@@ -9050,6 +9215,7 @@ async function syncThreadsImpl({
       coordinator,
       becameArchivedIds,
       pendingAutoSyncIds,
+      worktreeGitCacheTtlMs,
     });
     if (threadDirty) dirty = true;
   });
