@@ -37,9 +37,10 @@ const NO_CACHE_HEADERS = {
 
 function currentAssetVersion() {
   try {
+    const htmlMtime = Math.round(statSync(INDEX_HTML_PATH).mtimeMs);
     const cssMtime = Math.round(statSync(STYLES_CSS_PATH).mtimeMs);
     const jsMtime = Math.round(statSync(APP_JS_PATH).mtimeMs);
-    return `${cssMtime}-${jsMtime}`;
+    return `${htmlMtime}-${cssMtime}-${jsMtime}`;
   } catch {
     return String(Date.now());
   }

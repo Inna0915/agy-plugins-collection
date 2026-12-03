@@ -141,37 +141,54 @@ test('CLI renders retry and recovered totals with isolated session state', () =>
   assert.match(render(completeDetail), /上步含重试 1225\.0s/);
 });
 
-function createPanelHarness(detail, tokenFormat = 'M') {
+function createPanelHarness(detail, tokenFormat = 'M', opts = {}) {
   const elements = new Map();
   const get = (id) => {
     if (!elements.has(id)) {
+      const listeners = new Map();
       elements.set(id, {
         textContent: '',
         innerHTML: '',
         value: '',
         className: '',
+        disabled: false,
         style: {},
         attrs: {},
         hiddenState: null,
+        focused: false,
         setAttribute(k, v) { this.attrs[k] = v; },
+        focus() { this.focused = true; },
         classList: {
           toggle(cls, force) {
             if (cls === 'hidden') this.owner.hiddenState = Boolean(force);
           },
           add() {},
         },
-        addEventListener() {},
+        addEventListener(type, fn) {
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type).push(fn);
+        },
+        async dispatch(type, ev = {}) {
+          for (const fn of listeners.get(type) || []) {
+            await fn(ev);
+          }
+        },
         querySelectorAll: () => [],
       });
       elements.get(id).classList.owner = elements.get(id);
     }
     return elements.get(id);
   };
+  const sidecarObj = { conversationId: detail?.conversationId || '' };
+  if (opts.agent) sidecarObj.agent = opts.agent;
   const sandbox = {
     document: { getElementById: get },
-    window: { location: { search: '' }, sidecar: { conversationId: detail?.conversationId || '' } },
+    window: { location: { search: '' }, sidecar: sidecarObj },
+    navigator: opts.clipboard ? { clipboard: opts.clipboard } : undefined,
     fetch: async () => ({ ok: true, json: async () => ({ current: detail, prefs: { tokenFormat } }) }),
     setInterval() {},
+    setTimeout: opts.setTimeout || (() => 1),
+    clearTimeout: opts.clearTimeout || (() => {}),
     console,
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../sidecars/tps_panel/app.js'), 'utf8'), sandbox);
@@ -617,4 +634,400 @@ test('VS Code adapter shows decode speed with TTFT, or labels the end-to-end fal
   const e2e = activate({ ...idle, tpsMode: 'e2e', lastTps: 96.8, avgTps: 87.6, peakTps: 158.1 });
   assert.match(e2e.tooltip.value, /\*\*端到端速率\*\*：\*\*96\.8 tok\/s\*\*.*含首 token 等待/);
   assert.doesNotMatch(e2e.tooltip.value, /生成速度/);
+});
+
+test('context handoff action bar sends structured Artifact handoff prompt, supports optional focus, nudges at high context, and falls back to clipboard', async () => {
+  const sent = [];
+  const copied = [];
+  const baseDetail = {
+    conversationId: 'aaaaaaaa-9999',
+    title: '上下文交接测试',
+    status: 'idle',
+    contextStats: {
+      currentTokens: 120000,
+      windowLimitTokens: 1000000,
+      compactionThresholdTokens: 512000,
+      windowUsagePct: 12,
+      compactionUsagePct: 23.4,
+      justCompacted: false,
+      history: [],
+    },
+    compactionStats: { count: 0, records: [] },
+    cacheStats: {},
+  };
+
+  // 1. Low watermark: no nudge badge; focus toggle + send with custom focus
+  const ui = await createPanelHarness(baseDetail, 'M', {
+    agent: {
+      async sendMessage(message, convId) {
+        sent.push({ message, convId });
+        return { ok: true };
+      },
+    },
+    clipboard: {
+      async writeText(text) {
+        copied.push(text);
+      },
+    },
+  });
+  assert.equal(ui('handoff-nudge').hiddenState, true);
+  assert.equal(ui('handoff-bar').className, 'handoff-bar');
+
+  await ui('btn-handoff-focus-toggle').dispatch('click');
+  assert.equal(ui('handoff-focus-panel').hiddenState, false);
+  assert.equal(ui('handoff-focus-input').focused, true);
+
+  ui('handoff-focus-input').value = '聚焦排查订单回调超时';
+  await ui('btn-handoff-copy').dispatch('click');
+  assert.equal(copied.length, 1);
+  assert.match(copied[0], /handoff\.md/);
+  assert.match(copied[0], /聚焦排查订单回调超时/);
+  assert.match(ui('handoff-status').textContent, /已复制含焦点的交接指令/);
+
+  await ui('btn-handoff-send').dispatch('click');
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].convId, 'aaaaaaaa-9999');
+  assert.match(sent[0].message, /ArtifactMetadata/);
+  assert.match(sent[0].message, /已踩坑与已排除路线/);
+  assert.match(sent[0].message, /禁止把“编写\/交付本交接文档”记入进展或下一步/);
+  assert.match(sent[0].message, /聚焦排查订单回调超时/);
+  assert.equal(ui('handoff-focus-input').value, '');
+  assert.equal(ui('handoff-focus-panel').hiddenState, true);
+  assert.match(ui('handoff-status').textContent, /已发送到当前会话/);
+
+  // 2. High watermark (>= 65% advised, >= 85% urgent) and busy queued feedback
+  const highUi = await createPanelHarness(
+    {
+      ...baseDetail,
+      status: 'generating',
+      contextStats: { ...baseDetail.contextStats, currentTokens: 360000, compactionUsagePct: 70.3 },
+    },
+    'M',
+    {
+      agent: {
+        async sendMessage(message, convId) {
+          sent.push({ message, convId });
+          return { ok: true };
+        },
+      },
+    }
+  );
+  assert.equal(highUi('handoff-bar').className, 'handoff-bar is-advised');
+  assert.equal(highUi('handoff-nudge').hiddenState, false);
+  assert.equal(highUi('handoff-nudge').textContent, '建议交接');
+  await highUi('btn-handoff-send').dispatch('click');
+  assert.match(highUi('handoff-status').textContent, /已排入当前会话队列/);
+
+  const urgentUi = await createPanelHarness(
+    {
+      ...baseDetail,
+      contextStats: { ...baseDetail.contextStats, currentTokens: 450000, compactionUsagePct: 87.9 },
+    },
+    'M',
+    {
+      agent: {
+        async sendMessage() {
+          throw new Error('bridge offline');
+        },
+      },
+    }
+  );
+  assert.equal(urgentUi('handoff-bar').className, 'handoff-bar is-urgent');
+  assert.equal(urgentUi('handoff-nudge').textContent, '尽快交接');
+  urgentUi('handoff-focus-input').value = '保留未发送焦点';
+  await urgentUi('btn-handoff-send').dispatch('click');
+  assert.match(urgentUi('handoff-status').textContent, /发送失败（bridge offline）/);
+  assert.equal(urgentUi('handoff-focus-input').value, '保留未发送焦点');
+});
+
+test('active session polling hits detailCache with zero transcript/session reads while preserving live elapsed and passive interruption', () => {
+  const f = fixture('aaaaaaaa-0091');
+  const hubFile = path.join(root, '.gemini', 'antigravity', 'daemon', 'hub_55123.json');
+  fs.mkdirSync(path.dirname(hubFile), { recursive: true });
+  fs.writeFileSync(hubFile, JSON.stringify({ pid: process.pid }));
+  const hubMtime = Math.round(fs.statSync(hubFile).mtimeMs);
+
+  f.entries.push(
+    { step_index: 1, type: 'GENERIC', created_at: iso(1500), content: 'Completed At: ' + iso(1500) + '\n' + 'x'.repeat(16384) },
+    planner(2, 2000, 'working')
+  );
+  f.sync(3000, {
+    status: 'generating',
+    activeStartMs: base + 3000,
+    ownerPid: process.pid,
+    ownerPids: [process.pid],
+    ownerHubFile: hubFile,
+    ownerHubMtimeMs: hubMtime,
+  });
+
+  // First detail call populates detailCache + transcriptParseCache
+  const warm = f.detail(4000);
+  assert.equal(warm.status, 'generating');
+  assert.equal(warm.activeStepElapsedMs, 1000);
+
+  const sessionFile = telemetry.getSessionFile(f.id);
+  const origReadFileSync = fs.readFileSync;
+  const origOpenSync = fs.openSync;
+  let transcriptReads = 0;
+  let sessionReads = 0;
+  fs.readFileSync = function patchedRead(target, ...rest) {
+    if (target === f.file) transcriptReads += 1;
+    if (target === sessionFile) sessionReads += 1;
+    return origReadFileSync.call(this, target, ...rest);
+  };
+  fs.openSync = function patchedOpen(target, ...rest) {
+    if (target === f.file) transcriptReads += 1;
+    return origOpenSync.call(this, target, ...rest);
+  };
+  try {
+    // Repeated polls while active must NOT re-read transcript.jsonl or sessionFile, yet live timers still advance
+    const poll1 = f.detail(15000);
+    assert.equal(poll1.status, 'generating');
+    assert.equal(poll1.activeStepElapsedMs, 12000);
+    const pollStalled = f.detail(400000);
+    assert.equal(pollStalled.status, 'generating');
+    assert.equal(pollStalled.healthState, 'stalled');
+    assert.equal(pollStalled.longWait, true);
+    assert.equal(transcriptReads, 0, 'unchanged active transcript must not be re-read on poll');
+    assert.equal(sessionReads, 0, 'unchanged sessionFile must not be re-read on poll');
+
+    // Trigger Layer 2 passive interruption by bumping hubFile mtime (simulates LS restart)
+    const bumpedSec = (hubMtime + 5000) / 1000;
+    fs.utimesSync(hubFile, bumpedSec, bumpedSec);
+    const interrupted = f.detail(405000);
+    assert.equal(interrupted.status, 'interrupted');
+    assert.equal(interrupted.interruptedReason, '宿主服务已重启/退出');
+    assert.equal(transcriptReads, 0, 'passive interruption transition must reuse transcriptParseCache without re-reading transcript.jsonl');
+
+    // Subsequent poll after interruption must hit detailCache with zero reads
+    const readsBeforePostPoll = sessionReads;
+    const settled = f.detail(410000);
+    assert.equal(settled.status, 'interrupted');
+    assert.equal(transcriptReads, 0);
+    assert.equal(sessionReads, readsBeforePostPoll);
+  } finally {
+    fs.readFileSync = origReadFileSync;
+    fs.openSync = origOpenSync;
+  }
+});
+
+test('conversation DB cancel invalidates active detailCache even without node:sqlite', () => {
+  const f = fixture('aaaaaaaa-0092');
+  const dbFile = path.join(root, '.gemini', 'antigravity', 'conversations', `${f.id}.db`);
+  fs.mkdirSync(path.dirname(dbFile), { recursive: true });
+  fs.writeFileSync(dbFile, 'initial-header');
+  const t0 = (base + 500) / 1000;
+  fs.utimesSync(dbFile, t0, t0);
+
+  f.sync(1000, { status: 'generating', activeStartMs: base + 1000, captureCancelBaseline: true });
+  assert.equal(f.detail(2000).status, 'generating');
+
+  // Simulate user canceling in conversation DB after activeStartMs
+  fs.writeFileSync(dbFile, 'initial-header\ncontext canceled by user\n');
+  const tCancel = (base + 5000) / 1000;
+  fs.utimesSync(dbFile, tCancel, tCancel);
+
+  const canceled = f.detail(6000);
+  assert.equal(canceled.status, 'interrupted');
+  assert.equal(canceled.interruptedReason, '用户手动中断');
+});
+
+test('transcriptParseCache incrementally reads only appended tail bytes and falls back cleanly on rewrite', () => {
+  const f = fixture('aaaaaaaa-0093');
+  f.entries.push(
+    { step_index: 1, type: 'GENERIC', created_at: iso(1000), content: 'Completed At: ' + iso(1000) + '\n' + 'A'.repeat(65536) },
+    planner(2, 2000, 'step-1')
+  );
+  f.save();
+  f.sync(2500, { status: 'generating', activeStartMs: base + 2500 });
+  const initial = f.detail(3000);
+  assert.equal(initial.stepCount, 1);
+  assert.equal(initial.totalOutputTokens, 1000);
+
+  // Append one new step (~200 bytes) to the 65KB transcript
+  const appendedLine = JSON.stringify(planner(3, 5000, 'step-2')) + '\n';
+  fs.appendFileSync(f.file, appendedLine);
+
+  const origReadFileSync = fs.readFileSync;
+  const origReadSync = fs.readSync;
+  let fullReadCount = 0;
+  let incrementalBytesRead = 0;
+  fs.readFileSync = function patchedRead(target, ...rest) {
+    if (target === f.file) fullReadCount += 1;
+    return origReadFileSync.call(this, target, ...rest);
+  };
+  fs.readSync = function patchedReadSync(fd, buffer, offset, length, position) {
+    const n = origReadSync.call(this, fd, buffer, offset, length, position);
+    incrementalBytesRead += n;
+    return n;
+  };
+  try {
+    const updated = f.detail(6000);
+    assert.equal(updated.stepCount, 2);
+    assert.equal(updated.totalOutputTokens, 2000);
+    assert.equal(fullReadCount, 0, 'append-only growth must use incremental tail read instead of full readFileSync');
+    assert.ok(incrementalBytesRead > 0 && incrementalBytesRead < 2048, `expected tiny tail read, got ${incrementalBytesRead} bytes`);
+  } finally {
+    fs.readFileSync = origReadFileSync;
+    fs.readSync = origReadSync;
+  }
+
+  // Overwriting/truncating the file in place must cleanly fall back to full read
+  f.entries.length = 1;
+  f.entries.push({ ...planner(1, 8000, 'rewritten'), output_tokens: 4321 });
+  f.save();
+  const rewritten = f.detail(9000);
+  assert.equal(rewritten.stepCount, 1);
+  assert.equal(rewritten.totalOutputTokens, 4321);
+});
+
+test('sidebar app.js backs off idle polling to 5s, uses 1.5s when active, and pauses while hidden', async () => {
+  async function runAppPolling(status) {
+    const docListeners = new Map();
+    const winListeners = new Map();
+    const scheduled = [];
+    let cleared = 0;
+    let fetchCount = 0;
+    let nextTimerId = 1;
+    const documentObj = {
+      visibilityState: 'visible',
+      getElementById: () => ({
+        textContent: '', innerHTML: '', value: '', className: '', disabled: false, style: {}, attrs: {},
+        setAttribute() {}, focus() {}, classList: { toggle() {}, add() {} }, addEventListener() {}, querySelectorAll: () => [],
+      }),
+      addEventListener(type, fn) { docListeners.set(type, fn); },
+    };
+    const sandbox = {
+      document: documentObj,
+      window: {
+        location: { search: '' },
+        sidecar: { conversationId: 'conv-poll-test' },
+        addEventListener(type, fn) { winListeners.set(type, fn); },
+      },
+      fetch: async () => {
+        fetchCount += 1;
+        return { ok: true, json: async () => ({ current: { conversationId: 'conv-poll-test', status }, prefs: { tokenFormat: 'M' } }) };
+      },
+      setInterval() { return 1; },
+      setTimeout(fn, ms) { const id = nextTimerId++; scheduled.push({ id, fn, ms }); return id; },
+      clearTimeout() { cleared += 1; },
+      console,
+    };
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../sidecars/tps_panel/app.js'), 'utf8'), sandbox);
+    await new Promise((r) => setImmediate(r));
+    return { documentObj, docListeners, scheduled, getCleared: () => cleared, getFetchCount: () => fetchCount };
+  }
+
+  const idleRun = await runAppPolling('idle');
+  assert.equal(idleRun.getFetchCount(), 1);
+  assert.equal(idleRun.scheduled.at(-1).ms, 5000);
+
+  const activeRun = await runAppPolling('generating');
+  assert.equal(activeRun.getFetchCount(), 1);
+  assert.equal(activeRun.scheduled.at(-1).ms, 1500);
+
+  // Hide panel -> pending timer cleared and no fetch runs while hidden
+  activeRun.documentObj.visibilityState = 'hidden';
+  activeRun.docListeners.get('visibilitychange')();
+  assert.ok(activeRun.getCleared() >= 1);
+  const countWhileHidden = activeRun.getFetchCount();
+
+  // Show panel -> immediately triggers a refresh poll
+  activeRun.documentObj.visibilityState = 'visible';
+  activeRun.docListeners.get('visibilitychange')();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(activeRun.getFetchCount(), countWhileHidden + 1);
+});
+
+test('inspectConversationDbCancel caches .db separately and scans only appended -wal delta bytes', () => {
+  const id = 'aaaaaaaa-0094';
+  const dbFile = path.join(root, '.gemini', 'antigravity', 'conversations', `${id}.db`);
+  const walFile = `${dbFile}-wal`;
+  fs.mkdirSync(path.dirname(dbFile), { recursive: true });
+  fs.writeFileSync(dbFile, Buffer.alloc(65536, 0x41));
+  // Valid 32B WAL header + 64KB initial frames
+  const walHeader = Buffer.alloc(32, 0x37);
+  fs.writeFileSync(walFile, Buffer.concat([walHeader, Buffer.alloc(65536, 0x42)]));
+
+  const r1 = telemetry.inspectConversationDbCancel(id, '');
+  assert.equal(r1.exists, true);
+  assert.equal(r1.cancelCount, 0);
+
+  // Append a small 128B chunk with a cancel marker to -wal (without touching .db)
+  fs.appendFileSync(walFile, Buffer.from('frame-data context canceled by user tail\n'));
+  const nowSec = (Date.now() + 5000) / 1000;
+  fs.utimesSync(walFile, nowSec, nowSec);
+
+  const origOpenSync = fs.openSync;
+  const origReadSync = fs.readSync;
+  const fdPaths = new Map();
+  let dbBytesRead = 0;
+  let walBytesRead = 0;
+  fs.openSync = function patchedOpen(target, ...rest) {
+    const fd = origOpenSync.call(this, target, ...rest);
+    fdPaths.set(fd, String(target));
+    return fd;
+  };
+  fs.readSync = function patchedRead(fd, buf, off, len, pos) {
+    const n = origReadSync.call(this, fd, buf, off, len, pos);
+    const p = fdPaths.get(fd) || '';
+    if (p === dbFile) dbBytesRead += n;
+    if (p === walFile) walBytesRead += n;
+    return n;
+  };
+  try {
+    const r2 = telemetry.inspectConversationDbCancel(id, '');
+    assert.equal(r2.cancelCount, 1);
+    assert.equal(r2.tailHasCancel, true);
+    assert.equal(dbBytesRead, 0, '.db must not be re-read when only -wal grew');
+    assert.ok(walBytesRead > 0 && walBytesRead < 1024, `expected tiny WAL delta scan, got ${walBytesRead} bytes`);
+  } finally {
+    fs.openSync = origOpenSync;
+    fs.readSync = origReadSync;
+  }
+});
+
+test('readConversationDbStepTimings incrementally queries new steps by primary key after initial load', (t) => {
+  let sqlite;
+  try { sqlite = require('node:sqlite'); } catch { sqlite = null; }
+  if (!sqlite || typeof sqlite.DatabaseSync !== 'function') {
+    t.skip('node:sqlite unavailable on this runtime');
+    return;
+  }
+  const varint = (n) => { const out = []; let v = n; while (v >= 0x80) { out.push((v & 0x7f) | 0x80); v = Math.floor(v / 128); } out.push(v); return Buffer.from(out); };
+  const fieldVarint = (f, v) => Buffer.concat([varint(f * 8), varint(v)]);
+  const fieldBytes = (f, b) => Buffer.concat([varint(f * 8 + 2), varint(b.length), b]);
+  const tsBuf = (ms) => Buffer.concat([fieldVarint(1, Math.floor(ms / 1000)), fieldVarint(2, (ms % 1000) * 1e6)]);
+  const metaBlob = (startMs, firstMs, endMs, outTok) => Buffer.concat([
+    fieldBytes(1, tsBuf(startMs)),
+    fieldBytes(6, tsBuf(firstMs)),
+    fieldBytes(7, tsBuf(endMs)),
+    fieldBytes(9, Buffer.concat([fieldVarint(2, 1000), fieldVarint(3, outTok), fieldVarint(5, 2000), fieldVarint(9, 100), fieldVarint(10, outTok - 100)])),
+  ]);
+
+  const id = 'aaaaaaaa-0095';
+  const dbFile = path.join(root, '.gemini', 'antigravity', 'conversations', `${id}.db`);
+  fs.mkdirSync(path.dirname(dbFile), { recursive: true });
+  const db = new sqlite.DatabaseSync(dbFile);
+  db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB)');
+  const ins = db.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)');
+  ins.run(1, metaBlob(base + 1000, base + 2000, base + 6000, 500));
+  ins.run(2, metaBlob(base + 7000, base + 8000, base + 12000, 600));
+  db.close();
+
+  const m1 = telemetry.readConversationDbStepTimings(id, '');
+  assert.equal(m1.size, 2);
+  assert.equal(m1.get('2').outputTokens, 600);
+
+  // Add step 3 and bump mtime so sigKey changes
+  const db2 = new sqlite.DatabaseSync(dbFile);
+  db2.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(3, metaBlob(base + 13000, base + 14000, base + 18000, 700));
+  db2.close();
+  const bumped = (Date.now() + 5000) / 1000;
+  fs.utimesSync(dbFile, bumped, bumped);
+
+  const m2 = telemetry.readConversationDbStepTimings(id, '');
+  assert.equal(m2.size, 3);
+  assert.equal(m2.get('1').outputTokens, 500);
+  assert.equal(m2.get('3').outputTokens, 700);
 });

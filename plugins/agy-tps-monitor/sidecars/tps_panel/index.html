@@ -281,6 +281,28 @@
           <summary class="compact-history-summary" id="compact-history-summary">已压缩 0 次</summary>
           <div class="compact-list" id="compact-list"></div>
         </details>
+
+        <!-- 快捷指令：向当前会话一键发送「编写交接文档」指令 -->
+        <div class="handoff-bar" id="handoff-bar">
+          <div class="handoff-row">
+            <button type="button" class="handoff-send-btn" id="btn-handoff-send" title="向当前会话发送指令：先核验仓库现状，再生成 Artifact 交接文档（handoff.md）与新会话启动词">
+              <svg class="handoff-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M3.25 2.75h6.5l3 3v7.5a1 1 0 01-1 1h-8.5a1 1 0 01-1-1v-9.5a1 1 0 011-1z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
+                <path d="M9.5 2.75v3.25h3.25M5.25 8.5h5.5M5.25 11h3.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+              <span class="handoff-btn-label" id="btn-handoff-label">生成交接文档</span>
+              <span class="handoff-nudge hidden" id="handoff-nudge">建议交接</span>
+            </button>
+            <div class="handoff-actions">
+              <button type="button" class="handoff-aux-btn" id="btn-handoff-focus-toggle" aria-expanded="false" aria-controls="handoff-focus-panel" title="可选：补充下阶段交接焦点（留空则全量交接）">焦点</button>
+              <button type="button" class="handoff-aux-btn" id="btn-handoff-copy" title="复制交接指令到剪贴板（可用于手动发送或兜底）">复制</button>
+            </div>
+          </div>
+          <div class="handoff-focus-panel hidden" id="handoff-focus-panel">
+            <input type="text" class="handoff-focus-input" id="handoff-focus-input" maxlength="240" placeholder="可选：补充交接焦点（如「聚焦排查订单回调超时」，回车发送）" autocomplete="off">
+          </div>
+          <div class="handoff-status hidden" id="handoff-status" role="status" aria-live="polite"></div>
+        </div>
       </section>
     </main>
   </div>

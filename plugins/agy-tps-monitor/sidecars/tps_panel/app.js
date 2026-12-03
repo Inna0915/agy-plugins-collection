@@ -9,6 +9,9 @@
   let snapshotMonoMs = typeof performance !== 'undefined' ? performance.now() : 0;
   let tokenFormat = 'M';
   let hoveredSeg = '';
+  let handoffSending = false;
+  let handoffFocusOpen = false;
+  let handoffStatusTimer = null;
 
   const els = {
     statusRing: document.getElementById('status-ring'),
@@ -82,6 +85,17 @@
     compactHistoryBox: document.getElementById('compact-history-box'),
     compactHistorySummary: document.getElementById('compact-history-summary'),
     compactList: document.getElementById('compact-list'),
+
+    // Handoff quick action bar inside context card
+    handoffBar: document.getElementById('handoff-bar'),
+    btnHandoffSend: document.getElementById('btn-handoff-send'),
+    btnHandoffLabel: document.getElementById('btn-handoff-label'),
+    handoffNudge: document.getElementById('handoff-nudge'),
+    btnHandoffFocusToggle: document.getElementById('btn-handoff-focus-toggle'),
+    btnHandoffCopy: document.getElementById('btn-handoff-copy'),
+    handoffFocusPanel: document.getElementById('handoff-focus-panel'),
+    handoffFocusInput: document.getElementById('handoff-focus-input'),
+    handoffStatus: document.getElementById('handoff-status'),
   };
 
   // Lightweight render cache to prevent 1.2s polling from clobbering hover state or flickering SVG
@@ -725,6 +739,19 @@
       ? `已重置 / ${fmtTokens(windowLimit)}`
       : `${fmtTokens(currentTokens)} / ${fmtTokens(windowLimit)}`;
 
+    // Gently nudge session handoff when approaching auto-compaction threshold
+    if (els.handoffBar && els.handoffNudge) {
+      const adviseUrgent = !justCompacted && compactPct >= 85;
+      const adviseWarn = !justCompacted && compactPct >= 65 && !adviseUrgent;
+      els.handoffBar.className = adviseUrgent
+        ? 'handoff-bar is-urgent'
+        : adviseWarn
+          ? 'handoff-bar is-advised'
+          : 'handoff-bar';
+      els.handoffNudge.textContent = adviseUrgent ? '尽快交接' : '建议交接';
+      els.handoffNudge.classList.toggle('hidden', !(adviseWarn || adviseUrgent));
+    }
+
     if (justCompacted) {
       els.ctxPctPill.textContent = '刚压缩';
       els.ctxPctPill.className = 'pct-pill tone-blue';
@@ -1104,6 +1131,203 @@
     renderCompactionSummary(cur);
   }
 
+  function buildHandoffPrompt(focusText) {
+    const focus = String(focusText || '').trim();
+    const lines = [
+      '请暂停新功能开发，为当前会话编写一份面向「全新会话 / 接班 Agent」的交接文档（Handoff），使接班方在完全看不到本会话历史的前提下，也能零歧义、零返工地无缝接力。',
+      '',
+      '## 执行铁律',
+      '1. **先核验事实再落笔**：不要仅凭对话记忆汇总。若当前工作区在 Git 仓库内，先核对 `git branch --show-current`、`git status --short`、`git diff --stat` 与最近提交；若磁盘真实现状与对话叙述不一致，以现实为准并显式标出差异。',
+      '2. **精确技术态，不贴大段 Diff**：不要粘贴冗长代码或完整 Diff（已在 Git 中）；改用 `path/to/file:line` 锚点、关键符号名、运行过的命令及真实输出/报错摘要；仅在影响下一步调用时附最小必要接口签名。',
+      '3. **写给接班 Agent（祈使句）**：直接面向接班方撰写（如“先修复 X”“运行 Y 验证”），避免第一人称流水账；**禁止把“编写/交付本交接文档”记入进展或下一步**。',
+      '4. **区分已验证与未验证**：诚实区分实际执行并确认通过的项，与尚未验证/仅推断的项，严禁伪造测试结论。',
+      '5. **敏感信息强制脱敏**：严禁写入密码、Token、API Key、内网凭证或私密连接串，只写环境变量名或配置项名。',
+      '',
+      '## 输出与交付方式',
+      '1. **写入会话 Artifact**：在当前会话的 Artifact 目录创建 `handoff.md`（若已存在则覆盖为最新快照），完整提供 `ArtifactMetadata`（`UserFacing: true`、`RequestFeedback: false`）；**不要在项目工作区新建临时交接文件以免污染 Git**。',
+      '2. **聊天区精炼收尾**：创建完 Artifact 后，不要在回复中重复抄写全文；仅输出：',
+      '   - 指向该 `handoff.md` 的可点击链接与 1～2 句核心现状摘要；',
+      '   - 一段可直接复制粘贴给新会话的 **「新会话启动指令」** 代码块（包含该 `handoff.md` 的绝对路径，让新会话先完整阅读交接文档并核对仓库现状，再按第一步继续推进）。',
+      '',
+      '## `handoff.md` 固定结构（无内容写「无」，勿删章节）',
+      '# 会话交接文档：<一句话任务主题>',
+      '- **生成时间 / 源会话 ID**：<时间> / <当前会话 ID>',
+      '- **工作区 / 分支 / 基线提交**：<工作区路径> · `<branch>` @ `<short-sha>`（非 Git 写明目录）',
+      '- **当前状态**：进行中 / 待拍板 / 阻塞 / 待验证',
+      '',
+      '## 1. 目标与验收标准',
+      '<1～3 句说明用户原始目标、期望终态及明确的完成判据（如具体通过的测试/命令/现象）>',
+      '',
+      '## 2. 约束条件与已拍板决策（勿推翻）',
+      '- **[决策/约束]**：<选择了什么及背后的原因/用户明确要求，防止新会话重开讨论或回退改动>',
+      '',
+      '## 3. 进展清单与仓库现状',
+      '### 已完成（已验证）',
+      '- [x] <具体成果，附关键路径或验证命令结果>',
+      '### 进行中 / 未提交改动',
+      '- [ ] <半成品进度、未提交文件清单及当前卡点>',
+      '### 待办（未开始）',
+      '- [ ] <尚未启动的剩余子任务>',
+      '### 已验证 vs 未验证',
+      '- **已验证**：<实际跑过的命令/用例及结果>',
+      '- **未验证**：<尚未验证的假设或待回归范围>',
+      '',
+      '## 4. 已踩坑与已排除路线（高价值 · 勿重复）',
+      '- **[已尝试方案]**：<为什么失败（附关键报错/根因），以及当前改用什么方案>',
+      '- **勿动区域（Do Not Touch）**：<已确认不要修改的文件、配置或历史兼容逻辑>',
+      '',
+      '## 5. 关键上下文锚点',
+      '- `path/to/file:line` — <该处职责与关键符号/注意点>',
+      '- 关键复现 / 构建 / 测试命令：`<exact command>`',
+      '- 必要环境前提 / 关键报错原文（如有）',
+      '',
+      '## 6. 立即执行的下一步（有序编号）',
+      '1. <接班后立刻执行的第一个具体原子动作：精确到文件路径、命令与预期结果；禁止写“继续完善”>',
+      '2. <后续步骤与最终验收方式>',
+      '',
+      '## 7. 待用户拍板与未决问题',
+      '- <仍需用户确认的分叉/风险及当前倾向建议；无则写「无」>',
+    ];
+    if (focus) {
+      lines.push(
+        '',
+        '## 本次交接重点（用户补充焦点）',
+        '请重点围绕以下方向收拢上下文并编排下一步：',
+        `- ${focus}`
+      );
+    }
+    return lines.join('\n');
+  }
+
+  function showHandoffStatus(text, tone = 'info', autoHideMs = 6000) {
+    if (!els.handoffStatus) return;
+    if (handoffStatusTimer && typeof clearTimeout === 'function') {
+      clearTimeout(handoffStatusTimer);
+      handoffStatusTimer = null;
+    }
+    if (!text) {
+      els.handoffStatus.textContent = '';
+      els.handoffStatus.className = 'handoff-status hidden';
+      els.handoffStatus.classList.toggle('hidden', true);
+      return;
+    }
+    els.handoffStatus.textContent = text;
+    els.handoffStatus.className = `handoff-status tone-${tone}`;
+    els.handoffStatus.classList.toggle('hidden', false);
+    if (autoHideMs > 0 && typeof setTimeout === 'function') {
+      handoffStatusTimer = setTimeout(() => {
+        if (els.handoffStatus) {
+          els.handoffStatus.classList.toggle('hidden', true);
+        }
+        handoffStatusTimer = null;
+      }, autoHideMs);
+    }
+  }
+
+  function setHandoffFocusOpen(open) {
+    handoffFocusOpen = Boolean(open);
+    if (els.handoffFocusPanel) {
+      els.handoffFocusPanel.classList.toggle('hidden', !handoffFocusOpen);
+    }
+    if (els.btnHandoffFocusToggle) {
+      els.btnHandoffFocusToggle.className = handoffFocusOpen
+        ? 'handoff-aux-btn is-active'
+        : 'handoff-aux-btn';
+      setAttr(els.btnHandoffFocusToggle, 'aria-expanded', handoffFocusOpen ? 'true' : 'false');
+    }
+    if (handoffFocusOpen && els.handoffFocusInput && typeof els.handoffFocusInput.focus === 'function') {
+      els.handoffFocusInput.focus();
+    }
+  }
+
+  async function copyTextToClipboard(text) {
+    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+    if (
+      typeof document !== 'undefined' &&
+      typeof document.createElement === 'function' &&
+      document.body &&
+      typeof document.execCommand === 'function'
+    ) {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      if (ok) return true;
+    }
+    return false;
+  }
+
+  async function handleSendHandoff() {
+    if (handoffSending) return;
+    const focusText = String(els.handoffFocusInput?.value || '').trim();
+    const prompt = buildHandoffPrompt(focusText);
+    const targetConvId = String(hostConvId || latestSnapshot?.current?.conversationId || '').trim();
+    const agentApi = window.sidecar && window.sidecar.agent;
+
+    if (!agentApi || typeof agentApi.sendMessage !== 'function') {
+      showHandoffStatus('当前视图未连接到 AGY 宿主通道，请点右侧「复制」手动粘贴到会话。', 'err', 7000);
+      return;
+    }
+    if (!targetConvId) {
+      showHandoffStatus('未识别到当前会话 ID，请点右侧「复制」手动发送。', 'err', 7000);
+      return;
+    }
+
+    handoffSending = true;
+    if (els.btnHandoffSend) els.btnHandoffSend.disabled = true;
+    if (els.btnHandoffLabel) els.btnHandoffLabel.textContent = '发送中…';
+    showHandoffStatus('正在将交接指令发送到当前会话…', 'info', 0);
+
+    try {
+      await agentApi.sendMessage(prompt, targetConvId);
+      const curStatus = latestSnapshot?.current?.status || 'idle';
+      const isBusy = curStatus === 'generating' || curStatus === 'tool_running';
+      if (els.handoffFocusInput) els.handoffFocusInput.value = '';
+      if (handoffFocusOpen) setHandoffFocusOpen(false);
+      showHandoffStatus(
+        isBusy
+          ? '✓ 已排入当前会话队列，本轮结束后将自动生成 handoff.md。'
+          : '✓ 已发送到当前会话，正在生成 handoff.md 交接文档。',
+        'ok',
+        6500
+      );
+    } catch (err) {
+      const msg = String(err?.message || err || '未知错误').replace(/\s+/g, ' ').slice(0, 80);
+      showHandoffStatus(`发送失败（${msg}），可点「复制」粘贴到当前会话。`, 'err', 8000);
+    } finally {
+      handoffSending = false;
+      if (els.btnHandoffSend) els.btnHandoffSend.disabled = false;
+      if (els.btnHandoffLabel) els.btnHandoffLabel.textContent = '生成交接文档';
+    }
+  }
+
+  async function handleCopyHandoff() {
+    const focusText = String(els.handoffFocusInput?.value || '').trim();
+    const prompt = buildHandoffPrompt(focusText);
+    try {
+      const ok = await copyTextToClipboard(prompt);
+      if (ok) {
+        showHandoffStatus(
+          focusText ? '✓ 已复制含焦点的交接指令，可直接粘贴到当前会话。' : '✓ 已复制交接指令，可直接粘贴到当前会话。',
+          'ok',
+          4500
+        );
+      } else {
+        showHandoffStatus('当前环境不支持自动复制，请直接点「生成交接文档」发送。', 'err', 5000);
+      }
+    } catch {
+      showHandoffStatus('剪贴板写入失败，请直接点「生成交接文档」发送。', 'err', 5000);
+    }
+  }
+
   async function handleToggleTokenUnit() {
     tokenFormat = tokenFormat === 'M' ? 'raw' : 'M';
     if (latestSnapshot) renderSnapshot(latestSnapshot, false);
@@ -1118,6 +1342,21 @@
 
   els.btnUnitToggle.addEventListener('click', handleToggleTokenUnit);
   els.tokenHero.addEventListener('click', handleToggleTokenUnit);
+  if (els.btnHandoffSend) els.btnHandoffSend.addEventListener('click', handleSendHandoff);
+  if (els.btnHandoffCopy) els.btnHandoffCopy.addEventListener('click', handleCopyHandoff);
+  if (els.btnHandoffFocusToggle) {
+    els.btnHandoffFocusToggle.addEventListener('click', () => setHandoffFocusOpen(!handoffFocusOpen));
+  }
+  if (els.handoffFocusInput) {
+    els.handoffFocusInput.addEventListener('keydown', (ev) => {
+      if (ev && ev.key === 'Enter' && !ev.isComposing) {
+        if (typeof ev.preventDefault === 'function') ev.preventDefault();
+        handleSendHandoff();
+      } else if (ev && ev.key === 'Escape') {
+        setHandoffFocusOpen(false);
+      }
+    });
+  }
 
   if (els.tokenLegend && typeof els.tokenLegend.querySelectorAll === 'function') {
     els.tokenLegend.querySelectorAll('.legend-row').forEach((row) => {
@@ -1135,19 +1374,70 @@
     });
   }
 
+  const POLL_ACTIVE_MS = 1500;
+  const POLL_IDLE_MS = 5000;
+  let pollTimer = null;
+  let pollInFlight = false;
+
+  function isPanelHidden() {
+    return typeof document !== 'undefined' && document.visibilityState === 'hidden';
+  }
+
+  function nextPollDelayMs() {
+    const st = latestSnapshot?.current?.status;
+    return st === 'generating' || st === 'tool_running' ? POLL_ACTIVE_MS : POLL_IDLE_MS;
+  }
+
+  function scheduleNextPoll(delayMs) {
+    if (typeof setTimeout !== 'function') return;
+    if (pollTimer && typeof clearTimeout === 'function') {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    if (isPanelHidden()) return;
+    pollTimer = setTimeout(() => {
+      pollTimer = null;
+      pollSnapshot();
+    }, delayMs ?? nextPollDelayMs());
+  }
+
   async function pollSnapshot() {
+    if (pollInFlight || isPanelHidden()) return;
+    pollInFlight = true;
     try {
       const res = await apiFetch('/api/snapshot', { conversationId: hostConvId });
-      if (!res || !res.ok) return;
-      const data = await res.json();
-      renderSnapshot(data, true);
-    } catch {}
+      if (res && res.ok) {
+        const data = await res.json();
+        renderSnapshot(data, true);
+      }
+    } catch {} finally {
+      pollInFlight = false;
+      scheduleNextPoll();
+    }
+  }
+
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (isPanelHidden()) {
+        if (pollTimer && typeof clearTimeout === 'function') {
+          clearTimeout(pollTimer);
+          pollTimer = null;
+        }
+      } else {
+        pollSnapshot();
+      }
+    });
+  }
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('focus', () => {
+      if (!isPanelHidden()) pollSnapshot();
+    });
   }
 
   pollSnapshot();
-  setInterval(pollSnapshot, 1200);
   setInterval(() => {
+    if (isPanelHidden()) return;
     updateTpsLiveBadge();
     updateCacheLiveCountdown();
-  }, 200);
+  }, 500);
 })();

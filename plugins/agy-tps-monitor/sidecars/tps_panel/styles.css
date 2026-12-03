@@ -1409,6 +1409,225 @@ body {
   color: var(--fg-muted);
 }
 
+/* ================= Handoff Quick Action Bar ================= */
+.handoff-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 9px;
+  border-top: 1px solid var(--border-col);
+}
+
+.handoff-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.handoff-send-btn {
+  appearance: none;
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6.5px 11px;
+  border-radius: 9px;
+  border: 1px solid rgba(2, 132, 199, 0.24);
+  background: rgba(2, 132, 199, 0.085);
+  color: var(--primary-col);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 640;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, transform 0.1s ease, opacity 0.15s ease;
+}
+
+.handoff-send-btn:hover:not(:disabled) {
+  background: rgba(2, 132, 199, 0.15);
+  border-color: rgba(2, 132, 199, 0.36);
+}
+
+.handoff-send-btn:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+.handoff-send-btn:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.handoff-bar.is-advised .handoff-send-btn {
+  border-color: rgba(245, 158, 11, 0.36);
+  background: rgba(245, 158, 11, 0.11);
+  color: var(--amber);
+}
+
+.handoff-bar.is-advised .handoff-send-btn:hover:not(:disabled) {
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(245, 158, 11, 0.48);
+}
+
+.handoff-bar.is-urgent .handoff-send-btn {
+  border-color: rgba(239, 68, 68, 0.38);
+  background: rgba(239, 68, 68, 0.11);
+  color: var(--red);
+}
+
+.handoff-bar.is-urgent .handoff-send-btn:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.18);
+  border-color: rgba(239, 68, 68, 0.5);
+}
+
+.handoff-icon {
+  width: 13.5px;
+  height: 13.5px;
+  flex-shrink: 0;
+}
+
+.handoff-btn-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.handoff-nudge {
+  font-size: 10px;
+  font-weight: 680;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: currentColor;
+  color: var(--card-bg);
+  flex-shrink: 0;
+  opacity: 0.92;
+}
+
+.handoff-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.handoff-aux-btn {
+  appearance: none;
+  padding: 6px 8.5px;
+  border-radius: 8px;
+  border: 1px solid var(--border-col);
+  background: var(--fill);
+  color: var(--fg-muted);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
+}
+
+.handoff-aux-btn:hover {
+  background: var(--track-col);
+  color: var(--fg);
+}
+
+.handoff-aux-btn:active {
+  transform: scale(0.97);
+}
+
+.handoff-aux-btn.is-active {
+  border-color: rgba(2, 132, 199, 0.32);
+  background: rgba(2, 132, 199, 0.1);
+  color: var(--primary-col);
+}
+
+.handoff-focus-panel {
+  display: flex;
+}
+
+.handoff-focus-input {
+  width: 100%;
+  padding: 6.5px 9.5px;
+  border-radius: 8px;
+  border: 1px solid var(--border-col);
+  background: var(--fill-soft);
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 11.5px;
+  line-height: 1.35;
+  outline: none;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.handoff-focus-input::placeholder {
+  color: var(--fg-muted);
+  opacity: 0.8;
+}
+
+.handoff-focus-input:focus {
+  border-color: rgba(2, 132, 199, 0.45);
+  background: var(--card-bg);
+}
+
+.handoff-status {
+  font-size: 11px;
+  line-height: 1.4;
+  padding: 5px 8.5px;
+  border-radius: 8px;
+  background: var(--fill);
+  color: var(--fg-muted);
+}
+
+.handoff-status.tone-ok {
+  background: rgba(16, 185, 129, 0.11);
+  border: 1px solid rgba(16, 185, 129, 0.24);
+  color: var(--green);
+}
+
+.handoff-status.tone-info {
+  background: rgba(2, 132, 199, 0.1);
+  border: 1px solid rgba(2, 132, 199, 0.22);
+  color: var(--primary-col);
+}
+
+.handoff-status.tone-err {
+  background: rgba(239, 68, 68, 0.11);
+  border: 1px solid rgba(239, 68, 68, 0.24);
+  color: var(--red);
+}
+
+:root[data-theme="dark"] .handoff-send-btn {
+  background: rgba(56, 189, 248, 0.13);
+  border-color: rgba(56, 189, 248, 0.28);
+  color: #38bdf8;
+}
+
+:root[data-theme="dark"] .handoff-send-btn:hover:not(:disabled) {
+  background: rgba(56, 189, 248, 0.21);
+  border-color: rgba(56, 189, 248, 0.42);
+}
+
+:root[data-theme="dark"] .handoff-bar.is-advised .handoff-send-btn {
+  background: rgba(251, 191, 36, 0.14);
+  border-color: rgba(251, 191, 36, 0.36);
+  color: #fbbf24;
+}
+
+:root[data-theme="dark"] .handoff-bar.is-urgent .handoff-send-btn {
+  background: rgba(248, 113, 113, 0.15);
+  border-color: rgba(248, 113, 113, 0.38);
+  color: #f87171;
+}
+
+:root[data-theme="dark"] .handoff-nudge {
+  color: #0f172a;
+}
+
+:root[data-theme="dark"] .handoff-aux-btn.is-active {
+  background: rgba(56, 189, 248, 0.15);
+  border-color: rgba(56, 189, 248, 0.34);
+  color: #38bdf8;
+}
+
 @media (max-width: 375px) {
   .chart-split,
   .tps-split,

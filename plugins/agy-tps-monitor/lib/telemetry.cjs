@@ -85,36 +85,139 @@ function isPidAlive(pid) {
  * (reading at most the last 8MB of large DBs), cached by `mtime:size` so polling has near-zero I/O.
  */
 const dbCancelCache = new Map();
+const markerFileCache = new Map();
+const MARKER_FILE_CACHE_MAX = 120;
+const WAL_HEADER_BYTES = 32;
 
-function countMarkerInFileTail(filePath, maxBytes = 8 * 1024 * 1024) {
+function scanBufferForCancelMarker(buf, baseOffset) {
+  let count = 0;
+  let idx = 0;
+  let lastAbsOffset = -1;
+  while ((idx = buf.indexOf(CANCEL_MARKER_ASCII, idx)) !== -1) {
+    count += 1;
+    lastAbsOffset = baseOffset + idx;
+    idx += CANCEL_MARKER_ASCII.length;
+  }
+  return { count, lastAbsOffset };
+}
+
+function countMarkerInFileTailCached(filePath, preStat = null, maxBytes = 8 * 1024 * 1024) {
   try {
-    if (!fs.existsSync(filePath)) return { size: 0, mtimeMs: 0, count: 0, tailHasCancel: false };
-    const st = fs.statSync(filePath);
-    if (st.size <= 0) return { size: 0, mtimeMs: st.mtimeMs, count: 0, tailHasCancel: false };
+    const st = preStat || fs.statSync(filePath);
+    if (st.size <= 0) {
+      markerFileCache.delete(filePath);
+      return { size: 0, mtimeMs: st.mtimeMs, count: 0, tailHasCancel: false };
+    }
 
+    const ino = Number(st.ino || 0);
+    const mtimeRounded = Math.round(st.mtimeMs);
+    const cached = markerFileCache.get(filePath);
+
+    // 1) Exact per-file hit: when only -wal grows, .db is never re-read (saves 8MB per poll)
+    if (cached && cached.mtimeRounded === mtimeRounded && cached.size === st.size && cached.ino === ino) {
+      markerFileCache.delete(filePath);
+      markerFileCache.set(filePath, cached);
+      return cached.result;
+    }
+
+    // 2) Append-only SQLite -wal incremental delta scan: verify 32B WAL header salt, read only newly appended bytes
+    const isWal = filePath.endsWith('-wal');
+    if (
+      isWal &&
+      cached &&
+      cached.header32 &&
+      cached.header32.length === WAL_HEADER_BYTES &&
+      cached.scannedOffset > 0 &&
+      st.size >= cached.scannedOffset &&
+      st.size - cached.scannedOffset <= maxBytes &&
+      (cached.ino === 0 || ino === 0 || cached.ino === ino)
+    ) {
+      const fd = fs.openSync(filePath, 'r');
+      try {
+        const curHeader = Buffer.allocUnsafe(WAL_HEADER_BYTES);
+        const hRead = fs.readSync(fd, curHeader, 0, WAL_HEADER_BYTES, 0);
+        if (hRead === WAL_HEADER_BYTES && curHeader.equals(cached.header32)) {
+          const overlap = Math.min(cached.scannedOffset, CANCEL_MARKER_ASCII.length - 1);
+          const readStart = cached.scannedOffset - overlap;
+          const readLen = st.size - readStart;
+          const deltaBuf = Buffer.allocUnsafe(readLen);
+          let total = 0;
+          while (total < readLen) {
+            const n = fs.readSync(fd, deltaBuf, total, readLen - total, readStart + total);
+            if (n <= 0) break;
+            total += n;
+          }
+          const view = total === readLen ? deltaBuf : deltaBuf.subarray(0, total);
+          const scan = scanBufferForCancelMarker(view, readStart);
+          const nextCount = cached.count + scan.count;
+          const nextLastAbs = Math.max(cached.lastAbsOffset, scan.lastAbsOffset);
+          const tailHasCancel = nextLastAbs >= Math.max(0, st.size - 256 * 1024);
+          const result = { size: st.size, mtimeMs: st.mtimeMs, count: nextCount, tailHasCancel };
+          const nextEntry = {
+            mtimeRounded,
+            size: st.size,
+            ino,
+            header32: cached.header32,
+            scannedOffset: st.size,
+            count: nextCount,
+            lastAbsOffset: nextLastAbs,
+            result,
+          };
+          markerFileCache.delete(filePath);
+          markerFileCache.set(filePath, nextEntry);
+          return result;
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+
+    // 3) Tail scan fallback (first load, .db checkpoint, or WAL reset/truncate)
     const readLen = Math.min(st.size, maxBytes);
     const offset = st.size - readLen;
     const fd = fs.openSync(filePath, 'r');
     const buf = Buffer.allocUnsafe(readLen);
+    let header32 = null;
+    let total = 0;
     try {
-      fs.readSync(fd, buf, 0, readLen, offset);
+      if (isWal && st.size >= WAL_HEADER_BYTES) {
+        const hBuf = Buffer.allocUnsafe(WAL_HEADER_BYTES);
+        if (fs.readSync(fd, hBuf, 0, WAL_HEADER_BYTES, 0) === WAL_HEADER_BYTES) {
+          header32 = hBuf;
+        }
+      }
+      while (total < readLen) {
+        const n = fs.readSync(fd, buf, total, readLen - total, offset + total);
+        if (n <= 0) break;
+        total += n;
+      }
     } finally {
       fs.closeSync(fd);
     }
 
-    let count = 0;
-    let idx = 0;
-    let lastMatchOffset = -1;
-    while ((idx = buf.indexOf(CANCEL_MARKER_ASCII, idx)) !== -1) {
-      count += 1;
-      lastMatchOffset = idx;
-      idx += CANCEL_MARKER_ASCII.length;
-    }
+    const view = total === readLen ? buf : buf.subarray(0, total);
+    const scan = scanBufferForCancelMarker(view, offset);
     // Tail region = last 256KB of the file
-    const tailThreshold = Math.max(0, readLen - 256 * 1024);
-    const tailHasCancel = lastMatchOffset >= tailThreshold;
-    return { size: st.size, mtimeMs: st.mtimeMs, count, tailHasCancel };
+    const tailHasCancel = scan.lastAbsOffset >= Math.max(0, st.size - 256 * 1024);
+    const result = { size: st.size, mtimeMs: st.mtimeMs, count: scan.count, tailHasCancel };
+    const nextEntry = {
+      mtimeRounded,
+      size: st.size,
+      ino,
+      header32,
+      scannedOffset: st.size,
+      count: scan.count,
+      lastAbsOffset: scan.lastAbsOffset,
+      result,
+    };
+    markerFileCache.delete(filePath);
+    markerFileCache.set(filePath, nextEntry);
+    while (markerFileCache.size > MARKER_FILE_CACHE_MAX) {
+      markerFileCache.delete(markerFileCache.keys().next().value);
+    }
+    return result;
   } catch {
+    markerFileCache.delete(filePath);
     return { size: 0, mtimeMs: 0, count: 0, tailHasCancel: false };
   }
 }
@@ -147,7 +250,7 @@ function inspectConversationDbCancel(conversationId, transcriptPath) {
   let dbStat = null;
   let walStat = null;
   try { dbStat = fs.statSync(dbFile); } catch {}
-  try { if (fs.existsSync(walFile)) walStat = fs.statSync(walFile); } catch {}
+  try { walStat = fs.statSync(walFile); } catch {}
 
   const sigKey = [
     dbFile,
@@ -160,9 +263,11 @@ function inspectConversationDbCancel(conversationId, transcriptPath) {
     return cached.result;
   }
 
-  const dbRes = countMarkerInFileTail(dbFile);
+  const dbRes = dbStat
+    ? countMarkerInFileTailCached(dbFile, dbStat)
+    : { size: 0, mtimeMs: 0, count: 0, tailHasCancel: false };
   const walRes = walStat && walStat.size > 0
-    ? countMarkerInFileTail(walFile)
+    ? countMarkerInFileTailCached(walFile, walStat)
     : { size: 0, mtimeMs: 0, count: 0, tailHasCancel: false };
 
   const result = {
@@ -172,6 +277,7 @@ function inspectConversationDbCancel(conversationId, transcriptPath) {
     tailHasCancel: Boolean(walRes.size > 0 ? (walRes.tailHasCancel || dbRes.tailHasCancel) : dbRes.tailHasCancel),
   };
 
+  dbCancelCache.delete(conversationId);
   dbCancelCache.set(conversationId, { sigKey, result });
   if (dbCancelCache.size > 80) {
     dbCancelCache.delete(dbCancelCache.keys().next().value);
@@ -308,9 +414,9 @@ function parsePlannerStepMetadata(buf) {
 
 const dbStepTimingCache = new Map();
 
-/** Change signature of the conversation DB (+ WAL); '' when node:sqlite or the DB is unavailable. */
-function conversationDbSignature(conversationId, transcriptPath) {
-  if (!loadSqlite() || !conversationId) return { dbFile: '', sigKey: '' };
+/** Change signature of the conversation DB (+ WAL) regardless of node:sqlite availability. */
+function conversationDbFileSignature(conversationId, transcriptPath) {
+  if (!conversationId) return { dbFile: '', sigKey: '' };
   const dbFile = resolveConversationDbBase(conversationId, transcriptPath);
   if (!dbFile) return { dbFile: '', sigKey: '' };
   let sigKey = dbFile;
@@ -327,6 +433,12 @@ function conversationDbSignature(conversationId, transcriptPath) {
   return { dbFile, sigKey };
 }
 
+/** Change signature of the conversation DB (+ WAL); '' when node:sqlite or the DB is unavailable. */
+function conversationDbSignature(conversationId, transcriptPath) {
+  if (!loadSqlite() || !conversationId) return { dbFile: '', sigKey: '' };
+  return conversationDbFileSignature(conversationId, transcriptPath);
+}
+
 /**
  * Reads validated per-step timings keyed by step index (same as transcript `step_index`).
  * Opens the DB read-only, closes it immediately, and caches by db / wal size + mtime.
@@ -341,16 +453,56 @@ function readConversationDbStepTimings(conversationId, transcriptPath) {
   const cached = dbStepTimingCache.get(conversationId);
   if (cached && cached.sigKey === sigKey) return cached.result;
 
+  let dbStat = null;
+  try { dbStat = fs.statSync(dbFile); } catch { return null; }
+  const dbIno = Number(dbStat.ino || 0);
+  const dbSize = dbStat.size;
+
   let result = null;
+  let maxIdx = -1;
   let db = null;
   try {
     db = new sqlite.DatabaseSync(dbFile, { readOnly: true, timeout: 250 });
-    const rows = db.prepare('SELECT idx, metadata FROM steps').all();
-    result = new Map();
-    for (const row of rows) {
-      if (!row || row.metadata === null || row.metadata === undefined) continue;
-      const timing = parsePlannerStepMetadata(row.metadata);
-      if (timing) result.set(String(row.idx), timing);
+    const canIncremental =
+      Boolean(cached) &&
+      cached.dbFile === dbFile &&
+      cached.maxIdx >= 0 &&
+      dbSize >= cached.dbSize &&
+      (cached.dbIno === 0 || dbIno === 0 || cached.dbIno === dbIno);
+
+    let didIncremental = false;
+    if (canIncremental) {
+      const maxRow = db.prepare('SELECT MAX(idx) AS maxIdx FROM steps').get();
+      const curMaxIdx = maxRow && maxRow.maxIdx !== null && maxRow.maxIdx !== undefined ? Number(maxRow.maxIdx) : -1;
+      if (curMaxIdx >= cached.maxIdx) {
+        const fromIdx = Math.max(0, cached.maxIdx - 2);
+        const rows = db.prepare('SELECT idx, metadata FROM steps WHERE idx >= ?').all(fromIdx);
+        result = cached.result;
+        for (const row of rows) {
+          if (!row) continue;
+          const idxNum = Number(row.idx);
+          if (Number.isFinite(idxNum) && idxNum > maxIdx) maxIdx = idxNum;
+          if (row.metadata === null || row.metadata === undefined) continue;
+          const timing = parsePlannerStepMetadata(row.metadata);
+          if (timing) result.set(String(row.idx), timing);
+          else result.delete(String(row.idx));
+        }
+        maxIdx = Math.max(cached.maxIdx, curMaxIdx, maxIdx);
+        didIncremental = true;
+      }
+    }
+
+    if (!didIncremental) {
+      const rows = db.prepare('SELECT idx, metadata FROM steps').all();
+      result = new Map();
+      for (const row of rows) {
+        if (!row) continue;
+        const idxNum = Number(row.idx);
+        if (Number.isFinite(idxNum) && idxNum > maxIdx) maxIdx = idxNum;
+        if (row.metadata === null || row.metadata === undefined) continue;
+        const timing = parsePlannerStepMetadata(row.metadata);
+        if (timing) result.set(String(row.idx), timing);
+      }
     }
   } catch {
     result = null;
@@ -360,7 +512,8 @@ function readConversationDbStepTimings(conversationId, transcriptPath) {
 
   // Do not cache transient failures (e.g. SQLITE_BUSY) so the next poll retries.
   if (result) {
-    dbStepTimingCache.set(conversationId, { sigKey, result });
+    dbStepTimingCache.delete(conversationId);
+    dbStepTimingCache.set(conversationId, { sigKey, dbFile, dbIno, dbSize, maxIdx, result });
     if (dbStepTimingCache.size > SESSION_CACHE_MAX) {
       dbStepTimingCache.delete(dbStepTimingCache.keys().next().value);
     }
@@ -368,10 +521,22 @@ function readConversationDbStepTimings(conversationId, transcriptPath) {
   return result;
 }
 
+let prefsCache = null;
+
 function getPrefs() {
-  const p = readJsonSafe(PREFS_FILE, null);
+  let statKey = 'missing';
+  try {
+    const st = fs.statSync(PREFS_FILE);
+    statKey = `${Math.round(st.mtimeMs)}:${st.size}`;
+  } catch {}
+  if (prefsCache && prefsCache.statKey === statKey) {
+    return { ...prefsCache.prefs };
+  }
+  const p = statKey === 'missing' ? null : readJsonSafe(PREFS_FILE, null);
   const fmt = p && (p.tokenFormat === 'raw' || p.tokenFormat === 'M') ? p.tokenFormat : 'M';
-  return { tokenFormat: fmt };
+  const prefs = { tokenFormat: fmt };
+  prefsCache = { statKey, prefs };
+  return { ...prefs };
 }
 
 function setPrefs(patch = {}) {
@@ -383,6 +548,12 @@ function setPrefs(patch = {}) {
       : {}),
   };
   writeJsonAtomic(PREFS_FILE, next);
+  let statKey = 'missing';
+  try {
+    const st = fs.statSync(PREFS_FILE);
+    statKey = `${Math.round(st.mtimeMs)}:${st.size}`;
+  } catch {}
+  prefsCache = { statKey, prefs: { ...next } };
   return next;
 }
 
@@ -770,41 +941,282 @@ function inferCacheTtlProfile(modelName, rawModelId) {
   };
 }
 
-function resolveFastTranscriptFile(rawPath) {
-  if (!rawPath) return '';
+const TRANSCRIPT_CACHE_MAX = 8;
+const TRANSCRIPT_ANCHOR_BYTES = 128;
+const transcriptParseCache = new Map();
+
+function resolveFastTranscriptTarget(rawPath) {
+  if (!rawPath) return { readTarget: '', stat: null };
   if (rawPath.endsWith('transcript_full.jsonl')) {
     try {
-      if (fs.statSync(rawPath).size > 8 * 1024 * 1024) {
+      const rawStat = fs.statSync(rawPath);
+      if (rawStat.size > 8 * 1024 * 1024) {
         const compact = path.join(path.dirname(rawPath), 'transcript.jsonl');
-        if (fs.existsSync(compact)) return compact;
+        try {
+          return { readTarget: compact, stat: fs.statSync(compact) };
+        } catch {}
       }
+      return { readTarget: rawPath, stat: rawStat };
+    } catch {
+      return { readTarget: rawPath, stat: null };
+    }
+  }
+  try {
+    return { readTarget: rawPath, stat: fs.statSync(rawPath) };
+  } catch {
+    return { readTarget: rawPath, stat: null };
+  }
+}
+
+function resolveFastTranscriptFile(rawPath) {
+  return resolveFastTranscriptTarget(rawPath).readTarget;
+}
+
+function createTranscriptMeta() {
+  return {
+    firstCreatedAtMs: 0,
+    firstUserTitle: '',
+    lastModelSelection: '',
+    lastRawModelId: '',
+    lastPlannerCreatedAtMs: 0,
+    lastPlannerStepIndex: null,
+  };
+}
+
+function mergeTranscriptMeta(base, delta) {
+  return {
+    firstCreatedAtMs: base.firstCreatedAtMs || delta.firstCreatedAtMs,
+    firstUserTitle: base.firstUserTitle || delta.firstUserTitle,
+    lastModelSelection: delta.lastModelSelection || base.lastModelSelection,
+    lastRawModelId: delta.lastRawModelId || base.lastRawModelId,
+    lastPlannerCreatedAtMs: Math.max(base.lastPlannerCreatedAtMs || 0, delta.lastPlannerCreatedAtMs || 0),
+    lastPlannerStepIndex: delta.lastPlannerStepIndex !== null ? delta.lastPlannerStepIndex : base.lastPlannerStepIndex,
+  };
+}
+
+function compactTranscriptEntry(obj) {
+  if (obj && obj.type === 'GENERIC') {
+    // Only `Completed At:` and `created_at` are used from GENERIC tool-output entries; strip multi-MB payloads.
+    const completed = typeof obj.content === 'string'
+      ? /Completed At:\s*[^\r\n]+/.exec(obj.content)
+      : null;
+    return {
+      type: 'GENERIC',
+      step_index: obj.step_index,
+      created_at: obj.created_at,
+      content: completed ? completed[0] : '',
+    };
+  }
+  return obj;
+}
+
+function parseTranscriptChunk(text, targetSteps, meta) {
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    try {
+      const obj = JSON.parse(line);
+      if (!meta.firstCreatedAtMs && obj.created_at) {
+        const ts = Date.parse(obj.created_at);
+        if (ts > 0) meta.firstCreatedAtMs = ts;
+      }
+      if (obj.type === 'USER_INPUT' && obj.content) {
+        if (!meta.firstUserTitle) {
+          const t = cleanUserTitle(obj.content);
+          if (t) meta.firstUserTitle = t;
+        }
+        if (typeof obj.content === 'string') {
+          const m = /`Model Selection` from [^\n]+? to ([^\n.]+?)\./.exec(obj.content);
+          if (m && m[1]) meta.lastModelSelection = m[1].trim();
+        }
+      }
+      if (obj.model && typeof obj.model === 'string') {
+        meta.lastRawModelId = obj.model.trim();
+      }
+      if (obj.type === 'PLANNER_RESPONSE') {
+        if (obj.created_at) {
+          const ts = Date.parse(obj.created_at);
+          if (ts > meta.lastPlannerCreatedAtMs) meta.lastPlannerCreatedAtMs = ts;
+        }
+        if (obj.step_index !== undefined && obj.step_index !== null) {
+          meta.lastPlannerStepIndex = String(obj.step_index);
+        }
+      }
+      targetSteps.push(compactTranscriptEntry(obj));
     } catch {}
   }
-  return rawPath;
+}
+
+function readFileSliceExact(filePath, startOffset, length) {
+  const buf = Buffer.allocUnsafe(length);
+  const fd = fs.openSync(filePath, 'r');
+  let total = 0;
+  try {
+    while (total < length) {
+      const n = fs.readSync(fd, buf, total, length - total, startOffset + total);
+      if (n <= 0) break;
+      total += n;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return total === length ? buf : buf.subarray(0, total);
+}
+
+function touchTranscriptCache(readTarget, entry) {
+  transcriptParseCache.delete(readTarget);
+  transcriptParseCache.set(readTarget, entry);
+  while (transcriptParseCache.size > TRANSCRIPT_CACHE_MAX) {
+    transcriptParseCache.delete(transcriptParseCache.keys().next().value);
+  }
 }
 
 /**
- * Deterministic 2-layer passive interruption detector for sessions currently marked active:
+ * Reads and parses a transcript JSONL with exact mtime:size cache hits (0 bytes read)
+ * and anchor-verified incremental tail reads when new steps append to an active transcript.
+ */
+function readTranscriptCached(readTarget, preStat = null) {
+  if (!readTarget) {
+    return { parsedSteps: [], meta: createTranscriptMeta(), fileMtimeMs: 0, fileBirthtimeMs: 0 };
+  }
+  let stat = preStat;
+  if (!stat) {
+    try {
+      stat = fs.statSync(readTarget);
+    } catch {
+      transcriptParseCache.delete(readTarget);
+      return { parsedSteps: [], meta: createTranscriptMeta(), fileMtimeMs: 0, fileBirthtimeMs: 0 };
+    }
+  }
+
+  const ino = Number(stat.ino || 0);
+  const birthtimeMs = stat.birthtimeMs || stat.ctimeMs || 0;
+  const cached = transcriptParseCache.get(readTarget);
+
+  // 1) Exact stat hit: zero file opens, zero reads, zero JSON.parse
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size && cached.ino === ino) {
+    touchTranscriptCache(readTarget, cached);
+    return {
+      parsedSteps: cached.allSteps,
+      meta: cached.allMeta,
+      fileMtimeMs: stat.mtimeMs,
+      fileBirthtimeMs: cached.birthtimeMs,
+    };
+  }
+
+  // 2) Incremental append fast path: verify 128B anchor right before committedOffset, read only appended tail
+  if (
+    cached &&
+    cached.committedOffset > 0 &&
+    stat.size >= cached.committedOffset &&
+    (cached.ino === 0 || ino === 0 || cached.ino === ino) &&
+    cached.tailAnchor.length > 0
+  ) {
+    try {
+      const anchorLen = cached.tailAnchor.length;
+      const readStart = cached.committedOffset - anchorLen;
+      const readLen = stat.size - readStart;
+      const sliceBuf = readFileSliceExact(readTarget, readStart, readLen);
+      if (sliceBuf.length >= anchorLen && sliceBuf.subarray(0, anchorLen).equals(cached.tailAnchor)) {
+        const deltaBuf = sliceBuf.subarray(anchorLen);
+        const lastNl = deltaBuf.lastIndexOf(0x0a);
+        if (lastNl >= 0) {
+          const committedText = deltaBuf.subarray(0, lastNl + 1).toString('utf8');
+          parseTranscriptChunk(committedText, cached.committedSteps, cached.committedMeta);
+          const newAnchorEnd = anchorLen + lastNl + 1;
+          const newAnchorStart = Math.max(0, newAnchorEnd - TRANSCRIPT_ANCHOR_BYTES);
+          cached.tailAnchor = Buffer.from(sliceBuf.subarray(newAnchorStart, newAnchorEnd));
+          cached.committedOffset += lastNl + 1;
+        }
+        const trailingBuf = lastNl >= 0 ? deltaBuf.subarray(lastNl + 1) : deltaBuf;
+        if (trailingBuf.length > 0) {
+          const trailingSteps = [];
+          const trailingMeta = createTranscriptMeta();
+          parseTranscriptChunk(trailingBuf.toString('utf8'), trailingSteps, trailingMeta);
+          cached.allSteps = trailingSteps.length > 0 ? cached.committedSteps.concat(trailingSteps) : cached.committedSteps;
+          cached.allMeta = trailingSteps.length > 0 ? mergeTranscriptMeta(cached.committedMeta, trailingMeta) : cached.committedMeta;
+        } else {
+          cached.allSteps = cached.committedSteps;
+          cached.allMeta = cached.committedMeta;
+        }
+        cached.mtimeMs = stat.mtimeMs;
+        cached.size = stat.size;
+        cached.ino = ino;
+        cached.birthtimeMs = birthtimeMs;
+        touchTranscriptCache(readTarget, cached);
+        return {
+          parsedSteps: cached.allSteps,
+          meta: cached.allMeta,
+          fileMtimeMs: stat.mtimeMs,
+          fileBirthtimeMs: birthtimeMs,
+        };
+      }
+    } catch {}
+  }
+
+  // 3) Full read fallback (first load, truncated, or rewritten in place)
+  try {
+    const buf = fs.readFileSync(readTarget);
+    const lastNl = buf.lastIndexOf(0x0a);
+    const committedSteps = [];
+    const committedMeta = createTranscriptMeta();
+    let committedOffset = 0;
+    let tailAnchor = Buffer.alloc(0);
+
+    if (lastNl >= 0) {
+      committedOffset = lastNl + 1;
+      parseTranscriptChunk(buf.subarray(0, committedOffset).toString('utf8'), committedSteps, committedMeta);
+      const anchorStart = Math.max(0, committedOffset - TRANSCRIPT_ANCHOR_BYTES);
+      tailAnchor = Buffer.from(buf.subarray(anchorStart, committedOffset));
+    }
+
+    let allSteps = committedSteps;
+    let allMeta = committedMeta;
+    const trailingBuf = lastNl >= 0 ? buf.subarray(lastNl + 1) : buf;
+    if (trailingBuf.length > 0) {
+      const trailingSteps = [];
+      const trailingMeta = createTranscriptMeta();
+      parseTranscriptChunk(trailingBuf.toString('utf8'), trailingSteps, trailingMeta);
+      if (trailingSteps.length > 0) {
+        allSteps = committedSteps.concat(trailingSteps);
+        allMeta = mergeTranscriptMeta(committedMeta, trailingMeta);
+      }
+    }
+
+    const entry = {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      ino,
+      birthtimeMs,
+      committedOffset,
+      tailAnchor,
+      committedSteps,
+      committedMeta,
+      allSteps,
+      allMeta,
+    };
+    touchTranscriptCache(readTarget, entry);
+    return { parsedSteps: allSteps, meta: allMeta, fileMtimeMs: stat.mtimeMs, fileBirthtimeMs: birthtimeMs };
+  } catch {
+    return { parsedSteps: [], meta: createTranscriptMeta(), fileMtimeMs: stat.mtimeMs, fileBirthtimeMs: birthtimeMs };
+  }
+}
+
+/**
+ * Pure read-only evaluation for deterministic 2-layer passive interruption detection:
  * 1) Conversation SQLite `.db` / `.db-wal` recorded a new `context canceled by user` after `activeStartMs`;
  * 2) The owning Language Server daemon process (`ownerPid` / `ownerHubFile`) exited or restarted.
- * Returns true if the session transitioned to `interrupted`.
+ * Does NOT mutate `session` and does NOT read `transcript.jsonl`.
  */
-function detectPassiveInterruption(session, parsedSteps) {
+function evaluatePassiveInterruption(session, hasNewStepAfterStart) {
   if (!session || (session.status !== 'generating' && session.status !== 'tool_running')) {
-    return false;
+    return null;
   }
 
   const refStartMs = Number(
     session.activeStartMs || session.currentInvocationStartMs || session.lastHookAtMs || 0
   );
-
-  // Check if a new PLANNER_RESPONSE already landed in transcript after refStartMs
-  const hasNewStepAfterStart = refStartMs > 0 && parsedSteps.some((entry) => {
-    if (entry.type !== 'PLANNER_RESPONSE') return false;
-    const ts = Date.parse(entry.created_at || '') || 0;
-    return ts >= refStartMs - 1000;
-  });
-
   const dbCancel = inspectConversationDbCancel(session.conversationId, session.transcriptPath);
 
   // Layer 1: Explicit user cancellation recorded in conversation SQLite store
@@ -816,15 +1228,11 @@ function detectPassiveInterruption(session, parsedSteps) {
 
     if (newlyCanceled) {
       const stopAt = Math.round(dbCancel.maxMtimeMs);
-      session.status = 'interrupted';
-      session.interruptedAtMs = stopAt;
-      session.stoppedAtMs = stopAt;
-      session.interruptedElapsedMs = Math.max(0, stopAt - refStartMs);
-      session.interruptedReason = '用户手动中断';
-      session.activeStartMs = null;
-      session.waitingFirstResponse = false;
-      session.waitingFirstValidText = false;
-      return true;
+      return {
+        stopAt,
+        elapsedMs: Math.max(0, stopAt - refStartMs),
+        reason: '用户手动中断',
+      };
     }
   }
 
@@ -837,11 +1245,9 @@ function detectPassiveInterruption(session, parsedSteps) {
     let hubReplaced = false;
     if (session.ownerPid && session.ownerHubFile && session.ownerHubMtimeMs) {
       try {
-        if (fs.existsSync(session.ownerHubFile)) {
-          const st = fs.statSync(session.ownerHubFile);
-          if (Math.round(st.mtimeMs) !== Number(session.ownerHubMtimeMs)) {
-            hubReplaced = true;
-          }
+        const st = fs.statSync(session.ownerHubFile);
+        if (Math.round(st.mtimeMs) !== Number(session.ownerHubMtimeMs)) {
+          hubReplaced = true;
         }
       } catch {}
     }
@@ -851,19 +1257,51 @@ function detectPassiveInterruption(session, parsedSteps) {
       const fallbackStop = dbCancel.exists && dbCancel.maxMtimeMs > refStartMs
         ? Math.round(dbCancel.maxMtimeMs)
         : Number(session.lastHookAtMs || refStartMs || Date.now());
-      session.status = 'interrupted';
-      session.interruptedAtMs = fallbackStop;
-      session.stoppedAtMs = fallbackStop;
-      session.interruptedElapsedMs = refStartMs > 0 ? Math.max(0, fallbackStop - refStartMs) : null;
-      session.interruptedReason = '宿主服务已重启/退出';
-      session.activeStartMs = null;
-      session.waitingFirstResponse = false;
-      session.waitingFirstValidText = false;
-      return true;
+      return {
+        stopAt: fallbackStop,
+        elapsedMs: refStartMs > 0 ? Math.max(0, fallbackStop - refStartMs) : null,
+        reason: '宿主服务已重启/退出',
+      };
     }
   }
 
-  return false;
+  return null;
+}
+
+/**
+ * Applies deterministic 2-layer passive interruption detection to `session`.
+ * Returns true if the session transitioned to `interrupted`.
+ */
+function detectPassiveInterruption(session, parsedSteps, lastPlannerCreatedAtMs = 0) {
+  if (!session || (session.status !== 'generating' && session.status !== 'tool_running')) {
+    return false;
+  }
+  const refStartMs = Number(
+    session.activeStartMs || session.currentInvocationStartMs || session.lastHookAtMs || 0
+  );
+  let hasNewStepAfterStart = false;
+  if (refStartMs > 0) {
+    if (lastPlannerCreatedAtMs > 0) {
+      hasNewStepAfterStart = lastPlannerCreatedAtMs >= refStartMs - 1000;
+    } else if (Array.isArray(parsedSteps)) {
+      hasNewStepAfterStart = parsedSteps.some((entry) => {
+        if (entry.type !== 'PLANNER_RESPONSE') return false;
+        const ts = Date.parse(entry.created_at || '') || 0;
+        return ts >= refStartMs - 1000;
+      });
+    }
+  }
+  const hit = evaluatePassiveInterruption(session, hasNewStepAfterStart);
+  if (!hit) return false;
+  session.status = 'interrupted';
+  session.interruptedAtMs = hit.stopAt;
+  session.stoppedAtMs = hit.stopAt;
+  session.interruptedElapsedMs = hit.elapsedMs;
+  session.interruptedReason = hit.reason;
+  session.activeStartMs = null;
+  session.waitingFirstResponse = false;
+  session.waitingFirstValidText = false;
+  return true;
 }
 
 function syncSessionFromTranscript(conversationId, opts = {}) {
@@ -950,42 +1388,22 @@ function syncSessionFromTranscript(conversationId, opts = {}) {
 
   existing.stepTimings = existing.stepTimings || {};
 
-  const readTarget = resolveFastTranscriptFile(transcriptPath);
-  let parsedSteps = [];
-  let fileMtimeMs = 0;
-  let fileBirthtimeMs = 0;
-  if (readTarget && fs.existsSync(readTarget)) {
-    try {
-      const stat = fs.statSync(readTarget);
-      fileMtimeMs = stat.mtimeMs;
-      fileBirthtimeMs = stat.birthtimeMs || stat.ctimeMs || 0;
-      const content = fs.readFileSync(readTarget, 'utf8');
-      const lines = content.split(/\r?\n/);
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i].trim();
-        if (!line) continue;
-        try {
-          const obj = JSON.parse(line);
-          parsedSteps.push(obj);
-          if (!existing.sessionStartedAtMs && obj.created_at) {
-            const ts = Date.parse(obj.created_at);
-            if (ts > 0) existing.sessionStartedAtMs = ts;
-          }
-          if (!existing.title && obj.type === 'USER_INPUT' && obj.content) {
-            const t = cleanUserTitle(obj.content);
-            if (t) existing.title = t;
-          }
-          if (obj.type === 'USER_INPUT' && typeof obj.content === 'string') {
-            const m = /`Model Selection` from [^\n]+? to ([^\n.]+?)\./.exec(obj.content);
-            if (m && m[1]) existing.modelName = m[1].trim();
-          }
-          if (obj.model && typeof obj.model === 'string') {
-            existing.rawModelId = obj.model.trim();
-            if (!existing.modelName) existing.modelName = existing.rawModelId;
-          }
-        } catch {}
-      }
-    } catch {}
+  const resolved = opts._resolvedTarget || resolveFastTranscriptTarget(transcriptPath);
+  const { parsedSteps, meta: transcriptMeta, fileMtimeMs, fileBirthtimeMs } = resolved.stat
+    ? readTranscriptCached(resolved.readTarget, resolved.stat)
+    : { parsedSteps: [], meta: createTranscriptMeta(), fileMtimeMs: 0, fileBirthtimeMs: 0 };
+  if (!existing.sessionStartedAtMs && transcriptMeta.firstCreatedAtMs) {
+    existing.sessionStartedAtMs = transcriptMeta.firstCreatedAtMs;
+  }
+  if (!existing.title && transcriptMeta.firstUserTitle) {
+    existing.title = transcriptMeta.firstUserTitle;
+  }
+  if (transcriptMeta.lastModelSelection) {
+    existing.modelName = transcriptMeta.lastModelSelection;
+  }
+  if (transcriptMeta.lastRawModelId) {
+    existing.rawModelId = transcriptMeta.lastRawModelId;
+    if (!existing.modelName) existing.modelName = existing.rawModelId;
   }
 
   if (opts.activeStartMs) {
@@ -1049,7 +1467,7 @@ function syncSessionFromTranscript(conversationId, opts = {}) {
   // Run passive interruption detection only during read/poll paths (active hooks already know live state)
   const passivelyInterrupted = opts.fromActiveHook
     ? false
-    : detectPassiveInterruption(existing, parsedSteps);
+    : detectPassiveInterruption(existing, parsedSteps, transcriptMeta.lastPlannerCreatedAtMs);
 
   // Precise first-chunk / completion timestamps for decode-speed TPS (null on runtimes without node:sqlite)
   const dbStepTimings = readConversationDbStepTimings(conversationId, existing.transcriptPath);
@@ -1980,6 +2398,7 @@ function syncSessionFromTranscript(conversationId, opts = {}) {
   if (!opts.readOnly || passivelyInterrupted) {
     writeJsonAtomic(getSessionFile(conversationId), existing);
     updateSessionIndex(existing);
+    detailCache.delete(conversationId);
   }
   return existing;
 }
@@ -2050,6 +2469,7 @@ function markToolRunningFast(conversationId, opts = {}) {
     if (opts.cwd && !next.cwd) next.cwd = opts.cwd;
     if (opts.modelName && opts.modelName !== 'auto') next.modelName = opts.modelName;
     writeJsonAtomic(sessionFile, next);
+    detailCache.delete(conversationId);
   }
   return next;
 }
@@ -2339,28 +2759,112 @@ function hydrateRecentBrainSessions(maxPerSurface = 6, force = false) {
 function getSessionDetail(conversationId, autoHydrate = true) {
   if (!conversationId) return null;
   const sessionFile = getSessionFile(conversationId);
-  let session = readJsonSafe(sessionFile, null);
-  const transcript = (session && session.transcriptPath) || knownTranscripts.get(conversationId) || findTranscriptPath(conversationId);
+  let sessionStat = null;
+  try { sessionStat = fs.statSync(sessionFile); } catch {}
+  const sessionStatKey = sessionStat ? `${sessionStat.mtimeMs}:${sessionStat.size}` : '';
+  const cached = detailCache.get(conversationId);
+
+  let session = null;
+  let transcript = '';
+  if (autoHydrate && cached && cached.sessionStatKey === sessionStatKey && cached.transcript) {
+    transcript = cached.transcript;
+  } else {
+    session = sessionStat ? readJsonSafe(sessionFile, null) : null;
+    transcript = (session && session.transcriptPath) || knownTranscripts.get(conversationId) || findTranscriptPath(conversationId);
+  }
 
   if (autoHydrate && transcript) {
     try {
-      const stat = fs.statSync(resolveFastTranscriptFile(transcript));
-      const sessionStat = fs.existsSync(sessionFile) ? fs.statSync(sessionFile) : null;
-      const isCurrentlyActive = session && (session.status === 'generating' || session.status === 'tool_running');
-      const dbSig = conversationDbSignature(conversationId, transcript).sigKey;
-      const key = [stat.mtimeMs, stat.size, sessionStat?.mtimeMs, sessionStat?.size, dbSig].join(':');
-      const cached = detailCache.get(conversationId);
-      // Do not serve stale cached 'generating' state without checking DB cancel / ownerPid liveness!
-      if (!isCurrentlyActive && cached && cached.key === key) {
-        session = cached.session;
-      } else {
-        session = syncSessionFromTranscript(conversationId, { transcriptPath: transcript, touch: false, readOnly: true });
-        detailCache.set(conversationId, { key, session });
-        if (detailCache.size > SESSION_CACHE_MAX) detailCache.delete(detailCache.keys().next().value);
+      const resolved = resolveFastTranscriptTarget(transcript);
+      if (resolved.stat) {
+        const dbSig = conversationDbFileSignature(conversationId, transcript).sigKey;
+        const baseKey = [resolved.readTarget, resolved.stat.mtimeMs, resolved.stat.size, sessionStatKey].join(':');
+        const key = `${baseKey}:${dbSig}`;
+        let cacheHit = false;
+        if (cached && cached.baseKey === baseKey) {
+          const cachedSession = cached.session;
+          const cachedActive = cachedSession && (cachedSession.status === 'generating' || cachedSession.status === 'tool_running');
+          const dbChanged = cached.dbSig !== dbSig;
+          if (!dbChanged || !cached.needsDbTimingSync) {
+            cacheHit = true;
+            if (cachedActive) {
+              // Lightweight liveness / incremental WAL cancel check without re-reading sessionFile, transcript, or full SQLite
+              const refStartMs = Number(
+                cachedSession.activeStartMs || cachedSession.currentInvocationStartMs || cachedSession.lastHookAtMs || 0
+              );
+              const hasNewStepAfterStart = refStartMs > 0 && cached.lastPlannerCreatedAtMs >= refStartMs - 1000;
+              if (evaluatePassiveInterruption(cachedSession, hasNewStepAfterStart)) {
+                cacheHit = false;
+              }
+            }
+            if (cacheHit && dbChanged) {
+              cached.dbSig = dbSig;
+              cached.key = key;
+            }
+          }
+        }
+        if (cacheHit) {
+          detailCache.delete(conversationId);
+          detailCache.set(conversationId, cached);
+          session = cached.session;
+        } else {
+          session = syncSessionFromTranscript(conversationId, {
+            transcriptPath: transcript,
+            touch: false,
+            readOnly: true,
+            _resolvedTarget: resolved,
+          });
+          let postSessionStatKey = sessionStatKey;
+          try {
+            const postStat = fs.statSync(sessionFile);
+            postSessionStatKey = `${postStat.mtimeMs}:${postStat.size}`;
+          } catch {
+            postSessionStatKey = '';
+          }
+          const postBaseKey = postSessionStatKey === sessionStatKey
+            ? baseKey
+            : [resolved.readTarget, resolved.stat.mtimeMs, resolved.stat.size, postSessionStatKey].join(':');
+          const postKey = `${postBaseKey}:${dbSig}`;
+          const tCache = transcriptParseCache.get(resolved.readTarget);
+          const lastPlannerCreatedAtMs = tCache ? tCache.allMeta.lastPlannerCreatedAtMs : 0;
+          const lastPlannerStepIndex = tCache ? tCache.allMeta.lastPlannerStepIndex : null;
+          const dbEntry = dbStepTimingCache.get(conversationId);
+          const needsDbTimingSync = Boolean(
+            loadSqlite() &&
+            lastPlannerStepIndex !== null &&
+            !(dbEntry && dbEntry.result && dbEntry.result.has(lastPlannerStepIndex))
+          );
+          detailCache.delete(conversationId);
+          detailCache.set(conversationId, {
+            key: postKey,
+            baseKey: postBaseKey,
+            dbSig,
+            sessionStatKey: postSessionStatKey,
+            transcript,
+            session,
+            lastPlannerCreatedAtMs,
+            needsDbTimingSync,
+          });
+          if (detailCache.size > SESSION_CACHE_MAX) detailCache.delete(detailCache.keys().next().value);
+        }
+      } else if (!session && sessionStat) {
+        session = readJsonSafe(sessionFile, null);
       }
-    } catch {}
-  } else if (session && (session.status === 'generating' || session.status === 'tool_running')) {
-    session = syncSessionFromTranscript(conversationId, { touch: false, readOnly: true });
+    } catch {
+      if (!session && sessionStat) {
+        session = readJsonSafe(sessionFile, null);
+      }
+    }
+  } else {
+    if (!session && sessionStat) {
+      session = readJsonSafe(sessionFile, null);
+    }
+    if (session && (session.status === 'generating' || session.status === 'tool_running')) {
+      const hit = evaluatePassiveInterruption(session, false);
+      if (hit) {
+        session = syncSessionFromTranscript(conversationId, { touch: false, readOnly: true });
+      }
+    }
   }
 
   if (!session) return null;
