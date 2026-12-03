@@ -722,4 +722,25 @@ test('v2.3.1 local launcher & idle backoff: run-mcp.cmd boots MCP via agy-node a
   assert.match(mainSrc, /COMPLETION_SYNC_IDLE_BACKOFF_MS\s*=\s*30_000/);
   assert.match(mainSrc, /hasAnyRunningThreadsInDb\(\)/);
   assert.match(mainSrc, /skipGitInspect:\s*true/);
+
+  const mcpSrc = readFileSync(join(ROOT, 'mcp', 'server.mjs'), 'utf8');
+  const enumMatches = [...mcpSrc.matchAll(/reasoningEffort:\s*\{[\s\S]*?enum:\s*(\[[^\]]+\])/g)];
+  assert.equal(enumMatches.length, 2, 'Expected reasoningEffort enum on dispatch_thread and send_thread_message');
+  for (const m of enumMatches) {
+    assert.match(m[1], /'max'/);
+    assert.match(m[1], /'ultra'/);
+  }
+  const maxArgs = buildWorkerDispatchInvokeArgs({
+    invokeScript: 'C:/scripts/Invoke-CodexTask.ps1',
+    projectDir: 'D:/dev/code/fms269',
+    codexTask: 'codex-thr-max',
+    promptFile: 'C:/tmp/p.md',
+    taskKind: 'review',
+    model: 'gpt-6.2-astra',
+    effort: 'max',
+    fast: true,
+    createWorktree: false,
+  });
+  assert.ok(maxArgs.includes('-Effort') && maxArgs[maxArgs.indexOf('-Effort') + 1] === 'max');
+  assert.ok(maxArgs.includes('-Fast'));
 });

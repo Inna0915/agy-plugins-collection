@@ -239,9 +239,9 @@ const TOOLS = [
         },
         reasoningEffort: {
           type: 'string',
-          enum: ['minimal', 'low', 'medium', 'high', 'xhigh'],
+          enum: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
           description:
-            'Optional Codex CLI reasoning effort override when engine resolves to "codex".',
+            'Optional Codex CLI reasoning effort override when engine resolves to "codex" (supports max/ultra for models that advertise them, e.g. gpt-6.2-astra).',
         },
         sandboxMode: {
           type: 'string',
@@ -449,8 +449,9 @@ const TOOLS = [
         },
         reasoningEffort: {
           type: 'string',
-          enum: ['minimal', 'low', 'medium', 'high', 'xhigh'],
-          description: 'Optional Codex CLI reasoning effort override when continuing a Codex thread.',
+          enum: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+          description:
+            'Optional Codex CLI reasoning effort override when continuing a Codex thread (supports max/ultra for models that advertise them).',
         },
         workspacePath: {
           type: 'string',
