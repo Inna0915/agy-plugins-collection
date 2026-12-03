@@ -764,8 +764,17 @@ function resolveTraceHeaderFromCalls(calls = [], thinking = '') {
   return thinking ? 'Thinking' : calls[calls.length - 1]?.target || '';
 }
 
-function readTurnLastMessageFallback(threadOrId, turnSeq) {
-  const { lastMsgFile } = getCodexTurnFiles(threadOrId, turnSeq);
+function readTurnLastMessageFallback(threadOrId, turnSeq, { overrideEventsPath = '' } = {}) {
+  let lastMsgFile = '';
+  if (overrideEventsPath) {
+    const seq = Math.max(1, Number(turnSeq) || 1);
+    lastMsgFile = join(
+      dirname(String(overrideEventsPath)),
+      `turn-${String(seq).padStart(3, '0')}.last-message.md`,
+    );
+  } else {
+    lastMsgFile = getCodexTurnFiles(threadOrId, turnSeq).lastMsgFile;
+  }
   if (!lastMsgFile || !existsSync(lastMsgFile)) return '';
   try {
     return sanitizePreserveNewlines(readFileSync(lastMsgFile, 'utf8')).trim();
@@ -910,6 +919,7 @@ export function reduceCodexEvents(
   let turnNeedsUserAction = false;
   let turnLastSummary = '';
   let turnLastFullReport = '';
+  let turnLastRawText = '';
   let turnHasError = false;
   let turnFailedMessage = '';
   let lastEventIso = '';
@@ -1084,6 +1094,7 @@ export function reduceCodexEvents(
     if (isCompleted) {
       turnLastSummary = sanitizeDisplay(buildCardSummary(text));
       turnLastFullReport = sanitizePreserveNewlines(buildCoordinatorReport(text));
+      turnLastRawText = text;
       const tailSlice = text.slice(-260);
       if (
         /[?？]\s*$/.test(tailSlice) ||
@@ -1523,6 +1534,7 @@ export function reduceCodexEvents(
     needsUserAction: turnNeedsUserAction,
     lastSummary: turnLastSummary,
     fullReport: turnLastFullReport,
+    rawText: turnLastRawText,
     lastStepIndex,
     latestUserStepIndex,
     latestUserStepAt,
@@ -1546,7 +1558,8 @@ export function parseCodexThreadTimeline(
     runState,
     compactLimit,
     pendingUserMessages,
-    fallbackLastMessageReader: (seq) => readTurnLastMessageFallback(threadOrId, seq),
+    fallbackLastMessageReader: (seq) =>
+      readTurnLastMessageFallback(threadOrId, seq, { overrideEventsPath }),
     fallbackStderrReader: (seq) => readCodexTurnStderrTail(threadOrId, seq, { overrideEventsPath }),
     fallbackEndedAt,
   });
@@ -1597,7 +1610,8 @@ export function peekCodexLiveActivity(
     thread: typeof threadOrId === 'object' ? threadOrId : null,
     runState,
     compactLimit,
-    fallbackLastMessageReader: (seq) => readTurnLastMessageFallback(threadOrId, seq),
+    fallbackLastMessageReader: (seq) =>
+      readTurnLastMessageFallback(threadOrId, seq, { overrideEventsPath }),
     fallbackStderrReader: (seq) => readCodexTurnStderrTail(threadOrId, seq, { overrideEventsPath }),
     fallbackEndedAt,
   });
@@ -1635,6 +1649,7 @@ export function extractCodexThreadCompletion(
       stepIndex: -1,
       cardSummary: '',
       fullReport: '',
+      rawText: '',
       waitingOnBackgroundTask: false,
       pendingTaskIds: [],
       latestUserStepIndex: -1,
@@ -1654,7 +1669,8 @@ export function extractCodexThreadCompletion(
     thread: typeof threadOrId === 'object' ? threadOrId : null,
     runState: 'RUN_STATE_IDLE',
     compactLimit,
-    fallbackLastMessageReader: (seq) => readTurnLastMessageFallback(threadOrId, seq),
+    fallbackLastMessageReader: (seq) =>
+      readTurnLastMessageFallback(threadOrId, seq, { overrideEventsPath }),
     fallbackStderrReader: (seq) => readCodexTurnStderrTail(threadOrId, seq, { overrideEventsPath }),
     fallbackEndedAt,
   });
@@ -1666,6 +1682,7 @@ export function extractCodexThreadCompletion(
     stepIndex: reduced.fullReport ? reduced.lastStepIndex : -1,
     cardSummary: reduced.lastSummary,
     fullReport: reduced.fullReport,
+    rawText: reduced.rawText || '',
     rawFullText,
     rawFullTextLength: rawFullText.length,
     reportTruncated: rawFullText.length > String(reduced.fullReport || '').length,

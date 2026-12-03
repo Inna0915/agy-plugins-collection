@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { makeTestTempDir, removeTestTempDir } from './helpers/test-tmp.mjs';
 
 import {
   WORKER_UPDATE_STEPS_AGENT_SPEC,
@@ -21,6 +22,7 @@ import {
   resetModelConfigCache,
   sendUserCascadeMessage,
 } from '../lib/ls-client.mjs';
+import { openStoreDb, updateThreadFieldsOptimistic } from '../lib/db.mjs';
 import {
   addDecision,
   createAndRebindCoordinator,
@@ -38,7 +40,7 @@ import {
 } from '../lib/store.mjs';
 import { triggerWatchdogPatrol } from '../lib/watchdog.mjs';
 
-const REPO_ROOT = process.cwd();
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 const SAMPLE_CATALOG = {
   clientModelConfigs: [
@@ -71,7 +73,7 @@ const SAMPLE_CATALOG = {
 };
 
 function createTempEnv(t, prefix = 'pt-surface-') {
-  const tempRoot = mkdtempSync(join(tmpdir(), prefix));
+  const tempRoot = makeTestTempDir(prefix);
   const geminiDir = join(tempRoot, '.gemini');
   const appDataDir = join(geminiDir, 'antigravity');
   const stateDir = join(appDataDir, 'apt');
@@ -101,7 +103,7 @@ function createTempEnv(t, prefix = 'pt-surface-') {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
-    rmSync(tempRoot, { recursive: true, force: true });
+    removeTestTempDir(tempRoot);
   });
 
   return { tempRoot, geminiDir, appDataDir, stateDir };
@@ -1952,13 +1954,8 @@ test('Issue #40 P0 runtime invariant: never send customAgentSpec without concret
   assert.equal(switchToSlugRes.thread.modelEnum, '');
   assert.equal(switchToSlugRes.thread.resolvedModel, 'OpenAI/o3-pro');
 
-  // Simulate stale disk snapshot race: saveRegistry must NOT resurrect diskT.modelEnum when resolvedModel diverged or pendingModelSwitch is set
-  const staleDiskSnap = loadRegistry({ bypassCache: true });
-  const inMemBeforeRace = loadRegistry({ bypassCache: true });
-  staleDiskSnap.threads['thr-switch-to-slug'].modelEnum = 'MODEL_PLACEHOLDER_M528';
-  staleDiskSnap.threads['thr-switch-to-slug'].resolvedModel = 'gemini-4-hydrogen-xhigh';
-  saveRegistry(staleDiskSnap);
-  saveRegistry(inMemBeforeRace);
+  // Concurrent syncThreads must NOT resurrect stale modelEnum while pendingModelSwitch is set
+  await syncThreads({ workspacePath: repoDir, coordinatorId: coordId, compact: false });
   assert.equal(loadRegistry({ bypassCache: true }).threads['thr-switch-to-slug'].modelEnum, '');
 
   // Next plain follow-up immediately after switch -> MUST NOT roll back to MODEL_PLACEHOLDER_M528
@@ -2589,21 +2586,17 @@ test('Issue #40 P1-R2a & P1-R2b regressions: non-builtin displayName clearing, s
   assert.equal(r2bTurn2Clear.thread.resolvedModel, '');
   assert.equal(r2bTurn2Clear.thread.modelEnum, '');
 
-  // Explicitly verify saveRegistry() watermark immunity: -1 must NOT be backfilled to 1 from disk, while missing integer inherits disk watermark
+  // Explicitly verify SQLite negative watermark (-1) persistence and partial SQLite update preservation of integer watermark (1)
   const wmDiskReg = loadRegistry({ bypassCache: true });
   wmDiskReg.threads['thr-r2b-in-catalog'].modelSwitchBaselineGenCount = 1;
   saveRegistry(wmDiskReg);
+  assert.equal(loadRegistry({ bypassCache: true }).threads['thr-r2b-in-catalog'].modelSwitchBaselineGenCount, 1);
+  updateThreadFieldsOptimistic(openStoreDb(), 'thr-r2b-in-catalog', { updatedAt: new Date().toISOString() });
+  assert.equal(loadRegistry({ bypassCache: true }).threads['thr-r2b-in-catalog'].modelSwitchBaselineGenCount, 1);
   const wmReleasedMem = loadRegistry({ bypassCache: true });
   wmReleasedMem.threads['thr-r2b-in-catalog'].modelSwitchBaselineGenCount = -1;
   saveRegistry(wmReleasedMem);
   assert.equal(loadRegistry({ bypassCache: true }).threads['thr-r2b-in-catalog'].modelSwitchBaselineGenCount, -1);
-  const wmSetReg = loadRegistry({ bypassCache: true });
-  wmSetReg.threads['thr-r2b-in-catalog'].modelSwitchBaselineGenCount = 1;
-  saveRegistry(wmSetReg);
-  const wmOmittedMem = loadRegistry({ bypassCache: true });
-  delete wmOmittedMem.threads['thr-r2b-in-catalog'].modelSwitchBaselineGenCount;
-  saveRegistry(wmOmittedMem);
-  assert.equal(loadRegistry({ bypassCache: true }).threads['thr-r2b-in-catalog'].modelSwitchBaselineGenCount, 1);
 
   // [P1-R2b] 2b. Out-of-catalog MODEL_ALIAS_AUTO switch, grace expiration in syncThreads(), and follow-up non-rollback
   includeAutoInCatalog = false;
@@ -2669,10 +2662,10 @@ test('Issue #40 P1-R2a & P1-R2b regressions: non-builtin displayName clearing, s
   assert.equal(ls.sendRequests.at(-1).cascadeConfig, undefined);
 });
 
-test('Issue #40 static & hygiene invariants: API rev 20, DIRECTIVE_VERSION 20, LF line endings, and zero U+00B7', () => {
+test('Issue #40 static & hygiene invariants: API rev 23, DIRECTIVE_VERSION 20, LF line endings, and zero U+00B7', () => {
   const mainMjs = readFileSync(join(REPO_ROOT, 'sidecars', 'threads', 'main.mjs'), 'utf8');
   const hookMjs = readFileSync(join(REPO_ROOT, 'scripts', 'hook-handler.mjs'), 'utf8');
-  assert.match(mainMjs, /const\s+SERVER_API_REVISION\s*=\s*20\s*;/);
+  assert.match(mainMjs, /const\s+SERVER_API_REVISION\s*=\s*23\s*;/);
   assert.match(hookMjs, /const\s+DIRECTIVE_VERSION\s*=\s*20\s*;/);
 
   for (const rel of [

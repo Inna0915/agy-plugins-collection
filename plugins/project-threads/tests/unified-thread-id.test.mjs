@@ -4,21 +4,20 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
-  rmSync,
   statSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
 import http from 'node:http';
-import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
+import { buildTestChildEnv, makeTestTempDir, removeTestTempDir } from './helpers/test-tmp.mjs';
 
+import { openStoreDb, queryCompletionSyncLocksByThread } from '../lib/db.mjs';
 import { resetModelConfigCache } from '../lib/ls-client.mjs';
 import {
   addDecision,
@@ -46,7 +45,7 @@ import { buildBatchStallAlertMessage, buildStallAlertMessage, patrolProjectScope
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 function createTempEnv(t, prefix = 'pt-unified-id-') {
-  const tempRoot = mkdtempSync(join(tmpdir(), prefix));
+  const tempRoot = makeTestTempDir(prefix);
   const geminiDir = join(tempRoot, '.gemini');
   const appDataDir = join(geminiDir, 'antigravity');
   const stateDir = join(appDataDir, 'apt');
@@ -74,11 +73,7 @@ function createTempEnv(t, prefix = 'pt-unified-id-') {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
-    try {
-      rmSync(tempRoot, { recursive: true, force: true });
-    } catch {
-      // Ignore Windows temp lock
-    }
+    removeTestTempDir(tempRoot);
   });
 
   return { tempRoot, geminiDir, appDataDir, stateDir };
@@ -446,11 +441,14 @@ test('Issue #12 (dec-034): Two brand-new projects + non-Git project each start a
   assert.equal(syncB.localId, 'thr-001');
   assert.equal(syncB.coordinatorId, 'coord-beta');
 
-  // Inspect claim files: two distinct scope-hashed claim files, zero collision
+  // Inspect SQLite in_flight_locks sync_claim rows: two distinct scope-hashed locks, zero .claim files on disk
   const claimsDir = join(stateDir, 'sync-claims');
-  const claimFiles = readdirSync(claimsDir);
-  assert.ok(claimFiles.some((f) => f.startsWith(`${a1.threadId}-step-3`)));
-  assert.ok(claimFiles.some((f) => f.startsWith(`${b1.threadId}-step-3`)));
+  assert.equal(existsSync(claimsDir), false, 'Stage 2 must not write disk sync-claims files');
+  const dbLocks = openStoreDb();
+  const locksA = queryCompletionSyncLocksByThread(dbLocks, a1.threadId);
+  const locksB = queryCompletionSyncLocksByThread(dbLocks, b1.threadId);
+  assert.ok(locksA.some((r) => r.lock_key === `${a1.threadId}:step:3` && r.state === 'synced'));
+  assert.ok(locksB.some((r) => r.lock_key === `${b1.threadId}:step:3` && r.state === 'synced'));
 
   // Inspect sent agentapi payloads: unified thr-001, zero middle dots, zero internal pt-... leakage
   const rawSends = readFileSync(sendLog, 'utf8')
@@ -549,11 +547,10 @@ test('Issue #12 (dec-034): Two brand-new projects + non-Git project each start a
   saveRegistry(latestReg);
   const hookRes = spawnSync(process.execPath, ['scripts/hook-handler.mjs', 'PreInvocation'], {
     cwd: REPO_ROOT,
-    env: {
-      ...process.env,
+    env: buildTestChildEnv({
       ANTIGRAVITY_GEMINI_DIR: geminiDir,
       ANTIGRAVITY_APP_DATA_DIR: appDataDir,
-    },
+    }),
     input: JSON.stringify({
       hookEventName: 'PreInvocation',
       conversationId: 'coord-alpha',
@@ -818,13 +815,12 @@ test('Issue #12: All 4 lookup formats (thr-NNN, #N, global/internal threadId, co
 
   // 3. MCP stdio server outputs clean unified thr-NNN (zero dual-track `#N (thr-xxx)`, zero `pt-...`)
   const mcpRes = await runMcpStdio(
-    {
-      ...process.env,
+    buildTestChildEnv({
       ANTIGRAVITY_GEMINI_DIR: geminiDir,
       ANTIGRAVITY_APP_DATA_DIR: appDataDir,
       ANTIGRAVITY_LS_ADDRESS: mockLs.address,
       ANTIGRAVITY_CSRF_TOKEN: mockLs.csrfToken,
-    },
+    }),
     [
       { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },
       {
@@ -966,11 +962,11 @@ test('Issue #12: Sidecar UI unified thr-NNN rendering, zero U+00B7 middle dots a
 
   // 1. Version & capability alignment
   assert.match(hookSource, /const\s+DIRECTIVE_VERSION\s*=\s*20\s*;/);
-  assert.match(mainSource, /const\s+SERVER_API_REVISION\s*=\s*20\s*;/);
+  assert.match(mainSource, /const\s+SERVER_API_REVISION\s*=\s*23\s*;/);
   assert.match(mainSource, /['"]unified_local_thread_id['"]/);
   assert.match(mainSource, /['"]topic_memory['"]/);
   assert.match(mainSource, /['"]watchdog_patrol['"]/);
-  assert.match(appSource, /const\s+EXPECTED_SERVER_API_REVISION\s*=\s*20\s*;/);
+  assert.match(appSource, /const\s+EXPECTED_SERVER_API_REVISION\s*=\s*23\s*;/);
 
   // 2. Global ZERO U+00B7 middle-dot guard across all runtime source & protocol files
   const scanDirs = ['lib', 'mcp', 'scripts', 'sidecars/threads', 'skills', 'rules'];
@@ -1381,13 +1377,12 @@ test('Issue #12 review (thr-101) mixed-topology regression: legacy global thr-00
 
   // 2. P0-1: MCP manage_decisions(dismiss / resolve) enforces strict project scope under mixed topology
   const mcpRes = await runMcpStdio(
-    {
-      ...process.env,
+    buildTestChildEnv({
       ANTIGRAVITY_GEMINI_DIR: geminiDir,
       ANTIGRAVITY_APP_DATA_DIR: appDataDir,
       ANTIGRAVITY_LS_ADDRESS: mockLs.address,
       ANTIGRAVITY_CSRF_TOKEN: mockLs.csrfToken,
-    },
+    }),
     [
       { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },
       // Dismiss Project B's thr-001 auto card via local ID `thr-001`

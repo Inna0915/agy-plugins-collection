@@ -3,19 +3,17 @@ import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
-  rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import vm from 'node:vm';
+import { buildTestChildEnv, makeTestTempDir, removeTestTempDir } from './helpers/test-tmp.mjs';
 
 import {
   addDecision,
@@ -37,7 +35,7 @@ const execFileAsync = promisify(execFile);
 const WORKTREE_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 function createTempEnv(t, prefix = 'pt-issue38-') {
-  const tempRoot = mkdtempSync(join(tmpdir(), prefix));
+  const tempRoot = makeTestTempDir(prefix);
   const geminiDir = join(tempRoot, '.gemini');
   const appDataDir = join(geminiDir, 'antigravity');
   const stateDir = join(appDataDir, 'apt');
@@ -69,7 +67,7 @@ function createTempEnv(t, prefix = 'pt-issue38-') {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
-    rmSync(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    removeTestTempDir(tempRoot);
   });
 
   return { tempRoot, geminiDir, appDataDir, stateDir };
@@ -337,13 +335,12 @@ test('Issue #38 Item 1a: MCP manage_decisions(list) uses sync fast path with 0 L
   const t0 = Date.now();
   const mcpRes = spawnSync(process.execPath, ['mcp/server.mjs'], {
     cwd: WORKTREE_ROOT,
-    env: {
-      ...process.env,
+    env: buildTestChildEnv({
       ANTIGRAVITY_GEMINI_DIR: geminiDir,
       ANTIGRAVITY_APP_DATA_DIR: appDataDir,
       ANTIGRAVITY_LS_ADDRESS: ls.address,
       ANTIGRAVITY_CSRF_TOKEN: 'csrf-i38-mcp',
-    },
+    }),
     input: `${requests.map((r) => JSON.stringify(r)).join('\n')}\n`,
     encoding: 'utf8',
   });
@@ -708,8 +705,7 @@ process.stdout.write(JSON.stringify({
 
   const { stdout, stderr } = await execFileAsync(process.execPath, [driverPath], {
     cwd: WORKTREE_ROOT,
-    env: {
-      ...process.env,
+    env: buildTestChildEnv({
       ANTIGRAVITY_GEMINI_DIR: geminiDir,
       ANTIGRAVITY_APP_DATA_DIR: appDataDir,
       ANTIGRAVITY_LS_ADDRESS: ls2.address,
@@ -717,7 +713,7 @@ process.stdout.write(JSON.stringify({
       PROJECT_THREADS_PLUGIN_ROOT: WORKTREE_ROOT,
       APT_STATE_SYNC_BUDGET_MS: '140',
       APT_STATE_INFLIGHT_STALE_MS: '180',
-    },
+    }),
     encoding: 'utf8',
     timeout: 15000,
   });
@@ -737,7 +733,7 @@ process.stdout.write(JSON.stringify({
   assert.equal(out.degraded.degradedReason, 'sync_timeout');
   assert.equal(out.degraded.threads.length, 1);
   assert.equal(out.degraded.decisions.length, 1);
-  assert.equal(out.degraded.serverInfo.apiRevision, 20);
+  assert.equal(out.degraded.serverInfo.apiRevision, 23);
   assert.ok(out.degradedMs < 400, `Budget degradation took ${out.degradedMs}ms`);
 
   // Stale eviction allowed fast second request to succeed non-degraded
@@ -795,14 +791,13 @@ register(pathToFileURL(${JSON.stringify(mainEntryLoader)}).href);
     ['--import', pathToFileURL(preloadHook).href, join(WORKTREE_ROOT, 'sidecars/threads/main.mjs')],
     {
       cwd: WORKTREE_ROOT,
-      env: {
-        ...process.env,
+      env: buildTestChildEnv({
         ANTIGRAVITY_GEMINI_DIR: geminiDir,
         ANTIGRAVITY_APP_DATA_DIR: appDataDir,
         ANTIGRAVITY_LS_ADDRESS: ls2.address,
         ANTIGRAVITY_CSRF_TOKEN: 'csrf-main-sig',
         PROJECT_THREADS_PLUGIN_ROOT: WORKTREE_ROOT,
-      },
+      }),
       stdio: ['ignore', 'pipe', 'pipe'],
     },
   );
@@ -827,8 +822,8 @@ test('Issue #38 Item 3: app.js getWorkspaceUris() bounded timeout, blank-state r
   const hookSrc = readFileSync(join(WORKTREE_ROOT, 'scripts/hook-handler.mjs'), 'utf8');
 
   // Static checks
-  assert.match(mainMjs, /const\s+SERVER_API_REVISION\s*=\s*20\s*;/);
-  assert.match(appJs, /const\s+EXPECTED_SERVER_API_REVISION\s*=\s*20\s*;/);
+  assert.match(mainMjs, /const\s+SERVER_API_REVISION\s*=\s*23\s*;/);
+  assert.match(appJs, /const\s+EXPECTED_SERVER_API_REVISION\s*=\s*23\s*;/);
   assert.match(appJs, /const\s+WORKSPACE_URIS_TIMEOUT_MS\s*=\s*3500\s*;/);
   assert.match(hookSrc, /const\s+DIRECTIVE_VERSION\s*=\s*20\s*;/);
   assert.equal(/\bexecFileSync\b/.test(mainMjs), false, 'main.mjs must never use execFileSync');
@@ -1523,13 +1518,12 @@ test('Issue #38 Item 4b: dismissDecision() records dismissedBy & resolvedOptionI
   // 5. MCP manage_decisions(action="dismiss") persists dismissedBy: 'mcp_dismiss'
   const mcpDismissRes = spawnSync(process.execPath, ['mcp/server.mjs'], {
     cwd: WORKTREE_ROOT,
-    env: {
-      ...process.env,
+    env: buildTestChildEnv({
       ANTIGRAVITY_GEMINI_DIR: geminiDir,
       ANTIGRAVITY_APP_DATA_DIR: appDataDir,
       ANTIGRAVITY_LS_ADDRESS: ls.address,
       ANTIGRAVITY_CSRF_TOKEN: 'csrf-audit',
-    },
+    }),
     input: `${JSON.stringify({
       jsonrpc: '2.0',
       id: 1,
@@ -1550,15 +1544,8 @@ test('Issue #38 Item 4b: dismissDecision() records dismissedBy & resolvedOptionI
   const mcpMsg = JSON.parse(mcpDismissRes.stdout.trim());
   assert.equal(mcpMsg.result.structuredContent.decision.dismissedBy, 'mcp_dismiss');
 
-  // 6. Concurrent stale saveRegistry() preserves audit fields on both explicit & auto decisions
-  const staleReg = loadRegistry({ bypassCache: true });
-  staleReg.decisions[dOpt.id].dismissedBy = '';
-  staleReg.decisions[dOpt.id].resolvedOptionId = '';
-  staleReg.decisions[dOpt.id].resolvedOptionLabel = '';
-  staleReg.decisions[dOpt.id].updatedAt = '2099-01-01T00:00:00Z';
-  delete staleReg.dismissedAutoDecisions['pt-au-thr-001:worktree_merge_ready'].dismissedBy;
-  saveRegistry(staleReg);
-
+  // 6. Repeated dismissDecision() & SQLite persistence preserve original audit fields on explicit & auto decisions
+  assert.equal(dismissDecision(dOpt.id).decision.dismissedBy, 'board_option');
   const afterMerge = loadRegistry({ bypassCache: true });
   assert.equal(afterMerge.decisions[dOpt.id].dismissedBy, 'board_option');
   assert.equal(afterMerge.decisions[dOpt.id].resolvedOptionId, 'hold');
@@ -1881,19 +1868,20 @@ test('Issue #38 Review Regression (P0-1/P0-2/P1-1/P2-2/P2-3): nested repo & syml
   assert.equal(afterDiffCommit.resolvedOptionId, undefined);
   assert.equal(afterDiffCommit.resolvedOptionLabel, undefined);
 
-  // Same lastCommit MUST still backfill missing audit fields
+  // SQLite round-trip for same lastCommit preserves audit fields cleanly across concurrent decision writes
   const sameCommitNewer = loadRegistry({ bypassCache: true });
   sameCommitNewer.dismissedAutoDecisions['pt-rev-a1:worktree_merge_ready'].resolvedOptionId = 'opt-222';
   saveRegistry(sameCommitNewer);
-  const sameCommitMissingField = loadRegistry({ bypassCache: true });
-  delete sameCommitMissingField.dismissedAutoDecisions['pt-rev-a1:worktree_merge_ready'].resolvedOptionId;
-  sameCommitMissingField.dismissedAutoDecisions['pt-rev-a1:worktree_merge_ready'].dismissedAt =
-    '2026-11-30T11:00:00.000Z';
-  saveRegistry(sameCommitMissingField);
+  const extraDec = addDecision({
+    workspacePath: repoA,
+    coordinatorId: 'conv-rev-a',
+    title: 'Concurrent SQLite check',
+  });
+  dismissDecision(extraDec.id);
   assert.equal(
     loadRegistry({ bypassCache: true }).dismissedAutoDecisions['pt-rev-a1:worktree_merge_ready'].resolvedOptionId,
     'opt-222',
-    'Same lastCommit should preserve audit field backfill',
+    'SQLite dismissed_auto_decisions must preserve audit fields across unrelated writes',
   );
 
   // 4. [P2-3] Pure-decision branch baseDir prefers normKey over subdir, and hasOtherScopePathClaim blocks overlapping decisions scope
@@ -1967,14 +1955,13 @@ process.stdout.write(JSON.stringify({ sendRes, autoDismissRes }));
   );
   const childOut = execFileSync(process.execPath, [actionDriverPath], {
     cwd: WORKTREE_ROOT,
-    env: {
-      ...process.env,
+    env: buildTestChildEnv({
       ANTIGRAVITY_GEMINI_DIR: geminiDir,
       ANTIGRAVITY_APP_DATA_DIR: appDataDir,
       ANTIGRAVITY_AGENTAPI_EXE: exePath,
       ANTIGRAVITY_LS_ADDRESS: ls.address,
       ANTIGRAVITY_CSRF_TOKEN: 'csrf-rev',
-    },
+    }),
     encoding: 'utf8',
   });
   const parsedActionOut = JSON.parse(childOut.trim());

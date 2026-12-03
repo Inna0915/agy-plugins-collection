@@ -1,7 +1,23 @@
+import {
+  closeStoreDb,
+  openStoreDb,
+  openStoreDbIfExists,
+  queryActiveThreadsByCoordinator,
+  queryCoordinatorByConversationId,
+  queryCoordinatorByScope,
+  queryTasksByKeys,
+  queryThreadByConversationId,
+  runInWriteTransaction,
+  updateCoordinatorStepCount,
+  updateThreadFieldsOptimistic,
+  upsertCoordinator,
+  upsertRetiredCoordinatorNotice,
+} from '../lib/db.mjs';
 import { getAppDataDir, resolveLsEndpoint } from '../lib/ls-client.mjs';
 import { readMigrationMarker } from '../lib/migration.mjs';
 import {
   clearManualCancelFieldsInRecord,
+  finalizeTaskDossierRefreshThread,
   findRetiredCoordinatorOwner,
   getTaskDisplayId,
   getThreadDisplayId,
@@ -10,8 +26,7 @@ import {
   initCoordinator,
   inspectWorktreeGit,
   isSameScopeKey,
-  loadRegistry,
-  mutateRegistry,
+  isTaskDossierRefreshThread,
   syncCompletionToCoordinator,
 } from '../lib/store.mjs';
 import {
@@ -109,286 +124,255 @@ async function main() {
     return;
   }
 
-  let reg = loadRegistry({ bypassCache: true });
+  try {
+    let db = openStoreDbIfExists();
 
-  if (event === 'PreToolUse') {
-    const coord = Object.values(reg.coordinators).find((c) => c.conversationId === convId);
-    if (!coord) {
-      process.stdout.write('{"decision":"allow"}\n');
-      return;
-    }
-
-    const toolName = input?.toolCall?.name || '';
-    const subType = input?.toolCall?.args?.TypeName || '';
-    if (
-      (toolName === 'invoke_subagent' && subType !== 'browser' && subType !== 'image-generator') ||
-      toolName === 'run_workflow'
-    ) {
-      const repo = coord.repoRoot || coord.workspacePath || '';
-      const cid = coord.conversationId || '';
-      process.stdout.write(
-        `${JSON.stringify({
-          decision: 'deny',
-          reason:
-            `This conversation is bound as the Project Coordinator; do not use ${toolName} to delegate project tasks (ephemeral subagents are invisible on the APT board). ` +
-            `Instead, call call_mcp_tool with ServerName="apt_coordinator", ToolName="dispatch_thread" to create a tracked thr-NNN thread ` +
-            `(pass createWorktree: false, coordinatorId: ${JSON.stringify(cid)}, workspacePath: ${JSON.stringify(repo)} for read-only checks, or createWorktree: true for Git repository code changes).`,
-        })}\n`,
-      );
-      return;
-    }
-
-    process.stdout.write('{"decision":"allow"}\n');
-    return;
-  }
-
-  if (event === 'Stop') {
-    const thread = Object.values(reg.threads).find((t) => t.conversationId === convId && !t.archived);
-    if (thread) {
-      const reason = String(input.terminationReason || 'NO_TOOL_CALL');
-      const isUserCanceled =
-        reason === 'USER_CANCELED' || /cancel|abort|interrupt/i.test(reason);
-      const stopCompPre = extractThreadCompletion(convId, input.transcriptPath || '', {
-        canceledAt: thread.canceledAt || '',
-        bgTasksKilledAt: thread.bgTasksKilledAt || '',
-      });
-      const resumedFromCancel = Boolean(
-        !isUserCanceled && thread.canceledAt && hasNewUserTurnAfterCancel(thread, stopCompPre),
-      );
-      if (isUserCanceled || (thread.canceledAt && !resumedFromCancel)) {
-        const stopSuppressedStep = Math.max(
-          Number.isInteger(stopCompPre.stepIndex) ? stopCompPre.stepIndex : -1,
-          Number.isInteger(stopCompPre.latestUserStepIndex) ? stopCompPre.latestUserStepIndex : -1,
-          Number.isInteger(stopCompPre.maxStepIndex) ? stopCompPre.maxStepIndex : -1,
-        );
-        const canceledAt = thread.canceledAt || new Date().toISOString();
-        mutateRegistry((freshReg) => {
-          const freshT =
-            freshReg.threads[thread.threadId] ||
-            Object.values(freshReg.threads || {}).find((x) => x.conversationId === convId);
-          if (!freshT || freshT.archived) return;
-          freshT.runState = 'RUN_STATE_IDLE';
-          freshT.hasPendingBgTask = false;
-          freshT.activeTool = '';
-          freshT.activeToolObj = null;
-          freshT.bucket = 'idle';
-          freshT.waitingReason = '';
-          if (!freshT.canceledAt) {
-            freshT.canceledAt = canceledAt;
-            if (stopSuppressedStep >= 0) {
-              freshT.canceledStepIndex = stopSuppressedStep;
-            }
-          }
-          if (!freshT.updatedAt || canceledAt > freshT.updatedAt) freshT.updatedAt = canceledAt;
-        });
-      } else {
-        if (resumedFromCancel) {
-          const origCanceledAt = thread.canceledAt;
-          mutateRegistry((freshReg) => {
-            const freshT =
-              freshReg.threads[thread.threadId] ||
-              Object.values(freshReg.threads || {}).find((x) => x.conversationId === convId);
-            if (!freshT || freshT.archived) return;
-            if (freshT.canceledAt && freshT.canceledAt === origCanceledAt) {
-              clearManualCancelFieldsInRecord(
-                freshT,
-                stopCompPre.latestUserStepAt || new Date().toISOString(),
-              );
-            }
-          });
-        }
-        try {
-          await syncCompletionToCoordinator({
-            threadId: thread.threadId,
-            transcriptPath: input.transcriptPath || '',
-            force: false,
-            timeoutMs: 6000,
-          });
-        } catch {
-          // Fallback: still persist local summary & state if LS/agentapi was unreachable (unless waiting on bg task)
-          const comp = extractThreadCompletion(convId, input.transcriptPath || '', {
-            canceledAt: resumedFromCancel ? '' : thread.canceledAt || '',
-            bgTasksKilledAt: thread.bgTasksKilledAt || '',
-          });
-          if (!comp.waitingOnBackgroundTask) {
-            let nextGit = null;
-            if (thread.worktreePath) {
-              const coord =
-                (thread.workspaceKey && reg.coordinators?.[thread.workspaceKey]) ||
-                Object.values(reg.coordinators || {}).find(
-                  (c) => c.conversationId === thread.coordinatorId,
-                ) ||
-                null;
-              nextGit = await inspectWorktreeGit(thread.worktreePath, {
-                baseRef: thread.baseRef,
-                defaultBranch: coord?.defaultBranch || '',
-                repoRoot: thread.repoRoot || coord?.repoRoot || '',
-              });
-            }
-            const completedAt = new Date().toISOString();
-            mutateRegistry((freshReg) => {
-              const freshT =
-                freshReg.threads[thread.threadId] ||
-                Object.values(freshReg.threads || {}).find((x) => x.conversationId === convId);
-              if (!freshT) return;
-              if (freshT.canceledAt) {
-                const freshComp = extractThreadCompletion(convId, input.transcriptPath || '', {
-                  canceledAt: freshT.canceledAt,
-                  bgTasksKilledAt: freshT.bgTasksKilledAt || '',
-                });
-                if (!hasNewUserTurnAfterCancel(freshT, freshComp)) return;
-                clearManualCancelFieldsInRecord(freshT, freshComp.latestUserStepAt || completedAt);
-              }
-              if (comp.cardSummary) freshT.lastSummary = comp.cardSummary;
-              freshT.runState = 'RUN_STATE_IDLE';
-              freshT.hasPendingBgTask = false;
-              freshT.activeTool = '';
-              freshT.activeToolObj = null;
-              freshT.lastCompletedAt = completedAt;
-              freshT.updatedAt = completedAt;
-              if (nextGit) freshT.git = nextGit;
-            });
-          }
-        }
+    if (event === 'PreToolUse') {
+      const coord = db ? queryCoordinatorByConversationId(db, convId)?.coordinator || null : null;
+      if (!coord) {
+        process.stdout.write('{"decision":"allow"}\n');
+        return;
       }
-    }
-    process.stdout.write('{"decision":"stop"}\n');
-    return;
-  }
 
-  if (event === 'PreInvocation') {
-    let coord = Object.values(reg.coordinators).find((c) => c.conversationId === convId);
-    const directUserText = extractDirectUserMessage(input.lastUserInput);
-    const hasSlashCoord = LEADING_SLASH_COORD_RE.test(directUserText);
-
-    // Check retired Coordinator BEFORE `/coord` auto-bootstrap so a retired session
-    // can never silently hijack active Coordinator ownership via `/coord`.
-    if (!coord) {
-      const retiredOwner = findRetiredCoordinatorOwner(reg, convId);
-      if (retiredOwner) {
-        const stepCount = Number(input.initialNumSteps) || 0;
-        const ownerRebindSeq = Number(retiredOwner.rebindSeq) || 0;
-        const prevNotice = retiredOwner.retiredNotified?.[convId] || null;
-        const compactedRetired = Boolean(
-          prevNotice?.lastStepCount && stepCount > 0 && stepCount < prevNotice.lastStepCount,
-        );
-        const alreadyNotifiedForCurrentTarget = Boolean(
-          prevNotice &&
-            prevNotice.targetCoordinatorId === retiredOwner.conversationId &&
-            (Number(prevNotice.rebindSeq) || 0) >= ownerRebindSeq &&
-            !compactedRetired &&
-            !hasSlashCoord,
-        );
-
-        if (alreadyNotifiedForCurrentTarget) {
-          // Avoid writing registry on every retired turn; only checkpoint stepCount periodically for /compact detection
-          if (
-            stepCount > 0 &&
-            (!prevNotice.lastStepCount || stepCount >= prevNotice.lastStepCount + 6)
-          ) {
-            mutateRegistry((freshReg) => {
-              const freshOwner = freshReg.coordinators?.[retiredOwner.key];
-              if (!freshOwner) return;
-              if (!freshOwner.retiredNotified || typeof freshOwner.retiredNotified !== 'object') {
-                freshOwner.retiredNotified = {};
-              }
-              const curEntry = freshOwner.retiredNotified[convId] || prevNotice;
-              freshOwner.retiredNotified[convId] = {
-                ...curEntry,
-                lastStepCount: stepCount,
-              };
-            });
-          }
-          process.stdout.write('{}\n');
-          return;
-        }
-
-        const noticeText = buildRetiredCoordinatorNotice(retiredOwner);
-        const notifiedAt = new Date().toISOString();
-        mutateRegistry((freshReg) => {
-          const freshOwner = freshReg.coordinators?.[retiredOwner.key];
-          if (!freshOwner || freshOwner.conversationId === convId) return;
-          if (!freshOwner.retiredNotified || typeof freshOwner.retiredNotified !== 'object') {
-            freshOwner.retiredNotified = {};
-          }
-          freshOwner.retiredNotified[convId] = {
-            notifiedAt,
-            targetCoordinatorId: freshOwner.conversationId,
-            rebindSeq: Number(freshOwner.rebindSeq) || 0,
-            lastStepCount: stepCount,
-          };
-        });
-
+      const toolName = input?.toolCall?.name || '';
+      const subType = input?.toolCall?.args?.TypeName || '';
+      if (
+        (toolName === 'invoke_subagent' && subType !== 'browser' && subType !== 'image-generator') ||
+        toolName === 'run_workflow'
+      ) {
+        const repo = coord.repoRoot || coord.workspacePath || '';
+        const cid = coord.conversationId || '';
         process.stdout.write(
           `${JSON.stringify({
-            injectSteps: [
-              {
-                systemMessage: {
-                  systemMessage: noticeText,
-                },
-              },
-            ],
+            decision: 'deny',
+            reason:
+              `This conversation is bound as the Project Coordinator; do not use ${toolName} to delegate project tasks (ephemeral subagents are invisible on the APT board). ` +
+              `Instead, call call_mcp_tool with ServerName="apt_coordinator", ToolName="dispatch_thread" to create a tracked thr-NNN thread ` +
+              `(pass createWorktree: false, coordinatorId: ${JSON.stringify(cid)}, workspacePath: ${JSON.stringify(repo)} for read-only checks, or createWorktree: true for Git repository code changes).`,
           })}\n`,
         );
         return;
       }
+
+      process.stdout.write('{"decision":"allow"}\n');
+      return;
     }
 
-    // Auto-bootstrap on the VERY FIRST `/coord` turn before `init_project_coordinator` MCP tool runs
-    if (!coord && hasSlashCoord) {
-      const isWorkerThread = Object.values(reg.threads || {}).some(
-        (t) => t?.conversationId === convId,
-      );
-      if (!isWorkerThread) {
-        const primaryWorkspace =
-          (Array.isArray(input.workspacePaths) && input.workspacePaths[0]) || input.cwd || '';
-        try {
-          await initCoordinator({
-            workspacePath: primaryWorkspace,
-            conversationId: convId,
-          });
-          reg = loadRegistry({ bypassCache: true });
-          coord = Object.values(reg.coordinators).find((c) => c.conversationId === convId);
-        } catch {
-          // Non-fatal; MCP init_project_coordinator will still bind on tool execution
+    if (event === 'Stop') {
+      const thread = db ? queryThreadByConversationId(db, convId, { includeTaskPrompt: false }) : null;
+      if (thread && !thread.archived) {
+        if (isTaskDossierRefreshThread(thread)) {
+          const reason = String(input.terminationReason || 'NO_TOOL_CALL');
+          const isUserCanceled =
+            reason === 'USER_CANCELED' || /cancel|abort|interrupt/i.test(reason);
+          if (isUserCanceled && !thread.canceledAt) {
+            const canceledAt = new Date().toISOString();
+            updateThreadFieldsOptimistic(
+              db,
+              thread.threadId,
+              (freshT) => {
+                if (freshT.archived) return null;
+                freshT.runState = 'RUN_STATE_IDLE';
+                freshT.hasPendingBgTask = false;
+                freshT.activeTool = '';
+                freshT.activeToolObj = null;
+                freshT.bucket = 'idle';
+                freshT.waitingReason = '';
+                if (!freshT.canceledAt) freshT.canceledAt = canceledAt;
+                if (!freshT.updatedAt || canceledAt > freshT.updatedAt) {
+                  freshT.updatedAt = canceledAt;
+                }
+                return freshT;
+              },
+              { nowIso: canceledAt },
+            );
+          }
+          try {
+            await finalizeTaskDossierRefreshThread({
+              threadId: thread.threadId,
+              transcriptPath: input.transcriptPath || '',
+              canceled: isUserCanceled || Boolean(thread.canceledAt),
+            });
+          } catch {
+            // Non-fatal: GET /api/task_dossier probe or syncSingleThreadRecord can recover
+          }
+          process.stdout.write('{"decision":"stop"}\n');
+          return;
+        }
+        const reason = String(input.terminationReason || 'NO_TOOL_CALL');
+        const isUserCanceled =
+          reason === 'USER_CANCELED' || /cancel|abort|interrupt/i.test(reason);
+        const stopCompPre = extractThreadCompletion(convId, input.transcriptPath || '', {
+          canceledAt: thread.canceledAt || '',
+          bgTasksKilledAt: thread.bgTasksKilledAt || '',
+        });
+        const resumedFromCancel = Boolean(
+          !isUserCanceled && thread.canceledAt && hasNewUserTurnAfterCancel(thread, stopCompPre),
+        );
+        if (isUserCanceled || (thread.canceledAt && !resumedFromCancel)) {
+          const stopSuppressedStep = Math.max(
+            Number.isInteger(stopCompPre.stepIndex) ? stopCompPre.stepIndex : -1,
+            Number.isInteger(stopCompPre.latestUserStepIndex) ? stopCompPre.latestUserStepIndex : -1,
+            Number.isInteger(stopCompPre.maxStepIndex) ? stopCompPre.maxStepIndex : -1,
+          );
+          const canceledAt = thread.canceledAt || new Date().toISOString();
+          updateThreadFieldsOptimistic(
+            db,
+            thread.threadId,
+            (freshT) => {
+              if (freshT.archived) return null;
+              freshT.runState = 'RUN_STATE_IDLE';
+              freshT.hasPendingBgTask = false;
+              freshT.activeTool = '';
+              freshT.activeToolObj = null;
+              freshT.bucket = 'idle';
+              freshT.waitingReason = '';
+              if (!freshT.canceledAt) {
+                freshT.canceledAt = canceledAt;
+                if (stopSuppressedStep >= 0) {
+                  freshT.canceledStepIndex = stopSuppressedStep;
+                }
+              }
+              if (!freshT.updatedAt || canceledAt > freshT.updatedAt) freshT.updatedAt = canceledAt;
+              return freshT;
+            },
+            { nowIso: canceledAt },
+          );
+        } else {
+          if (resumedFromCancel) {
+            const origCanceledAt = thread.canceledAt;
+            const resumeIso = stopCompPre.latestUserStepAt || new Date().toISOString();
+            updateThreadFieldsOptimistic(
+              db,
+              thread.threadId,
+              (freshT) => {
+                if (freshT.archived) return null;
+                if (freshT.canceledAt && freshT.canceledAt === origCanceledAt) {
+                  clearManualCancelFieldsInRecord(freshT, resumeIso);
+                  return freshT;
+                }
+                return null;
+              },
+              { nowIso: resumeIso },
+            );
+          }
+          try {
+            await syncCompletionToCoordinator({
+              threadId: thread.threadId,
+              transcriptPath: input.transcriptPath || '',
+              force: false,
+              timeoutMs: 6000,
+            });
+          } catch {
+            // Fallback: still persist local summary & state if LS/agentapi was unreachable (unless waiting on bg task)
+            const comp = extractThreadCompletion(convId, input.transcriptPath || '', {
+              canceledAt: resumedFromCancel ? '' : thread.canceledAt || '',
+              bgTasksKilledAt: thread.bgTasksKilledAt || '',
+            });
+            if (!comp.waitingOnBackgroundTask) {
+              let nextGit = null;
+              if (thread.worktreePath) {
+                const coord =
+                  (thread.workspaceKey && queryCoordinatorByScope(db, thread.workspaceKey)) ||
+                  (thread.coordinatorId &&
+                    queryCoordinatorByConversationId(db, thread.coordinatorId)?.coordinator) ||
+                  null;
+                nextGit = await inspectWorktreeGit(thread.worktreePath, {
+                  baseRef: thread.baseRef,
+                  defaultBranch: coord?.defaultBranch || '',
+                  repoRoot: thread.repoRoot || coord?.repoRoot || '',
+                });
+              }
+              const completedAt = new Date().toISOString();
+              updateThreadFieldsOptimistic(
+                db,
+                thread.threadId,
+                (freshT) => {
+                  if (freshT.canceledAt) {
+                    const freshComp = extractThreadCompletion(convId, input.transcriptPath || '', {
+                      canceledAt: freshT.canceledAt,
+                      bgTasksKilledAt: freshT.bgTasksKilledAt || '',
+                    });
+                    if (!hasNewUserTurnAfterCancel(freshT, freshComp)) return null;
+                    clearManualCancelFieldsInRecord(
+                      freshT,
+                      freshComp.latestUserStepAt || completedAt,
+                    );
+                  }
+                  if (comp.cardSummary) freshT.lastSummary = comp.cardSummary;
+                  freshT.runState = 'RUN_STATE_IDLE';
+                  freshT.hasPendingBgTask = false;
+                  freshT.activeTool = '';
+                  freshT.activeToolObj = null;
+                  freshT.lastCompletedAt = completedAt;
+                  freshT.updatedAt = completedAt;
+                  if (nextGit) freshT.git = nextGit;
+                  return freshT;
+                },
+                { nowIso: completedAt },
+              );
+            }
+          }
         }
       }
+      process.stdout.write('{"decision":"stop"}\n');
+      return;
     }
 
-    if (!coord) {
-      const worker = Object.values(reg.threads || {}).find(
-        (t) => !t?.archived && t?.conversationId === convId && t?.worktreePath,
-      );
-      if (worker) {
-        const workerStepCount = Number(input.initialNumSteps) || 0;
-        const workerCompacted = Boolean(
-          worker.lastStepCount && workerStepCount > 0 && workerStepCount < worker.lastStepCount,
-        );
-        if (
-          workerStepCount > 0 &&
-          (workerCompacted || !worker.lastStepCount || workerStepCount >= worker.lastStepCount + 6)
-        ) {
-          mutateRegistry((freshReg) => {
-            const freshWorker = freshReg.threads?.[worker.threadId];
-            if (freshWorker && freshWorker.conversationId === convId) {
-              freshWorker.lastStepCount = workerStepCount;
+    if (event === 'PreInvocation') {
+      let coord = db ? queryCoordinatorByConversationId(db, convId)?.coordinator || null : null;
+      const directUserText = extractDirectUserMessage(input.lastUserInput);
+      const hasSlashCoord = LEADING_SLASH_COORD_RE.test(directUserText);
+
+      // Check retired Coordinator BEFORE `/coord` auto-bootstrap so a retired session
+      // can never silently hijack active Coordinator ownership via `/coord`.
+      if (!coord && db) {
+        const retiredOwner = findRetiredCoordinatorOwner({ __isDbScopeContext: true, __db: db }, convId);
+        if (retiredOwner) {
+          const stepCount = Number(input.initialNumSteps) || 0;
+          const ownerRebindSeq = Number(retiredOwner.rebindSeq) || 0;
+          const prevNotice = retiredOwner.retiredNotified?.[convId] || null;
+          const compactedRetired = Boolean(
+            prevNotice?.lastStepCount && stepCount > 0 && stepCount < prevNotice.lastStepCount,
+          );
+          const alreadyNotifiedForCurrentTarget = Boolean(
+            prevNotice &&
+              prevNotice.targetCoordinatorId === retiredOwner.conversationId &&
+              (Number(prevNotice.rebindSeq) || 0) >= ownerRebindSeq &&
+              !compactedRetired &&
+              !hasSlashCoord,
+          );
+
+          if (alreadyNotifiedForCurrentTarget) {
+            // Avoid writing SQLite on every retired turn; only checkpoint stepCount periodically for /compact detection
+            if (
+              stepCount > 0 &&
+              (!prevNotice.lastStepCount || stepCount >= prevNotice.lastStepCount + 6)
+            ) {
+              upsertRetiredCoordinatorNotice(db, retiredOwner.key, convId, {
+                ...prevNotice,
+                lastStepCount: stepCount,
+              });
             }
+            process.stdout.write('{}\n');
+            return;
+          }
+
+          const noticeText = buildRetiredCoordinatorNotice(retiredOwner);
+          const notifiedAt = new Date().toISOString();
+          upsertRetiredCoordinatorNotice(db, retiredOwner.key, convId, {
+            notifiedAt,
+            targetCoordinatorId: retiredOwner.conversationId,
+            rebindSeq: Number(retiredOwner.rebindSeq) || 0,
+            lastStepCount: stepCount,
           });
-        }
-        if (workerCompacted) {
-          const reminderLines = [
-            `[Worker Thread Isolation Reminder — ${getThreadDisplayId(worker) || worker.threadId}]`,
-            `- **Assigned Worktree Path**: \`${worker.worktreePath}\``,
-            worker.branch ? `- **Assigned Git Branch**: \`${worker.branch}\`` : '',
-            worker.repoRoot ? `- **Main Repo Root (DO NOT MODIFY DIRECTLY)**: \`${worker.repoRoot}\`` : '',
-            '- Keep ALL shell commands (`cd` into the worktree path) and ALL source file reads/edits/writes strictly inside the Assigned Worktree Path above via `node "C:/Users/OMEN/.gemini/config/plugins/edit-integrity-guard/scripts/agy-fs.mjs"`.',
-          ].filter(Boolean);
+
           process.stdout.write(
             `${JSON.stringify({
               injectSteps: [
                 {
                   systemMessage: {
-                    systemMessage: reminderLines.join('\n'),
+                    systemMessage: noticeText,
                   },
                 },
               ],
@@ -397,193 +381,309 @@ async function main() {
           return;
         }
       }
-      process.stdout.write('{}\n');
-      return;
-    }
 
-    const messages = [];
-    let shouldUpdateDirective = false;
-    let shouldUpdateSteps = false;
-    const stepCount = Number(input.initialNumSteps) || 0;
-    const compacted = coord.lastStepCount && stepCount > 0 && stepCount < coord.lastStepCount;
+      // Auto-bootstrap on the VERY FIRST `/coord` turn before `init_project_coordinator` MCP tool runs
+      if (!coord && hasSlashCoord) {
+        const isWorkerThread = Boolean(
+          db && queryThreadByConversationId(db, convId, { includeTaskPrompt: false }),
+        );
+        if (!isWorkerThread) {
+          const primaryWorkspace =
+            (Array.isArray(input.workspacePaths) && input.workspacePaths[0]) || input.cwd || '';
+          try {
+            await initCoordinator({
+              workspacePath: primaryWorkspace,
+              conversationId: convId,
+            });
+            db = openStoreDb();
+            coord = queryCoordinatorByConversationId(db, convId)?.coordinator || null;
+          } catch {
+            // Non-fatal; MCP init_project_coordinator will still bind on tool execution
+          }
+        }
+      }
 
-    // Push ONLY once on initial Coordinator bind (or after /compact) to prevent context bloat
-    if (coord.directiveVersion !== DIRECTIVE_VERSION || compacted) {
-      messages.push(buildCoordinatorDirective(coord));
-      const prevDirectiveVer = Number(coord.directiveVersion) || 0;
-      if (prevDirectiveVer < DIRECTIVE_VERSION) {
-        try {
-          const marker = readMigrationMarker(getAppDataDir());
-          const legacyIds = Array.isArray(marker?.legacyCoordinatorIds)
-            ? marker.legacyCoordinatorIds
-            : [];
-          if (legacyIds.includes(convId)) {
-            messages.push(
-              '[APT v2.0 Migration Notice] Plugin state has been migrated from `project-threads` to `apt`. ' +
-                'The legacy MCP server `project-threads_coordinator` has been renamed to `apt_coordinator` — use `ServerName: "apt_coordinator"` for all coordinator MCP calls.',
+      if (!db) {
+        process.stdout.write('{}\n');
+        return;
+      }
+      if (!coord) {
+        const worker = queryThreadByConversationId(db, convId, { includeTaskPrompt: false });
+        if (worker && !worker.archived && worker.worktreePath) {
+          const workerStepCount = Number(input.initialNumSteps) || 0;
+          const workerCompacted = Boolean(
+            worker.lastStepCount && workerStepCount > 0 && workerStepCount < worker.lastStepCount,
+          );
+          if (
+            workerStepCount > 0 &&
+            (workerCompacted || !worker.lastStepCount || workerStepCount >= worker.lastStepCount + 6)
+          ) {
+            updateThreadFieldsOptimistic(
+              db,
+              worker.threadId,
+              (freshWorker) => {
+                if (!freshWorker || freshWorker.conversationId !== convId) return null;
+                freshWorker.lastStepCount = workerStepCount;
+                return freshWorker;
+              },
+              { nowIso: new Date().toISOString() },
             );
           }
-        } catch {
-          // Non-fatal migration marker lookup
-        }
-      }
-      shouldUpdateDirective = true;
-    }
-    if (stepCount > 0 && (compacted || !coord.lastStepCount || stepCount >= coord.lastStepCount + 6)) {
-      shouldUpdateSteps = true;
-    }
-
-    // Fallback injection for completed threads not yet pushed/notified for their latest step
-    // (supports multi-round follow-ups via lastSyncedStepIndex / notifiedStepIndex watermark),
-    // while respecting pre-rebind historical baselines and pending background tasks.
-    const resumedCancelClearMap = new Map();
-    const notifiedStepMap = new Map();
-    const newlyFinished = Object.values(reg.threads).filter((t) => {
-      if (t.archived || t.coordinatorId !== convId || !t.lastCompletedAt) return false;
-      const isCodex = getThreadEngineType(t) === 'codex';
-      if (isCodex && t.codex?.abnormalExit) return false;
-      if (t.runState === 'RUN_STATE_IDLE' || t.runState !== 'RUN_STATE_RUNNING') {
-        const comp = isCodex
-          ? extractCodexThreadCompletion(t, { overrideEventsPath: getCodexEventsPath(t) })
-          : extractThreadCompletion(t.conversationId, '', {
-              canceledAt: t.canceledAt || '',
-              bgTasksKilledAt: t.bgTasksKilledAt || '',
-            });
-        if (t.pushedToCoordinatorAt || t.notifiedCoordinatorAt) {
-          const syncedStep = Number.isInteger(t.lastSyncedStepIndex) ? t.lastSyncedStepIndex : -1;
-          const notifiedStep = Number.isInteger(t.notifiedStepIndex) ? t.notifiedStepIndex : -1;
-          const watermarkStep = Math.max(syncedStep, notifiedStep);
-          if (comp.stepIndex >= 0 && watermarkStep >= 0) {
-            if (comp.stepIndex <= watermarkStep) return false;
-          } else {
-            const lastNotifyIso = [t.pushedToCoordinatorAt || '', t.notifiedCoordinatorAt || '']
-              .filter(Boolean)
-              .sort()
-              .pop() || '';
-            if (!lastNotifyIso || t.lastCompletedAt <= lastNotifyIso) return false;
+          if (workerCompacted) {
+            const reminderLines = [
+              `[Worker Thread Isolation Reminder — ${getThreadDisplayId(worker) || worker.threadId}]`,
+              `- **Assigned Worktree Path**: \`${worker.worktreePath}\``,
+              worker.branch ? `- **Assigned Git Branch**: \`${worker.branch}\`` : '',
+              worker.repoRoot ? `- **Main Repo Root (DO NOT MODIFY DIRECTLY)**: \`${worker.repoRoot}\`` : '',
+              '- Keep ALL shell commands (`cd` into the worktree path) and ALL source file reads/edits/writes strictly inside the Assigned Worktree Path above via `node "C:/Users/OMEN/.gemini/config/plugins/edit-integrity-guard/scripts/agy-fs.mjs"`.',
+            ].filter(Boolean);
+            process.stdout.write(
+              `${JSON.stringify({
+                injectSteps: [
+                  {
+                    systemMessage: {
+                      systemMessage: reminderLines.join('\n'),
+                    },
+                  },
+                ],
+              })}\n`,
+            );
+            return;
           }
         }
-        if (t.canceledAt) {
-          if (!hasNewUserTurnAfterCancel(t, comp)) {
+        process.stdout.write('{}\n');
+        return;
+      }
+
+      const messages = [];
+      let shouldUpdateDirective = false;
+      let shouldUpdateSteps = false;
+      const stepCount = Number(input.initialNumSteps) || 0;
+      const compacted = coord.lastStepCount && stepCount > 0 && stepCount < coord.lastStepCount;
+
+      // Push ONLY once on initial Coordinator bind (or after /compact) to prevent context bloat
+      if (coord.directiveVersion !== DIRECTIVE_VERSION || compacted) {
+        messages.push(buildCoordinatorDirective(coord));
+        const prevDirectiveVer = Number(coord.directiveVersion) || 0;
+        if (prevDirectiveVer < DIRECTIVE_VERSION) {
+          try {
+            const marker = readMigrationMarker(getAppDataDir());
+            const legacyIds = Array.isArray(marker?.legacyCoordinatorIds)
+              ? marker.legacyCoordinatorIds
+              : [];
+            if (legacyIds.includes(convId)) {
+              messages.push(
+                '[APT v2.0 Migration Notice] Plugin state has been migrated from `project-threads` to `apt`. ' +
+                  'The legacy MCP server `project-threads_coordinator` has been renamed to `apt_coordinator` — use `ServerName: "apt_coordinator"` for all coordinator MCP calls.',
+              );
+            }
+          } catch {
+            // Non-fatal migration marker lookup
+          }
+        }
+        shouldUpdateDirective = true;
+      }
+      if (stepCount > 0 && (compacted || !coord.lastStepCount || stepCount >= coord.lastStepCount + 6)) {
+        shouldUpdateSteps = true;
+      }
+
+      // Fallback injection ONLY for active threads belonging to this coordinator (`idx_threads_coord_active`)
+      // Supports multi-round follow-ups via lastSyncedStepIndex / notifiedStepIndex watermark.
+      const activeCoordThreads = queryActiveThreadsByCoordinator(db, convId, {
+        includeTaskPrompt: false,
+      });
+      const resumedCancelClearMap = new Map();
+      const notifiedStepMap = new Map();
+      const newlyFinished = activeCoordThreads.filter((t) => {
+        if (isTaskDossierRefreshThread(t)) return false;
+        if (t.archived || t.coordinatorId !== convId || !t.lastCompletedAt) return false;
+        const isCodex = getThreadEngineType(t) === 'codex';
+        if (isCodex && t.codex?.abnormalExit) return false;
+        if (t.runState === 'RUN_STATE_IDLE' || t.runState !== 'RUN_STATE_RUNNING') {
+          const comp = isCodex
+            ? extractCodexThreadCompletion(t, { overrideEventsPath: getCodexEventsPath(t) })
+            : extractThreadCompletion(t.conversationId, '', {
+                canceledAt: t.canceledAt || '',
+                bgTasksKilledAt: t.bgTasksKilledAt || '',
+              });
+          if (t.pushedToCoordinatorAt || t.notifiedCoordinatorAt) {
+            const syncedStep = Number.isInteger(t.lastSyncedStepIndex) ? t.lastSyncedStepIndex : -1;
+            const notifiedStep = Number.isInteger(t.notifiedStepIndex) ? t.notifiedStepIndex : -1;
+            const watermarkStep = Math.max(syncedStep, notifiedStep);
+            if (comp.stepIndex >= 0 && watermarkStep >= 0) {
+              if (comp.stepIndex <= watermarkStep) return false;
+            } else {
+              const lastNotifyIso =
+                [t.pushedToCoordinatorAt || '', t.notifiedCoordinatorAt || '']
+                  .filter(Boolean)
+                  .sort()
+                  .pop() || '';
+              if (!lastNotifyIso || t.lastCompletedAt <= lastNotifyIso) return false;
+            }
+          }
+          if (t.canceledAt) {
+            if (!hasNewUserTurnAfterCancel(t, comp)) {
+              return false;
+            }
+            resumedCancelClearMap.set(t.threadId, {
+              origCanceledAt: t.canceledAt,
+              clearedAt: comp.latestUserStepAt || '',
+            });
+          }
+          if (comp.waitingOnBackgroundTask) return false;
+          const suppressedByBaseline =
+            (Number.isInteger(t.reboundBaselineStepIndex) &&
+              comp.stepIndex >= 0 &&
+              comp.stepIndex <= t.reboundBaselineStepIndex) ||
+            (Boolean(t.reboundBaselineAt) &&
+              comp.stepIndex < 0 &&
+              t.lastCompletedAt <= t.reboundBaselineAt);
+          if (suppressedByBaseline) {
             return false;
           }
-          resumedCancelClearMap.set(t.threadId, {
-            origCanceledAt: t.canceledAt,
-            clearedAt: comp.latestUserStepAt || '',
-          });
+          if (Number.isInteger(comp.stepIndex) && comp.stepIndex >= 0) {
+            notifiedStepMap.set(t.threadId, comp.stepIndex);
+          }
+          return true;
         }
-        if (comp.waitingOnBackgroundTask) return false;
-        const suppressedByBaseline =
-          (Number.isInteger(t.reboundBaselineStepIndex) &&
-            comp.stepIndex >= 0 &&
-            comp.stepIndex <= t.reboundBaselineStepIndex) ||
-          (Boolean(t.reboundBaselineAt) &&
-            comp.stepIndex < 0 &&
-            t.lastCompletedAt <= t.reboundBaselineAt);
-        if (suppressedByBaseline) {
-          return false;
-        }
-        if (Number.isInteger(comp.stepIndex) && comp.stepIndex >= 0) {
-          notifiedStepMap.set(t.threadId, comp.stepIndex);
-        }
-        return true;
-      }
-      return false;
-    });
+        return false;
+      });
 
-    const notifiedIds = [];
-    const now = new Date().toISOString();
-    if (newlyFinished.length > 0) {
-      const bullets = newlyFinished.map((t) => {
-        notifiedIds.push(t.threadId);
-        const displayId = getThreadDisplayId(t) || t.threadId;
-        const linkedTask = t.taskId && reg.tasks ? reg.tasks[t.taskId] || null : null;
-        const sameTaskScope = Boolean(
-          !linkedTask ||
-            !t.workspaceKey ||
-            !linkedTask.workspaceKey ||
-            isSameScopeKey(t.workspaceKey, linkedTask.workspaceKey),
+      const notifiedIds = [];
+      const now = new Date().toISOString();
+      if (newlyFinished.length > 0) {
+        const taskMap = queryTasksByKeys(
+          db,
+          newlyFinished.map((t) => t.taskId).filter(Boolean),
         );
-        const taskDisplayId = linkedTask && sameTaskScope ? getTaskDisplayId(linkedTask) : '';
-        const taskTag = taskDisplayId ? ` \`[${taskDisplayId}]\`` : '';
-        const engineTag = getThreadEngineType(t) === 'codex' ? ' [`Codex CLI`]' : '';
-        const gitNote = t.git?.lastCommit ? ` | Latest commit: \`${t.git.lastCommit}\`` : '';
-        const sum = t.lastSummary ? `\n  > ${t.lastSummary.replace(/\r?\n+/g, ' ').slice(0, 260)}` : '';
-        return `- **\`${displayId}\`**${taskTag}${engineTag} ${t.title} (\`${t.branch || 'read-only'}\`)${gitNote}${sum}`;
-      });
-      messages.push(
-        [
-          '[APT Update] The following background worker threads have completed:',
-          ...bullets,
-        ].join('\n'),
-      );
-    }
-
-    // Lightweight injection for any deferred watchdog stall alerts queued while Coordinator was busy
-    try {
-      const watchdogNotice = consumePendingWatchdogAlertsForPreInvocation(coord);
-      if (watchdogNotice) {
-        messages.push(watchdogNotice);
+        const bullets = newlyFinished.map((t) => {
+          notifiedIds.push(t.threadId);
+          const displayId = getThreadDisplayId(t) || t.threadId;
+          const linkedTask = t.taskId ? taskMap[t.taskId] || null : null;
+          const sameTaskScope = Boolean(
+            !linkedTask ||
+              !t.workspaceKey ||
+              !linkedTask.workspaceKey ||
+              isSameScopeKey(t.workspaceKey, linkedTask.workspaceKey),
+          );
+          const taskDisplayId = linkedTask && sameTaskScope ? getTaskDisplayId(linkedTask) : '';
+          const taskTag = taskDisplayId ? ` \`[${taskDisplayId}]\`` : '';
+          const engineTag = getThreadEngineType(t) === 'codex' ? ' [`Codex CLI`]' : '';
+          const gitNote = t.git?.lastCommit ? ` | Latest commit: \`${t.git.lastCommit}\`` : '';
+          const sum = t.lastSummary ? `\n  > ${t.lastSummary.replace(/\r?\n+/g, ' ').slice(0, 260)}` : '';
+          return `- **\`${displayId}\`**${taskTag}${engineTag} ${t.title} (\`${t.branch || 'read-only'}\`)${gitNote}${sum}`;
+        });
+        messages.push(
+          [
+            '[APT Update] The following background worker threads have completed:',
+            ...bullets,
+          ].join('\n'),
+        );
       }
-    } catch {
-      // Non-fatal: watchdog notice injection must never block PreInvocation
-    }
 
-    if (
-      shouldUpdateDirective ||
-      shouldUpdateSteps ||
-      notifiedIds.length > 0 ||
-      resumedCancelClearMap.size > 0
-    ) {
-      mutateRegistry((freshReg) => {
-        const freshCoord =
-          (coord.key && freshReg.coordinators?.[coord.key]) ||
-          Object.values(freshReg.coordinators || {}).find((c) => c.conversationId === convId);
-        if (freshCoord && freshCoord.conversationId === convId) {
-          if (shouldUpdateDirective) freshCoord.directiveVersion = DIRECTIVE_VERSION;
-          if (shouldUpdateSteps || (stepCount > 0 && stepCount !== freshCoord.lastStepCount)) {
-            freshCoord.lastStepCount = stepCount;
-          }
+      // Lightweight injection for any deferred watchdog stall alerts queued while Coordinator was busy
+      try {
+        const watchdogNotice = consumePendingWatchdogAlertsForPreInvocation(coord);
+        if (watchdogNotice) {
+          messages.push(watchdogNotice);
         }
-        for (const [tid, cancelMeta] of resumedCancelClearMap.entries()) {
-          const freshT = freshReg.threads?.[tid];
-          if (freshT && freshT.canceledAt === cancelMeta.origCanceledAt) {
-            clearManualCancelFieldsInRecord(freshT, cancelMeta.clearedAt || now);
-          }
-        }
-        for (const tid of notifiedIds) {
-          const freshT = freshReg.threads?.[tid];
-          if (!freshT) continue;
-          const prevNotifiedStep = Number.isInteger(freshT.notifiedStepIndex) ? freshT.notifiedStepIndex : -1;
-          const nextStep = notifiedStepMap.has(tid) ? notifiedStepMap.get(tid) : -1;
-          if (!freshT.notifiedCoordinatorAt || (nextStep >= 0 && nextStep > prevNotifiedStep) || (freshT.lastCompletedAt && freshT.lastCompletedAt > freshT.notifiedCoordinatorAt)) {
-            freshT.notifiedCoordinatorAt = now;
-          }
-          if (nextStep >= 0 && nextStep > prevNotifiedStep) {
-            freshT.notifiedStepIndex = nextStep;
-          }
-        }
-      });
-    }
+      } catch {
+        // Non-fatal: watchdog notice injection must never block PreInvocation
+      }
 
-    if (!messages.length) {
-      process.stdout.write('{}\n');
+      if (
+        shouldUpdateSteps &&
+        !shouldUpdateDirective &&
+        notifiedIds.length === 0 &&
+        resumedCancelClearMap.size === 0
+      ) {
+        updateCoordinatorStepCount(db, coord.key, stepCount, now);
+      } else if (
+        shouldUpdateDirective ||
+        shouldUpdateSteps ||
+        notifiedIds.length > 0 ||
+        resumedCancelClearMap.size > 0
+      ) {
+        runInWriteTransaction(db, (txDb) => {
+          const freshCoord =
+            (coord.key && queryCoordinatorByScope(txDb, coord.key)) ||
+            queryCoordinatorByConversationId(txDb, convId)?.coordinator ||
+            null;
+          if (freshCoord && freshCoord.conversationId === convId) {
+            if (shouldUpdateDirective) freshCoord.directiveVersion = DIRECTIVE_VERSION;
+            if (shouldUpdateSteps || (stepCount > 0 && stepCount !== freshCoord.lastStepCount)) {
+              freshCoord.lastStepCount = stepCount;
+            }
+            freshCoord.updatedAt = now;
+            upsertCoordinator(txDb, freshCoord.key || coord.key, freshCoord);
+          }
+          for (const [tid, cancelMeta] of resumedCancelClearMap.entries()) {
+            updateThreadFieldsOptimistic(
+              txDb,
+              tid,
+              (freshT) => {
+                if (freshT.canceledAt !== cancelMeta.origCanceledAt) return null;
+                clearManualCancelFieldsInRecord(freshT, cancelMeta.clearedAt || now);
+                return freshT;
+              },
+              { nowIso: now },
+            );
+          }
+          for (const tid of notifiedIds) {
+            updateThreadFieldsOptimistic(
+              txDb,
+              tid,
+              (freshT) => {
+                const prevNotifiedStep = Number.isInteger(freshT.notifiedStepIndex)
+                  ? freshT.notifiedStepIndex
+                  : -1;
+                const nextStep = notifiedStepMap.has(tid) ? notifiedStepMap.get(tid) : -1;
+                let changed = false;
+                if (
+                  !freshT.notifiedCoordinatorAt ||
+                  (nextStep >= 0 && nextStep > prevNotifiedStep) ||
+                  (freshT.lastCompletedAt && freshT.lastCompletedAt > freshT.notifiedCoordinatorAt)
+                ) {
+                  freshT.notifiedCoordinatorAt = now;
+                  changed = true;
+                }
+                if (nextStep >= 0 && nextStep > prevNotifiedStep) {
+                  freshT.notifiedStepIndex = nextStep;
+                  changed = true;
+                }
+                return changed ? freshT : null;
+              },
+              { nowIso: now },
+            );
+          }
+        });
+      }
+
+      if (!messages.length) {
+        process.stdout.write('{}\n');
+        return;
+      }
+
+      process.stdout.write(
+        `${JSON.stringify({
+          injectSteps: messages.map((text) => ({
+            systemMessage: {
+              systemMessage: text,
+            },
+          })),
+        })}\n`,
+      );
       return;
     }
 
-    process.stdout.write(
-      `${JSON.stringify({
-        injectSteps: messages.map((text) => ({
-          systemMessage: {
-            systemMessage: text,
-          },
-        })),
-      })}\n`,
-    );
-    return;
+    process.stdout.write('{}\n');
+  } finally {
+    try {
+      closeStoreDb('', { checkpoint: 'PASSIVE', busyTimeoutMs: 50 });
+    } catch {
+      // Non-fatal WAL PASSIVE checkpoint / cleanup before hook exit
+    }
   }
-
-  process.stdout.write('{}\n');
 }
 
 main().catch(() => {

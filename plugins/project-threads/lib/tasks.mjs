@@ -1,6 +1,51 @@
-import { createHash } from 'node:crypto';
-import { isAbsolute, normalize, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  closeSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+} from 'node:fs';
+import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  allocateAndCreateTaskWithLinksInDb,
+  claimInFlightLockInDb,
+  hasAnyThreadOrDecisionInScope,
+  linkThreadsToTaskInDb,
+  openStoreDb,
+  queryActiveThreadsByScope,
+  queryActiveInFlightLockInDb,
+  queryArchivedLinkedThreadsForActiveTasks,
+  queryArchivedTasksCountByScope,
+  queryCoordinatorByConversationId,
+  queryCoordinatorByProjectId,
+  queryCoordinatorByScope,
+  queryDistinctScopesByProjectIdInDb,
+  queryTaskByRefInScope,
+  queryTasksByKeys,
+  queryTasksByScope,
+  queryThreadByConversationId,
+  queryThreadById,
+  queryThreadByLocalIdInScope,
+  queryThreadsByIds,
+  releaseInFlightLockInDb,
+  runInWriteTransaction,
+  unlinkThreadsFromTaskInDb,
+  updateTaskDossierFieldsInDb,
+  updateTaskLastDossierRefreshInDb,
+  updateThreadFieldsOptimistic,
+  upsertTaskInDb,
+} from './db.mjs';
+import { getStateDir } from './ls-client.mjs';
+import {
+  ensureGitExcludeSync,
+  withMemoryLock,
+  writeMemoryFileAtomic,
+} from './memory.mjs';
 
 export const TASK_STATUSES = new Set(['active', 'blocked', 'completed', 'archived']);
 export const TASK_CREATE_STATUSES = new Set(['active', 'blocked']);
@@ -31,11 +76,47 @@ const TASK_ACTION_ALIAS_MAP = {
   list: 'task_list',
   task_list: 'task_list',
 };
-export const TASK_LINK_PRUNE_MS = 7 * 24 * 60 * 60 * 1000;
 export const TASK_TITLE_MAX_LEN = 140;
 export const TASK_SUMMARY_MAX_LEN = 400;
 export const TASK_COMPACT_SUMMARY_MAX_LEN = 200;
 export const TASK_ISSUE_REF_MAX_LEN = 200;
+export const TASK_DOSSIER_MAX_BYTES = 256 * 1024;
+export const TASK_DOCS_MAX_COUNT = 20;
+export const TASK_DOC_URL_MAX_LEN = 500;
+export const TASK_DOC_LABEL_MAX_LEN = 120;
+export const TASK_ROADMAP_NEXT_TODO_MAX_LEN = 120;
+export const VALID_TASK_DOC_KINDS = new Set(['file', 'doc', 'plan', 'spec', 'reference', 'memory', 'dossier', 'url']);
+export const TASK_DOSSIER_SECTIONS = new Set(['background', 'solution', 'timeline', 'todos', 'docs', 'full']);
+export const DOSSIER_BEGIN_MARKER = '<!-- APT_DOSSIER_BEGIN -->';
+export const DOSSIER_END_MARKER = '<!-- APT_DOSSIER_END -->';
+export const THREAD_PURPOSE_TASK_DOSSIER_REFRESH = 'task_dossier_refresh';
+
+export function isTaskDossierRefreshThread(thread) {
+  return Boolean(
+    thread &&
+      typeof thread === 'object' &&
+      thread.purpose === THREAD_PURPOSE_TASK_DOSSIER_REFRESH,
+  );
+}
+
+export function computeDossierContentSha256(content) {
+  if (content === undefined || content === null) return '';
+  const norm = normalizeEol(String(content));
+  return createHash('sha256').update(norm, 'utf8').digest('hex');
+}
+export const TASK_MANAGE_ACTIONS = Object.freeze([
+  'create',
+  'update',
+  'list',
+  'link_thread',
+  'unlink_thread',
+  'complete',
+  'archive',
+  'get_dossier',
+  'update_dossier',
+  'attach_doc',
+  'detach_doc',
+]);
 
 const LOCAL_TASK_ID_RE = /^tsk-(\d+)$/i;
 const INTERNAL_SCOPED_TASK_KEY_RE = /^pt-[a-f0-9]+-tsk-(\d+)(?:-(\d+))?$/i;
@@ -44,13 +125,6 @@ const ISSUE_HASH_RE = /^#\d{1,12}$/;
 const ISSUE_REPO_HASH_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}#\d{1,12}$/;
 const ISSUE_SHORT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?:#\d{1,12})?$/;
 const SCHEME_PREFIX_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
-
-const TASK_STATUS_PRIORITY = {
-  active: 0,
-  blocked: 1,
-  completed: 2,
-  archived: 3,
-};
 
 const TASK_SORT_ORDER = {
   active: 0,
@@ -355,17 +429,6 @@ export function normalizeTaskSeqsMap(raw) {
   return out;
 }
 
-export function mergeTaskSeqsMaps(memMap, diskMap) {
-  const out = normalizeTaskSeqsMap(memMap);
-  const diskNorm = normalizeTaskSeqsMap(diskMap);
-  for (const [k, seq] of Object.entries(diskNorm)) {
-    if (!out[k] || seq > out[k]) {
-      out[k] = seq;
-    }
-  }
-  return out;
-}
-
 function buildNormalizedThreadLinks(rawLinks, rawThreadIds, fallbackUpdatedAt = '') {
   const links = {};
   if (rawLinks && typeof rawLinks === 'object' && !Array.isArray(rawLinks)) {
@@ -394,21 +457,6 @@ function buildNormalizedThreadLinks(rawLinks, rawThreadIds, fallbackUpdatedAt = 
   return links;
 }
 
-function pruneExpiredThreadLinks(links, nowMs = Date.now()) {
-  const out = {};
-  for (const [tid, entry] of Object.entries(links || {})) {
-    if (!entry || typeof entry !== 'object') continue;
-    if (entry.state === 'unlinked') {
-      const tsMs = Date.parse(String(entry.updatedAt || ''));
-      if (!Number.isFinite(tsMs) || nowMs - tsMs > TASK_LINK_PRUNE_MS) {
-        continue;
-      }
-    }
-    out[tid] = { state: entry.state, updatedAt: String(entry.updatedAt || '') };
-  }
-  return out;
-}
-
 function rebuildOrderedThreadIds(links, ...orderCandidates) {
   const seen = new Set();
   const threadIds = [];
@@ -431,23 +479,1472 @@ function rebuildOrderedThreadIds(links, ...orderCandidates) {
   return threadIds;
 }
 
-function getTaskStatusTimestamp(task) {
-  if (!task || typeof task !== 'object') return '';
-  if (task.statusUpdatedAt) return String(task.statusUpdatedAt);
-  const status = normalizeTaskStatus(task.status);
-  if (isTerminalTaskStatus(status)) {
-    return String(task.archivedAt || task.completedAt || task.updatedAt || task.createdAt || '');
+const WINDOWS_RESERVED_SEGMENT_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
+const DOSSIER_LOCALE_ZH_RE = /[\u4e00-\u9fff]/;
+
+const DOSSIER_SECTION_DEFS = {
+  background: {
+    zh: '背景与目标',
+    en: 'Background & Goals',
+    placeholderZh: '_暂无背景说明_',
+    placeholderEn: '_No background details yet._',
+    aliases: [
+      '背景与目标',
+      '背景',
+      '目标与背景',
+      'background & goals',
+      'background',
+      'goals',
+    ],
+  },
+  solution: {
+    zh: '解决方案',
+    en: 'Solution',
+    placeholderZh: '_待补充方案_',
+    placeholderEn: '_No solution documented yet._',
+    aliases: ['解决方案', '方案设计', '技术方案', 'solution', 'design', 'architecture'],
+  },
+  timeline: {
+    zh: '处理经过（时间线）',
+    en: 'Timeline',
+    placeholderZh: '_暂无处理记录_',
+    placeholderEn: '_No timeline entries yet._',
+    aliases: [
+      '处理经过（时间线）',
+      '处理经过(时间线)',
+      '处理经过',
+      '时间线',
+      '进展时间线',
+      'timeline',
+      'progress timeline',
+      'activity',
+    ],
+  },
+  todos: {
+    zh: '当前待办与路线图',
+    en: 'Roadmap & Todos',
+    placeholderZh: '_暂无待办条目（使用 `- [ ] ...` 添加）_',
+    placeholderEn: '_No roadmap items yet (add `- [ ] ...`)._',
+    aliases: [
+      '当前待办与路线图',
+      '待办与路线图',
+      '待办事项',
+      '路线图',
+      'roadmap & todos',
+      'todos & roadmap',
+      'roadmap',
+      'todos',
+      'todo',
+      'checklist',
+    ],
+  },
+  docs: {
+    zh: '关联文档与链接',
+    en: 'Linked Docs & References',
+    placeholderZh: '_暂无关联文档_',
+    placeholderEn: '_No linked docs yet._',
+    aliases: [
+      '关联文档与链接',
+      '关联文档',
+      '参考文档',
+      'linked docs & references',
+      'linked docs',
+      'documents & references',
+      'references',
+      'docs',
+    ],
+  },
+};
+
+const DOSSIER_SECTION_ORDER = ['background', 'solution', 'timeline', 'todos', 'docs'];
+
+function buildDossierError(message, { code = '', statusCode = 400 } = {}) {
+  const err = new Error(message);
+  if (code) err.code = code;
+  if (statusCode) err.statusCode = statusCode;
+  return err;
+}
+
+function normalizeEol(text) {
+  return String(text ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+}
+
+function safeLstat(targetPath) {
+  try {
+    return lstatSync(targetPath);
+  } catch {
+    return null;
   }
-  return String(task.createdAt || '');
+}
+
+function safeRealpath(targetPath) {
+  try {
+    return realpathSync(targetPath);
+  } catch {
+    return '';
+  }
+}
+
+function normalizePathCompare(p) {
+  const resolved = resolve(String(p || ''));
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isPathWithinRoot(childPath, rootPath) {
+  const child = normalizePathCompare(childPath);
+  const root = normalizePathCompare(rootPath);
+  if (child === root) return true;
+  const rootPrefix = root.endsWith(sep) ? root : `${root}${sep}`;
+  return child.startsWith(rootPrefix);
+}
+
+function assertNoDotGitInRealRelative(rootReal, candidateReal, relLabel) {
+  const relFromRoot = relative(rootReal, candidateReal);
+  if (!relFromRoot) return;
+  const segs = relFromRoot.split(/[\\/]+/).filter(Boolean);
+  if (segs.some((s) => s.toLowerCase() === '.git')) {
+    throw buildDossierError(
+      `Path "${relLabel}" resolves inside forbidden ".git" directory.`,
+      { code: 'SYMLINK_ESCAPE', statusCode: 403 },
+    );
+  }
+}
+
+export function hashScopeKey16(scopeKey) {
+  return createHash('sha1')
+    .update(String(scopeKey || '__global__'))
+    .digest('hex')
+    .slice(0, 16);
 }
 
 /**
- * Normalize and clone a task record, optionally pruning expired `unlinked` tombstones.
+ * Validate and normalize a workspace-relative path, rejecting control chars, NUL, ADS `:`,
+ * absolute/UNC paths, `..`, `.git/`, POSIX symlinks, Windows Junctions, non-regular files, and >256KB files.
+ */
+export function resolveSafeWorkspaceFilePath(baseDir, rawRelPath, opts = {}) {
+  const cleanBase = String(baseDir ?? '').trim();
+  if (!cleanBase || CONTROL_CHAR_RE.test(cleanBase)) {
+    throw buildDossierError('Valid workspace base directory is required.', { code: 'invalid_request', statusCode: 400 });
+  }
+  if (typeof rawRelPath !== 'string') {
+    throw buildDossierError('Relative file path must be a string.', { code: 'invalid_request', statusCode: 400 });
+  }
+  if (CONTROL_CHAR_RE.test(rawRelPath) || rawRelPath.includes('\0')) {
+    throw buildDossierError('Invalid file path: control characters or NUL bytes are forbidden.', {
+      code: 'invalid_request',
+      statusCode: 400,
+    });
+  }
+  const trimmed = rawRelPath.trim();
+  if (!trimmed) {
+    throw buildDossierError('File path is required.', { code: 'invalid_request', statusCode: 400 });
+  }
+  if (rawRelPath !== rawRelPath.trimEnd()) {
+    throw buildDossierError('Invalid file path: path segments cannot end with a space.', {
+      code: 'invalid_request',
+      statusCode: 400,
+    });
+  }
+  if (trimmed.includes(':')) {
+    throw buildDossierError('Invalid file path: drive prefixes, schemes, and NTFS ADS colons are forbidden.', {
+      code: 'invalid_request',
+      statusCode: 400,
+    });
+  }
+  if (/^[\\/]/.test(trimmed) || isAbsolute(trimmed)) {
+    throw buildDossierError('Invalid file path: absolute or UNC paths are forbidden.', {
+      code: 'invalid_request',
+      statusCode: 400,
+    });
+  }
+
+  const rawSegments = trimmed.split(/[\\/]+/);
+  const cleanSegments = [];
+  for (const seg of rawSegments) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      throw buildDossierError('Invalid file path: ".." traversal is forbidden.', {
+        code: 'invalid_request',
+        statusCode: 400,
+      });
+    }
+    if (seg.toLowerCase() === '.git') {
+      throw buildDossierError('Invalid file path: ".git" paths are forbidden.', {
+        code: 'invalid_request',
+        statusCode: 400,
+      });
+    }
+    if (/[. ]$/.test(seg)) {
+      throw buildDossierError('Invalid file path: path segments cannot end with a dot or space.', {
+        code: 'invalid_request',
+        statusCode: 400,
+      });
+    }
+    if (WINDOWS_RESERVED_SEGMENT_RE.test(seg)) {
+      throw buildDossierError(`Invalid file path: reserved device name "${seg}" is forbidden.`, {
+        code: 'invalid_request',
+        statusCode: 400,
+      });
+    }
+    cleanSegments.push(seg);
+  }
+  if (cleanSegments.length === 0) {
+    throw buildDossierError('File path must reference a relative file.', {
+      code: 'invalid_request',
+      statusCode: 400,
+    });
+  }
+
+  const baseResolved = resolve(cleanBase);
+  const baseLst = safeLstat(baseResolved);
+  if (!baseLst || baseLst.isSymbolicLink() || !baseLst.isDirectory()) {
+    throw buildDossierError('Workspace root is missing, non-directory, or a symbolic link.', {
+      code: 'SYMLINK_ESCAPE',
+      statusCode: 403,
+    });
+  }
+  const rootReal = safeRealpath(baseResolved);
+  if (!rootReal) {
+    throw buildDossierError('Unable to resolve workspace realpath.', {
+      code: 'SYMLINK_ESCAPE',
+      statusCode: 403,
+    });
+  }
+
+  const relPath = cleanSegments.join('/');
+  const absPath = resolve(baseResolved, ...cleanSegments);
+  if (!isPathWithinRoot(absPath, baseResolved)) {
+    throw buildDossierError(`Path "${relPath}" escapes workspace root.`, {
+      code: 'SYMLINK_ESCAPE',
+      statusCode: 403,
+    });
+  }
+
+  // Walk every existing ancestor directory to block POSIX symlinks and Windows Junctions
+  let curDir = baseResolved;
+  for (let i = 0; i < cleanSegments.length - 1; i += 1) {
+    curDir = join(curDir, cleanSegments[i]);
+    const dirLst = safeLstat(curDir);
+    if (!dirLst) break;
+    if (dirLst.isSymbolicLink() || !dirLst.isDirectory()) {
+      throw buildDossierError(
+        `Refusing symlink/junction or non-directory ancestor "${cleanSegments.slice(0, i + 1).join('/')}".`,
+        { code: 'SYMLINK_ESCAPE', statusCode: 403 },
+      );
+    }
+    const dirReal = safeRealpath(curDir);
+    if (!dirReal || !isPathWithinRoot(dirReal, rootReal)) {
+      throw buildDossierError(
+        `Ancestor directory "${cleanSegments.slice(0, i + 1).join('/')}" resolves outside workspace boundary.`,
+        { code: 'SYMLINK_ESCAPE', statusCode: 403 },
+      );
+    }
+    assertNoDotGitInRealRelative(rootReal, dirReal, cleanSegments.slice(0, i + 1).join('/'));
+  }
+
+  const targetLst = safeLstat(absPath);
+  if (targetLst) {
+    if (targetLst.isSymbolicLink()) {
+      throw buildDossierError(`Refusing symlinked file "${relPath}".`, {
+        code: 'SYMLINK_ESCAPE',
+        statusCode: 403,
+      });
+    }
+    if (!targetLst.isFile()) {
+      throw buildDossierError(`Target path "${relPath}" is not a regular file.`, {
+        code: 'NOT_A_FILE',
+        statusCode: 400,
+      });
+    }
+    const targetReal = safeRealpath(absPath);
+    if (!targetReal || !isPathWithinRoot(targetReal, rootReal)) {
+      throw buildDossierError(`File "${relPath}" resolves outside workspace boundary.`, {
+        code: 'SYMLINK_ESCAPE',
+        statusCode: 403,
+      });
+    }
+    assertNoDotGitInRealRelative(rootReal, targetReal, relPath);
+    const maxBytes = opts.maxBytes !== undefined ? Number(opts.maxBytes) : TASK_DOSSIER_MAX_BYTES;
+    if (Number.isFinite(maxBytes) && maxBytes > 0 && targetLst.size > maxBytes) {
+      throw buildDossierError(
+        `File "${relPath}" exceeds 256 KB size limit (${targetLst.size} > ${maxBytes} bytes).`,
+        { code: 'FILE_TOO_LARGE', statusCode: 400 },
+      );
+    }
+  } else if (opts.requireExists) {
+    throw buildDossierError(`File not found: "${relPath}".`, {
+      code: 'ENOENT',
+      statusCode: 404,
+    });
+  }
+
+  return {
+    ok: true,
+    relPath,
+    absPath,
+    fileUri: pathToFileURL(absPath).href,
+    rootReal,
+    exists: Boolean(targetLst),
+    byteSize: targetLst ? Number(targetLst.size) || 0 : 0,
+    updatedAt: targetLst && Number.isFinite(targetLst.mtimeMs) ? new Date(targetLst.mtimeMs).toISOString() : '',
+  };
+}
+
+export function normalizeTaskBriefPath(raw) {
+  if (typeof raw !== 'string' || raw !== raw.trimEnd()) return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 300 || CONTROL_CHAR_RE.test(trimmed) || trimmed.includes('\0')) return '';
+  if (trimmed.includes(':') || /^[\\/]/.test(trimmed) || isAbsolute(trimmed)) return '';
+  const segs = [];
+  for (const part of trimmed.split(/[\\/]+/)) {
+    if (!part || part === '.') continue;
+    if (part === '..' || part.toLowerCase() === '.git' || /[. ]$/.test(part) || WINDOWS_RESERVED_SEGMENT_RE.test(part)) return '';
+    segs.push(part);
+  }
+  return segs.join('/');
+}
+
+export function validateTaskDocUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') {
+    throw buildDossierError('Invalid URL: expected a string.', { code: 'invalid_request', statusCode: 400 });
+  }
+  if (CONTROL_CHAR_RE.test(rawUrl) || rawUrl.includes('\0')) {
+    throw buildDossierError('Invalid URL: control characters are not allowed.', {
+      code: 'invalid_request',
+      statusCode: 400,
+    });
+  }
+  const s = rawUrl.trim();
+  if (!s) {
+    throw buildDossierError('URL target is required.', { code: 'invalid_request', statusCode: 400 });
+  }
+  if (s.length > TASK_DOC_URL_MAX_LEN) {
+    throw buildDossierError(`Invalid URL: must not exceed ${TASK_DOC_URL_MAX_LEN} characters.`, {
+      code: 'invalid_request',
+      statusCode: 400,
+    });
+  }
+  if (!/^https:\/\//i.test(s)) {
+    throw buildDossierError('Invalid URL: only https:// URLs are allowed.', {
+      code: 'invalid_request',
+      statusCode: 400,
+    });
+  }
+  if (/[\s"'<>`\\]/.test(s)) {
+    throw buildDossierError(
+      'Invalid URL: https:// URL must not contain whitespace, quotes, backticks, angle brackets, or backslashes.',
+      { code: 'invalid_request', statusCode: 400 },
+    );
+  }
+  let parsed;
+  try {
+    parsed = new URL(s);
+  } catch {
+    throw buildDossierError('Invalid URL: malformed https:// URL.', {
+      code: 'invalid_request',
+      statusCode: 400,
+    });
+  }
+  if (parsed.protocol !== 'https:' || !parsed.hostname) {
+    throw buildDossierError('Invalid URL: https:// URL must specify a valid host.', {
+      code: 'invalid_request',
+      statusCode: 400,
+    });
+  }
+  return parsed.toString();
+}
+
+function buildDeterministicDocId(kind, target) {
+  const norm =
+    kind === 'url'
+      ? String(target || '')
+      : process.platform === 'win32'
+        ? String(target || '').toLowerCase()
+        : String(target || '');
+  return `doc-${createHash('sha1').update(`${kind}\x00${norm}`).digest('hex').slice(0, 10)}`;
+}
+
+function normalizeDocDedupKey(kind, target) {
+  const k = String(kind || 'file').trim().toLowerCase();
+  const t = k === 'url' ? String(target || '').trim() : process.platform === 'win32' ? String(target || '').toLowerCase() : String(target || '');
+  return `${k}\x00${t}`;
+}
+
+export function normalizeTaskDocEntry(entry) {
+  if (!entry || typeof entry !== 'object') return null;
+  const rawKind = String(entry.kind || '').trim().toLowerCase();
+  const rawTarget = String(entry.target || '').trim();
+  if (!rawTarget || CONTROL_CHAR_RE.test(rawTarget) || rawTarget.includes('\0')) return null;
+
+  let kind = rawKind || (/^https:\/\//i.test(rawTarget) ? 'url' : 'file');
+  if (!VALID_TASK_DOC_KINDS.has(kind)) return null;
+
+  let target = '';
+  if (kind === 'url') {
+    try {
+      target = validateTaskDocUrl(rawTarget);
+    } catch {
+      return null;
+    }
+  } else {
+    target = normalizeTaskBriefPath(rawTarget);
+    if (!target) return null;
+  }
+
+  const rawId = String(entry.id || '').trim();
+  const id =
+    rawId && /^[a-zA-Z0-9._-]{1,64}$/.test(rawId) && !['__proto__', 'constructor', 'prototype'].includes(rawId)
+      ? rawId
+      : buildDeterministicDocId(kind, target);
+  const fallbackLabel = kind === 'url' ? target.slice(0, TASK_DOC_LABEL_MAX_LEN) : basename(target).slice(0, TASK_DOC_LABEL_MAX_LEN);
+  const label = sanitizeSingleLineTaskText(entry.label || fallbackLabel, TASK_DOC_LABEL_MAX_LEN) || fallbackLabel;
+  const addedAt = String(entry.addedAt || entry.updatedAt || '').trim();
+  return { id, kind, label, target, ...(addedAt ? { addedAt } : {}) };
+}
+
+export function normalizeTaskDocs(rawDocs) {
+  if (!Array.isArray(rawDocs)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const raw of rawDocs) {
+    const norm = normalizeTaskDocEntry(raw);
+    if (!norm) continue;
+    const dk = normalizeDocDedupKey(norm.kind, norm.target);
+    if (seen.has(dk)) continue;
+    seen.add(dk);
+    out.push(norm);
+    if (out.length >= TASK_DOCS_MAX_COUNT) break;
+  }
+  return out;
+}
+
+export function normalizeTaskRoadmapSummary(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const total = Math.floor(Number(raw.total));
+  if (!Number.isFinite(total) || total <= 0) return null;
+  const rawDone = Math.floor(Number(raw.done) || 0);
+  const done = Math.max(0, Math.min(total, rawDone));
+  const nextTodo = sanitizeSingleLineTaskText(raw.nextTodo || '', TASK_ROADMAP_NEXT_TODO_MAX_LEN);
+  const updatedAt = String(raw.updatedAt || '').trim();
+  return { done, total, nextTodo, updatedAt };
+}
+
+function stepFenceState(line, state) {
+  const trimmed = String(line || '').trim();
+  if (!state) {
+    const openMatch = /^(`{3,}|~{3,})(.*)$/.exec(trimmed);
+    if (!openMatch) return null;
+    const fence = openMatch[1];
+    const ch = fence[0];
+    if (ch === '`' && openMatch[2].includes('`')) return null;
+    return { ch, len: fence.length };
+  }
+  const closeMatch = new RegExp(`^${state.ch}{${state.len},}\\s*$`).test(trimmed);
+  return closeMatch ? null : state;
+}
+
+function resolveDossierSectionKeyFromHeading(headingText) {
+  const norm = String(headingText || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+  if (!norm) return '';
+  for (const key of DOSSIER_SECTION_ORDER) {
+    if (DOSSIER_SECTION_DEFS[key].aliases.includes(norm)) {
+      return key;
+    }
+  }
+  return '';
+}
+
+function detectDossierLang(task, extraText = '') {
+  const sample = `${task?.title || ''} ${task?.summary || ''} ${extraText || ''}`;
+  return DOSSIER_LOCALE_ZH_RE.test(sample) ? 'zh' : 'en';
+}
+
+/**
+ * Parse task checkbox roadmap progress (`done`, `total`, `nextTodo`, `updatedAt`) from Markdown.
+ * Skips fenced code blocks (` ``` ` / `~~~`), prioritizes the `todos` section, and falls back to full document.
+ */
+export function parseDossierRoadmapSummary(markdown, updatedAt = '') {
+  const text = normalizeEol(markdown || '');
+  if (!text.trim()) return null;
+
+  const lines = text.split('\n');
+  let fence = null;
+  let activeSectionKey = '';
+  const todosStats = { done: 0, total: 0, nextTodo: '' };
+  const allStats = { done: 0, total: 0, nextTodo: '' };
+
+  for (const line of lines) {
+    const nextFence = stepFenceState(line, fence);
+    if (fence !== null || nextFence !== null) {
+      fence = nextFence;
+      continue;
+    }
+    const hMatch = /^#{1,3}\s+(.+?)\s*$/.exec(line);
+    if (hMatch) {
+      activeSectionKey = resolveDossierSectionKeyFromHeading(hMatch[1]);
+      continue;
+    }
+    const cbMatch = /^\s*[-*+]\s+\[([ xX])\]\s+(.+?)\s*$/.exec(line);
+    if (!cbMatch) continue;
+
+    const checked = cbMatch[1].toLowerCase() === 'x';
+    const rawTodo = cbMatch[2].replace(/\u00b7+/g, '-').replace(/\s+/g, ' ').trim();
+    const cleanTodo =
+      rawTodo.length > TASK_ROADMAP_NEXT_TODO_MAX_LEN
+        ? `${rawTodo.slice(0, TASK_ROADMAP_NEXT_TODO_MAX_LEN - 3).trim()}...`
+        : rawTodo;
+
+    allStats.total += 1;
+    if (checked) {
+      allStats.done += 1;
+    } else if (!allStats.nextTodo) {
+      allStats.nextTodo = cleanTodo;
+    }
+
+    if (activeSectionKey === 'todos') {
+      todosStats.total += 1;
+      if (checked) {
+        todosStats.done += 1;
+      } else if (!todosStats.nextTodo) {
+        todosStats.nextTodo = cleanTodo;
+      }
+    }
+  }
+
+  const picked = todosStats.total > 0 ? todosStats : allStats;
+  if (picked.total === 0) return null;
+  return {
+    done: picked.done,
+    total: picked.total,
+    nextTodo: picked.nextTodo,
+    updatedAt: String(updatedAt || '').trim(),
+  };
+}
+
+function stripSingleOuterMarkdownFence(normText) {
+  const lines = String(normText || '').trim().split('\n');
+  if (lines.length < 3) return '';
+  const firstFence = stepFenceState(lines[0], null);
+  if (!firstFence) return '';
+  const infoMatch = /^\s*(?:`{3,}|~{3,})(.*)$/.exec(lines[0]);
+  const info = String(infoMatch?.[1] || '').trim().toLowerCase();
+  if (info && info !== 'markdown' && info !== 'md') return '';
+  let fence = firstFence;
+  let closedAt = -1;
+  for (let i = 1; i < lines.length; i += 1) {
+    const nextFence = stepFenceState(lines[i], fence);
+    if (nextFence === null) {
+      closedAt = i;
+      break;
+    }
+    fence = nextFence;
+  }
+  if (closedAt !== lines.length - 1) return '';
+  return lines.slice(1, closedAt).join('\n');
+}
+
+function scanDossierMarkerPairs(normText) {
+  const lines = String(normText || '').split('\n');
+  let fence = null;
+  let openLines = null;
+  const pairs = [];
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const nextFence = stepFenceState(line, fence);
+    if (fence !== null || nextFence !== null) {
+      fence = nextFence;
+      if (openLines !== null) {
+        openLines.push(line);
+      }
+      continue;
+    }
+
+    const trimmed = line.trim();
+    if (trimmed === DOSSIER_BEGIN_MARKER) {
+      openLines = [];
+      continue;
+    }
+    if (trimmed.startsWith(DOSSIER_BEGIN_MARKER)) {
+      const rest = trimmed.slice(DOSSIER_BEGIN_MARKER.length);
+      if (rest.endsWith(DOSSIER_END_MARKER)) {
+        pairs.push(rest.slice(0, -DOSSIER_END_MARKER.length));
+        openLines = null;
+      } else {
+        openLines = rest.trim() ? [rest.trimStart()] : [];
+      }
+      continue;
+    }
+
+    if (openLines !== null) {
+      if (trimmed === DOSSIER_END_MARKER) {
+        pairs.push(openLines.join('\n'));
+        openLines = null;
+        continue;
+      }
+      if (trimmed.endsWith(DOSSIER_END_MARKER)) {
+        const prefix = line.slice(0, line.lastIndexOf(DOSSIER_END_MARKER));
+        if (prefix.trim()) openLines.push(prefix.trimEnd());
+        pairs.push(openLines.join('\n'));
+        openLines = null;
+        continue;
+      }
+      openLines.push(line);
+    }
+  }
+  return pairs;
+}
+
+function hasValidDossierMarkdown(markdown) {
+  const lines = String(markdown || '').split('\n');
+  let fence = null;
+  for (const line of lines) {
+    const nextFence = stepFenceState(line, fence);
+    if (fence !== null || nextFence !== null) {
+      fence = nextFence;
+      continue;
+    }
+    if (/^#{1,6}\s+\S/.test(line)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Extract the consolidated Task Dossier Markdown enclosed in `<!-- APT_DOSSIER_BEGIN -->` /
+ * `<!-- APT_DOSSIER_END -->`, skipping fenced code block examples, selecting the last pair,
+ * optionally peeling a single outer markdown code fence once, and enforcing LF, non-empty,
+ * NUL-free, valid Markdown, and <= 256 KB constraints.
+ */
+export function extractDossierBlockFromText(rawText) {
+  if (typeof rawText !== 'string') {
+    return {
+      ok: false,
+      content: '',
+      sha256: '',
+      byteSize: 0,
+      errorCode: 'invalid_dossier_output',
+      error: 'Assistant output must be a string.',
+    };
+  }
+  if (rawText.includes('\0')) {
+    return {
+      ok: false,
+      content: '',
+      sha256: '',
+      byteSize: 0,
+      errorCode: 'invalid_dossier_output',
+      error: 'Dossier output contains NUL byte.',
+    };
+  }
+  const norm = normalizeEol(rawText);
+  let pairs = scanDossierMarkerPairs(norm);
+  if (pairs.length === 0) {
+    const unwrapped = stripSingleOuterMarkdownFence(norm);
+    if (unwrapped) {
+      pairs = scanDossierMarkerPairs(unwrapped);
+    }
+  }
+  if (pairs.length === 0) {
+    return {
+      ok: false,
+      content: '',
+      sha256: '',
+      byteSize: 0,
+      errorCode: 'dossier_markers_missing',
+      error: `Missing valid ${DOSSIER_BEGIN_MARKER} ... ${DOSSIER_END_MARKER} block in assistant output.`,
+    };
+  }
+  const pickedRaw = String(pairs[pairs.length - 1] || '');
+  const trimmedBody = pickedRaw.replace(/^\n+|\n+$/g, '');
+  if (!trimmedBody.trim()) {
+    return {
+      ok: false,
+      content: '',
+      sha256: '',
+      byteSize: 0,
+      errorCode: 'dossier_empty',
+      error: 'Extracted dossier block is empty.',
+    };
+  }
+  const finalContent = `${trimmedBody}\n`;
+  if (finalContent.includes('\0')) {
+    return {
+      ok: false,
+      content: '',
+      sha256: '',
+      byteSize: 0,
+      errorCode: 'invalid_dossier_output',
+      error: 'Extracted dossier content contains NUL byte.',
+    };
+  }
+  const byteSize = Buffer.byteLength(finalContent, 'utf8');
+  if (byteSize > TASK_DOSSIER_MAX_BYTES) {
+    return {
+      ok: false,
+      content: '',
+      sha256: '',
+      byteSize,
+      errorCode: 'dossier_too_large',
+      error: `Extracted dossier exceeds 256 KB limit (${byteSize} > ${TASK_DOSSIER_MAX_BYTES} bytes).`,
+    };
+  }
+  if (!hasValidDossierMarkdown(finalContent)) {
+    return {
+      ok: false,
+      content: '',
+      sha256: '',
+      byteSize,
+      errorCode: 'invalid_dossier_markdown',
+      error: 'Extracted dossier block must contain valid Markdown headings.',
+    };
+  }
+  return {
+    ok: true,
+    content: finalContent,
+    sha256: computeDossierContentSha256(finalContent),
+    byteSize,
+    errorCode: '',
+    error: '',
+  };
+}
+
+/**
+ * Build the strict read-only prompt sent to the background side session for task dossier consolidation.
+ */
+export function buildDossierRefreshPrompt({
+  task = {},
+  dossierContent = '',
+  briefPath = '',
+  linkedThreads = [],
+  docs = [],
+  userNote = '',
+  locale = 'en',
+  baseDir = '',
+  repoRoot = '',
+} = {}) {
+  const localId = getTaskDisplayId(task) || String(task.localId || task.taskKey || 'task').trim();
+  const title = sanitizeSingleLineTaskText(task.title || localId, TASK_TITLE_MAX_LEN) || localId;
+  const status = normalizeTaskStatus(task.status, 'active');
+  const issueRef = String(task.issueRef || '').trim();
+  const isZh =
+    locale === 'zh-CN' ||
+    locale === 'zh-TW' ||
+    detectDossierLang(task, `${dossierContent || ''}\n${userNote || ''}`) === 'zh';
+
+  const cleanDossier = normalizeEol(dossierContent || '').trim();
+  const MAX_PROMPT_DOSSIER_CHARS = 64 * 1024;
+  const dossierExcerpt =
+    cleanDossier.length > MAX_PROMPT_DOSSIER_CHARS
+      ? `${cleanDossier.slice(0, MAX_PROMPT_DOSSIER_CHARS)}\n\n...(truncated for prompt length)...`
+      : cleanDossier;
+
+  const threadLines = (Array.isArray(linkedThreads) ? linkedThreads : []).map((th) => {
+    const tid = String(th.localId || th.displayId || th.threadId || '').trim();
+    const st = th.archived ? 'archived' : th.bucket || th.runState || 'idle';
+    const eng = th.engine || 'antigravity';
+    const branch = th.branch ? ` | branch=${th.branch}` : '';
+    const commit = th.git?.lastCommit ? ` | commit=${th.git.lastCommit}` : '';
+    const sum = sanitizeSingleLineTaskText(
+      th.completionSummary || th.lastSummary || th.taskSnippet || '',
+      240,
+    );
+    return `- \`${tid}\` [${st} | ${eng}${branch}${commit}] ${sanitizeSingleLineTaskText(th.title || '', 100)}${sum ? `\n  > ${sum}` : ''}`;
+  });
+
+  const normDocs = normalizeTaskDocs(docs.length > 0 ? docs : task.docs);
+  const docLines = normDocs.map((d) =>
+    d.kind === 'url'
+      ? `- **${d.label}** (\`url\`): ${d.target}`
+      : `- **${d.label}** (\`${d.kind}\`): \`${d.target}\``,
+  );
+
+  const cleanNote = sanitizeSingleLineTaskText(userNote || '', 300);
+  const workspaceHint = repoRoot || baseDir || '';
+
+  if (isZh) {
+    return [
+      `# 后台只读任务档案汇总: [${localId}] ${title}`,
+      '',
+      '## 严格只读红线（必须遵守）',
+      '- 本会话是 **后台只读 side 会话**，严禁创建、编辑、写入或删除任何文件，严禁执行任何有副作用的命令（如 `git commit`/`write_file`/`edit_file`）。',
+      '- 严禁调用 `manage_tasks`、`update_project_memory`、`dispatch_thread` 或 `manage_decisions`。',
+      '- 如需核对关联文档或代码事实，仅可使用只读工具查阅；最终必须且仅在最后一条回复中输出整理后的完整 Markdown 档案。',
+      workspaceHint ? `- **只读工作区参考路径**: \`${workspaceHint}\`` : '',
+      '',
+      '## 任务元信息',
+      `- **任务 ID**: \`${localId}\``,
+      `- **任务标题**: ${title}`,
+      `- **状态**: \`${status}\`${issueRef ? ` | **关联 Issue**: \`${issueRef}\`` : ''}`,
+      `- **档案路径**: \`${briefPath || `.agents/tasks/${localId}.md`}\``,
+      cleanNote ? `- **用户补充要求**: ${cleanNote}` : '',
+      '',
+      `## 当前任务档案全文${dossierExcerpt ? '' : '（尚不存在，请按标准 5 段式初始化）'}`,
+      dossierExcerpt ? `\`\`\`markdown\n${dossierExcerpt}\n\`\`\`` : '（当前磁盘暂无任务档案文件）',
+      '',
+      `## 关联线程列表与摘要 (${threadLines.length})`,
+      ...(threadLines.length > 0 ? threadLines : ['- （暂无关联线程）']),
+      '',
+      `## 关联文档与链接 (${docLines.length})`,
+      ...(docLines.length > 0 ? docLines : ['- （暂无关联文档）']),
+      '',
+      '## 输出格式要求（严格校验）',
+      '请在最终回复中输出完整的 **5 段式任务档案 Markdown**（包含 `# [tsk-NNN] ...` 标题、任务元信息，以及 `## 背景与目标`、`## 解决方案`、`## 处理经过（时间线）`、`## 当前待办与路线图`、`## 关联文档与链接` 五个章节），并严格满足：',
+      `1. 必须将完整档案内容精确包裹在 \`${DOSSIER_BEGIN_MARKER}\` 与 \`${DOSSIER_END_MARKER}\` 各自独立一行之间（不要再在外层额外套一层 \`\`\`markdown 代码围栏）。`,
+      '2. 保留已有准确事实与已勾选的待办项 `[x]`，结合关联线程与文档更新最新进展、时间线（新条目在前）与路线图待办，总大小不得超过 256 KB，不得包含 U+00B7 中圆点。',
+      '',
+      DOSSIER_BEGIN_MARKER,
+      '...在此输出完整 5 段式任务档案 Markdown...',
+      DOSSIER_END_MARKER,
+    ]
+      .filter((line) => line !== undefined)
+      .join('\n');
+  }
+
+  return [
+    `# Background Read-Only Task Dossier Consolidation: [${localId}] ${title}`,
+    '',
+    '## Strict Read-Only Rules (Mandatory)',
+    '- This is an isolated **read-only background side session**. You MUST NOT create, edit, write, or delete any files, and MUST NOT run mutating commands.',
+    '- Do NOT call `manage_tasks`, `update_project_memory`, `dispatch_thread`, or `manage_decisions`.',
+    '- You may use read-only inspection tools if needed; output the consolidated dossier strictly in your final assistant message.',
+    workspaceHint ? `- **Read-Only Workspace Path**: \`${workspaceHint}\`` : '',
+    '',
+    '## Task Metadata',
+    `- **Task ID**: \`${localId}\``,
+    `- **Title**: ${title}`,
+    `- **Status**: \`${status}\`${issueRef ? ` | **Issue**: \`${issueRef}\`` : ''}`,
+    `- **Dossier Path**: \`${briefPath || `.agents/tasks/${localId}.md`}\``,
+    cleanNote ? `- **Additional Instruction**: ${cleanNote}` : '',
+    '',
+    `## Current Dossier Content${dossierExcerpt ? '' : ' (Not yet initialized)'}`,
+    dossierExcerpt ? `\`\`\`markdown\n${dossierExcerpt}\n\`\`\`` : '(No dossier file currently exists on disk)',
+    '',
+    `## Linked Threads & Summaries (${threadLines.length})`,
+    ...(threadLines.length > 0 ? threadLines : ['- (none)']),
+    '',
+    `## Linked Docs & References (${docLines.length})`,
+    ...(docLines.length > 0 ? docLines : ['- (none)']),
+    '',
+    '## Output Format Requirements (Strictly Validated)',
+    'Output the complete **5-section Task Dossier Markdown** (`# [tsk-NNN] ...`, metadata lines, plus `## Background & Goals`, `## Solution`, `## Timeline`, `## Roadmap & Todos`, and `## Linked Docs & References`) in your final reply:',
+    `1. Wrap the complete dossier strictly between standalone lines \`${DOSSIER_BEGIN_MARKER}\` and \`${DOSSIER_END_MARKER}\` (do NOT wrap the markers in an outer markdown code fence).`,
+    '2. Preserve accurate existing facts and checked `[x]` items, consolidate updates from linked threads/docs (newest timeline items first), keep total size <= 256 KB, and do not use U+00B7 middle dots.',
+    '',
+    DOSSIER_BEGIN_MARKER,
+    '...complete 5-section task dossier Markdown here...',
+    DOSSIER_END_MARKER,
+  ]
+    .filter((line) => line !== undefined)
+    .join('\n');
+}
+
+/**
+ * Build the 5-section standard Task Dossier Markdown template in Chinese or English based on task title.
+ */
+export function buildTaskDossierTemplate(task = {}, opts = {}) {
+  const localId = getTaskDisplayId(task) || String(task.localId || task.taskKey || 'task').trim();
+  const title = sanitizeSingleLineTaskText(task.title || localId, TASK_TITLE_MAX_LEN) || localId;
+  const lang = opts.lang || detectDossierLang(task, opts.hintText || '');
+  const status = normalizeTaskStatus(task.status, 'active');
+  const issueRef = String(task.issueRef || '').trim();
+  const summary = String(task.summary || '').trim();
+  const today = String(opts.nowIso || new Date().toISOString()).slice(0, 10);
+
+  const metaLines =
+    lang === 'zh'
+      ? [
+          `- **任务 ID**: \`${localId}\``,
+          `- **状态**: \`${status}\``,
+          issueRef ? `- **关联 Issue**: \`${issueRef}\`` : '',
+        ].filter(Boolean)
+      : [
+          `- **Task ID**: \`${localId}\``,
+          `- **Status**: \`${status}\``,
+          issueRef ? `- **Issue**: \`${issueRef}\`` : '',
+        ].filter(Boolean);
+
+  const docs = Array.isArray(task.docs) ? normalizeTaskDocs(task.docs) : [];
+  const docLines =
+    docs.length > 0
+      ? docs.map((d) =>
+          d.kind === 'url'
+            ? `- [${d.label}](${d.target})`
+            : `- **${d.label}**: \`${d.target}\``,
+        )
+      : [DOSSIER_SECTION_DEFS.docs[lang === 'zh' ? 'placeholderZh' : 'placeholderEn']];
+
+  const bgBody = summary || DOSSIER_SECTION_DEFS.background[lang === 'zh' ? 'placeholderZh' : 'placeholderEn'];
+  const solBody = DOSSIER_SECTION_DEFS.solution[lang === 'zh' ? 'placeholderZh' : 'placeholderEn'];
+  const timelineBody =
+    lang === 'zh' ? `- [${today}] 创建任务档案` : `- [${today}] Task dossier initialized`;
+  const todosBody = DOSSIER_SECTION_DEFS.todos[lang === 'zh' ? 'placeholderZh' : 'placeholderEn'];
+
+  const headings = DOSSIER_SECTION_DEFS;
+  const hKey = lang === 'zh' ? 'zh' : 'en';
+
+  return [
+    `# [${localId}] ${title}`,
+    '',
+    ...metaLines,
+    '',
+    `## ${headings.background[hKey]}`,
+    '',
+    bgBody,
+    '',
+    `## ${headings.solution[hKey]}`,
+    '',
+    solBody,
+    '',
+    `## ${headings.timeline[hKey]}`,
+    '',
+    timelineBody,
+    '',
+    `## ${headings.todos[hKey]}`,
+    '',
+    todosBody,
+    '',
+    `## ${headings.docs[hKey]}`,
+    '',
+    ...docLines,
+    '',
+  ].join('\n');
+}
+
+function isDossierSectionPlaceholderLine(line) {
+  const s = String(line || '').trim();
+  if (!s) return true;
+  for (const def of Object.values(DOSSIER_SECTION_DEFS)) {
+    if (s === def.placeholderZh || s === def.placeholderEn) return true;
+  }
+  return false;
+}
+
+function formatTimelineEntryText(rawContent, { threadId = '', lang = 'zh', nowIso = '' } = {}) {
+  const today = String(nowIso || new Date().toISOString()).slice(0, 10);
+  const trimmed = normalizeEol(rawContent || '').trim();
+  if (!trimmed) {
+    throw buildDossierError('Timeline content cannot be empty.', {
+      code: 'invalid_request',
+      statusCode: 400,
+    });
+  }
+  const cleanThread = String(threadId || '').trim();
+  const alreadyHasThread = cleanThread && trimmed.includes(cleanThread);
+  const threadSuffix =
+    cleanThread && !alreadyHasThread
+      ? lang === 'zh'
+        ? `（关联 \`${cleanThread}\`）`
+        : ` (linked \`${cleanThread}\`)`
+      : '';
+
+  const lines = trimmed.split('\n');
+  const first = lines[0];
+  if (/^\s*[-*+]\s+\[\d{4}-\d{2}-\d{2}\]/.test(first)) {
+    lines[0] = `${first.trimEnd()}${threadSuffix}`;
+  } else if (/^\s*[-*+]\s+/.test(first)) {
+    lines[0] = `- [${today}] ${first.replace(/^\s*[-*+]\s+/, '').trimEnd()}${threadSuffix}`;
+  } else {
+    lines[0] = `- [${today}] ${first.trim()}${threadSuffix}`;
+  }
+  return lines.join('\n');
+}
+
+function applySectionEditToMarkdown(
+  existingMarkdown,
+  { section, mode, content, task, threadId = '', nowIso = '' },
+) {
+  const normText = normalizeEol(existingMarkdown || '');
+  const lang = detectDossierLang(task, `${normText}\n${content || ''}`);
+  if (section === 'full') {
+    const cleanBody = normalizeEol(content ?? '');
+    if (mode === 'append') {
+      const base = normText.trimEnd();
+      const next = base ? `${base}\n\n${cleanBody.trim()}\n` : `${cleanBody.trim()}\n`;
+      return next;
+    }
+    return cleanBody ? `${cleanBody.replace(/\n+$/, '')}\n` : '';
+  }
+
+  const def = DOSSIER_SECTION_DEFS[section];
+  if (!def) {
+    throw buildDossierError(
+      `Invalid dossier section "${section}". Expected background, solution, timeline, todos, docs, or full.`,
+      { code: 'invalid_request', statusCode: 400 },
+    );
+  }
+
+  const rawContent = normalizeEol(content ?? '').trim();
+  if (mode === 'append' && !rawContent) {
+    throw buildDossierError('Content is required when appending to a dossier section.', {
+      code: 'invalid_request',
+      statusCode: 400,
+    });
+  }
+
+  const formattedPayload =
+    section === 'timeline' && mode === 'append'
+      ? formatTimelineEntryText(rawContent, { threadId, lang, nowIso })
+      : rawContent;
+
+  const lines = normText ? normText.split('\n') : [];
+  let fence = null;
+  let targetStartIdx = -1;
+  let targetEndIdx = lines.length;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const nextFence = stepFenceState(lines[i], fence);
+    if (fence !== null || nextFence !== null) {
+      fence = nextFence;
+      continue;
+    }
+    const hMatch = /^##\s+(.+?)\s*$/.exec(lines[i]);
+    if (!hMatch) continue;
+    const matchedKey = resolveDossierSectionKeyFromHeading(hMatch[1]);
+    if (targetStartIdx < 0) {
+      if (matchedKey === section) {
+        targetStartIdx = i;
+      }
+    } else {
+      targetEndIdx = i;
+      break;
+    }
+  }
+
+  const headingLine = `## ${def[lang === 'zh' ? 'zh' : 'en']}`;
+  if (targetStartIdx < 0) {
+    const prefix = normText.trimEnd();
+    const sectionBody = formattedPayload || def[lang === 'zh' ? 'placeholderZh' : 'placeholderEn'];
+    return `${prefix ? `${prefix}\n\n` : ''}${headingLine}\n\n${sectionBody}\n`;
+  }
+
+  const beforeLines = lines.slice(0, targetStartIdx + 1);
+  const existingBodyLines = lines.slice(targetStartIdx + 1, targetEndIdx);
+  const afterLines = lines.slice(targetEndIdx);
+
+  const nonBlankBody = existingBodyLines
+    .map((l) => l)
+    .filter((l, idx, arr) => {
+      if (idx === 0 && !l.trim()) return false;
+      if (idx === arr.length - 1 && !l.trim()) return false;
+      return true;
+    });
+  const strippedBody = nonBlankBody.filter((l) => !isDossierSectionPlaceholderLine(l));
+
+  let nextBodyLines;
+  if (mode === 'replace') {
+    nextBodyLines = formattedPayload
+      ? formattedPayload.split('\n')
+      : [def[lang === 'zh' ? 'placeholderZh' : 'placeholderEn']];
+  } else if (section === 'timeline') {
+    // Prepend newest timeline entry at the top of the section
+    nextBodyLines = [
+      ...formattedPayload.split('\n'),
+      ...(strippedBody.length > 0 ? strippedBody : []),
+    ];
+  } else {
+    nextBodyLines = [
+      ...(strippedBody.length > 0 ? strippedBody : []),
+      ...formattedPayload.split('\n'),
+    ];
+  }
+
+  const assembled = [
+    ...beforeLines,
+    '',
+    ...nextBodyLines,
+    ...(afterLines.length > 0 ? ['', ...afterLines] : []),
+  ];
+  return `${assembled.join('\n').replace(/\n+$/, '')}\n`;
+}
+
+function readDossierFileCapped(absPath, byteSize, maxBytes = TASK_DOSSIER_MAX_BYTES) {
+  if (!existsSync(absPath)) {
+    return { content: '', truncated: false, byteSize: 0 };
+  }
+  const actualSize = Number(byteSize) || 0;
+  if (actualSize <= maxBytes) {
+    return {
+      content: normalizeEol(readFileSync(absPath, 'utf8')),
+      truncated: false,
+      byteSize: actualSize,
+    };
+  }
+  const buf = Buffer.allocUnsafe(maxBytes);
+  let bytesRead = 0;
+  const fd = openSync(absPath, 'r');
+  try {
+    bytesRead = readSync(fd, buf, 0, maxBytes, 0);
+  } finally {
+    closeSync(fd);
+  }
+  const decoded = buf.subarray(0, bytesRead).toString('utf8').replace(/\uFFFD+$/g, '');
+  return {
+    content: normalizeEol(decoded),
+    truncated: true,
+    byteSize: actualSize,
+  };
+}
+
+/**
+ * Resolve the dossier file location for either a workspace-backed project (`.agents/tasks/<localId>.md`)
+ * or a workspace-less project (`<stateDir>/task-dossiers/<scopeHash16>/<localId>.md`).
+ */
+export function resolveTaskDossierLocation({
+  task,
+  baseDir = '',
+  scopeKey = '',
+  stateDir = '',
+  briefPathOverride = '',
+} = {}) {
+  const localId = getTaskDisplayId(task) || sanitizeSingleLineTaskText(task?.taskKey || '', 40);
+  if (!localId || !/^[a-zA-Z0-9._-]+$/.test(localId)) {
+    throw buildDossierError('Cannot resolve safe localId for task dossier.', {
+      code: 'invalid_request',
+      statusCode: 400,
+    });
+  }
+  const cleanBase = String(baseDir || '').trim();
+  const cleanOverride = String(briefPathOverride || '').trim();
+  if (cleanBase) {
+    const defaultBriefPath = `.agents/tasks/${localId}.md`;
+    const candidateRel = cleanOverride || normalizeTaskBriefPath(task?.briefPath) || defaultBriefPath;
+    const resolved = resolveSafeWorkspaceFilePath(cleanBase, candidateRel, { maxBytes: 0 });
+    return {
+      hasWorkspace: true,
+      baseRoot: cleanBase,
+      defaultBriefPath,
+      relBriefPath: resolved.relPath,
+      absPath: resolved.absPath,
+      fileUri: resolved.fileUri,
+      exists: resolved.exists,
+      byteSize: resolved.byteSize,
+      updatedAt: resolved.updatedAt,
+      isDefaultTasksDir: resolved.relPath.startsWith('.agents/tasks/'),
+    };
+  }
+
+  const effStateDir = String(stateDir || getStateDir() || '').trim();
+  if (!effStateDir) {
+    throw buildDossierError('State directory unavailable for workspace-less task dossier.', {
+      code: 'scope_required',
+      statusCode: 403,
+    });
+  }
+  mkdirSync(effStateDir, { recursive: true });
+  const scopeHash16 = hashScopeKey16(scopeKey || task?.workspaceKey || '');
+  const defaultBriefPath = `task-dossiers/${scopeHash16}/${localId}.md`;
+  if (cleanOverride) {
+    const normOverride = normalizeTaskBriefPath(cleanOverride);
+    if (normOverride !== defaultBriefPath && normOverride !== `${localId}.md`) {
+      throw buildDossierError(
+        'Custom briefPath outside task-dossiers scope is forbidden for workspace-less projects.',
+        { code: 'invalid_request', statusCode: 400 },
+      );
+    }
+  }
+  const resolved = resolveSafeWorkspaceFilePath(effStateDir, defaultBriefPath, { maxBytes: 0 });
+  return {
+    hasWorkspace: false,
+    baseRoot: effStateDir,
+    defaultBriefPath,
+    relBriefPath: defaultBriefPath,
+    absPath: resolved.absPath,
+    fileUri: resolved.fileUri,
+    exists: resolved.exists,
+    byteSize: resolved.byteSize,
+    updatedAt: resolved.updatedAt,
+    isDefaultTasksDir: false,
+  };
+}
+
+/**
+ * Atomically read, update a section (or full document), enforce LF + 256KB limits, ensure `.git/info/exclude`,
+ * and sync `brief_path` / `roadmap_summary_json` / `updated_at` into SQLite via a single-row transaction.
+ */
+export function updateTaskDossierSection({
+  db = null,
+  task,
+  baseDir = '',
+  repoRoot = '',
+  scopeKey = '',
+  stateDir = '',
+  briefPath = '',
+  section = '',
+  mode = '',
+  content = '',
+  threadId = '',
+  createIfMissing = true,
+  skipDbSync = false,
+  expectedBaseSha256 = undefined,
+  nowIso = new Date().toISOString(),
+} = {}) {
+  if (!task || typeof task !== 'object' || !task.taskKey) {
+    throw buildDossierError('Valid task record is required for dossier update.', {
+      code: 'invalid_request',
+      statusCode: 400,
+    });
+  }
+  const normSection = String(section || '').trim().toLowerCase();
+  if (!TASK_DOSSIER_SECTIONS.has(normSection)) {
+    throw buildDossierError(
+      `Invalid dossier section "${section}". Expected one of: background, solution, timeline, todos, docs, full.`,
+      { code: 'invalid_request', statusCode: 400 },
+    );
+  }
+  const normMode = mode
+    ? String(mode).trim().toLowerCase()
+    : normSection === 'timeline'
+      ? 'append'
+      : 'replace';
+  if (normMode !== 'append' && normMode !== 'replace') {
+    throw buildDossierError(`Invalid mode "${mode}". Expected "append" or "replace".`, {
+      code: 'invalid_request',
+      statusCode: 400,
+    });
+  }
+
+  const loc = resolveTaskDossierLocation({
+    task,
+    baseDir,
+    scopeKey: scopeKey || task.workspaceKey,
+    stateDir,
+    briefPathOverride: briefPath,
+  });
+
+  const writeResult = withMemoryLock(loc.absPath, () => {
+    const freshCheck = resolveSafeWorkspaceFilePath(loc.baseRoot, loc.relBriefPath, { maxBytes: 0 });
+    let baseMarkdown = '';
+    let currentContent = '';
+    let currentSha256 = '';
+    if (freshCheck.exists) {
+      if (freshCheck.byteSize > TASK_DOSSIER_MAX_BYTES) {
+        throw buildDossierError(
+          `Existing dossier "${loc.relBriefPath}" exceeds 256 KB limit (${freshCheck.byteSize} bytes).`,
+          { code: 'FILE_TOO_LARGE', statusCode: 400 },
+        );
+      }
+      currentContent = normalizeEol(readFileSync(freshCheck.absPath, 'utf8'));
+      currentSha256 = computeDossierContentSha256(currentContent);
+      baseMarkdown = currentContent;
+    } else {
+      if (!createIfMissing && !(normSection === 'full' && normMode === 'replace')) {
+        throw buildDossierError(`Task dossier does not exist at "${loc.relBriefPath}".`, {
+          code: 'ENOENT',
+          statusCode: 404,
+        });
+      }
+      baseMarkdown =
+        normSection === 'full' && normMode === 'replace'
+          ? ''
+          : buildTaskDossierTemplate(task, { nowIso, hintText: content });
+    }
+
+    const nextMarkdown = applySectionEditToMarkdown(baseMarkdown, {
+      section: normSection,
+      mode: normMode,
+      content,
+      task,
+      threadId,
+      nowIso,
+    });
+    const nextBytes = Buffer.byteLength(nextMarkdown, 'utf8');
+    if (nextBytes > TASK_DOSSIER_MAX_BYTES) {
+      throw buildDossierError(
+        `Dossier content exceeds 256 KB limit (${nextBytes} > ${TASK_DOSSIER_MAX_BYTES} bytes).`,
+        { code: 'FILE_TOO_LARGE', statusCode: 400 },
+      );
+    }
+
+    if (
+      expectedBaseSha256 !== undefined &&
+      currentSha256 !== expectedBaseSha256 &&
+      currentContent !== nextMarkdown
+    ) {
+      return {
+        conflict: true,
+        currentSha256,
+        expectedBaseSha256: String(expectedBaseSha256),
+      };
+    }
+
+    writeMemoryFileAtomic(freshCheck.absPath, nextMarkdown);
+    if (loc.hasWorkspace && loc.isDefaultTasksDir) {
+      ensureGitExcludeSync(repoRoot || baseDir, ['.agents/tasks/']);
+    }
+    const roadmapSummary = parseDossierRoadmapSummary(nextMarkdown, nowIso);
+    return {
+      conflict: false,
+      markdown: nextMarkdown,
+      contentSha256: computeDossierContentSha256(nextMarkdown),
+      byteSize: nextBytes,
+      roadmapSummary,
+      absPath: freshCheck.absPath,
+      fileUri: freshCheck.fileUri,
+      relBriefPath: loc.relBriefPath,
+      defaultBriefPath: loc.defaultBriefPath,
+    };
+  });
+
+  if (writeResult.conflict) {
+    return {
+      ok: false,
+      conflict: true,
+      currentSha256: writeResult.currentSha256,
+      expectedBaseSha256: writeResult.expectedBaseSha256,
+    };
+  }
+
+  let updatedTask = null;
+  if (!skipDbSync) {
+    const targetDb = db || openStoreDb();
+    updatedTask = updateTaskDossierFieldsInDb(targetDb, task.taskKey, {
+      briefPath: writeResult.relBriefPath,
+      roadmapSummary: writeResult.roadmapSummary,
+      updatedAt: nextIsoAfter(task.updatedAt, nowIso),
+    });
+  }
+
+  return {
+    ok: true,
+    section: normSection,
+    mode: normMode,
+    task: updatedTask || {
+      ...task,
+      briefPath: writeResult.relBriefPath,
+      roadmapSummary: writeResult.roadmapSummary,
+      updatedAt: nextIsoAfter(task.updatedAt, nowIso),
+    },
+    dossier: {
+      exists: true,
+      briefPath: writeResult.relBriefPath,
+      defaultBriefPath: writeResult.defaultBriefPath,
+      absPath: writeResult.absPath,
+      fileUri: writeResult.fileUri,
+      content: writeResult.markdown,
+      contentSha256: writeResult.contentSha256,
+      truncated: false,
+      byteSize: writeResult.byteSize,
+      updatedAt: updatedTask?.updatedAt || nowIso,
+      roadmapSummary: writeResult.roadmapSummary,
+      docs: updatedTask?.docs || normalizeTaskDocs(task.docs),
+    },
+  };
+}
+
+/**
+ * Idempotently ensure the 5-section task dossier exists on disk without overwriting existing content.
+ */
+export function ensureTaskDossierFileInitialized({
+  db = null,
+  task,
+  baseDir = '',
+  repoRoot = '',
+  scopeKey = '',
+  stateDir = '',
+  briefPath = '',
+  skipDbSync = false,
+  nowIso = new Date().toISOString(),
+} = {}) {
+  const loc = resolveTaskDossierLocation({
+    task,
+    baseDir,
+    scopeKey: scopeKey || task?.workspaceKey,
+    stateDir,
+    briefPathOverride: briefPath,
+  });
+
+  const result = withMemoryLock(loc.absPath, () => {
+    const check = resolveSafeWorkspaceFilePath(loc.baseRoot, loc.relBriefPath, { maxBytes: 0 });
+    let created = false;
+    let content = '';
+    let byteSize = check.byteSize;
+    let truncated = false;
+    let updatedAt = check.updatedAt || nowIso;
+
+    if (check.exists) {
+      const readRes = readDossierFileCapped(check.absPath, check.byteSize);
+      content = readRes.content;
+      truncated = readRes.truncated;
+      byteSize = readRes.byteSize;
+    } else {
+      content = buildTaskDossierTemplate(task, { nowIso });
+      byteSize = Buffer.byteLength(content, 'utf8');
+      writeMemoryFileAtomic(check.absPath, content);
+      created = true;
+      updatedAt = nowIso;
+    }
+
+    if (loc.hasWorkspace && loc.isDefaultTasksDir) {
+      ensureGitExcludeSync(repoRoot || baseDir, ['.agents/tasks/']);
+    }
+
+    const roadmapSummary = parseDossierRoadmapSummary(content, updatedAt);
+    return {
+      created,
+      alreadyExisted: !created,
+      content,
+      truncated,
+      byteSize,
+      updatedAt,
+      roadmapSummary,
+      absPath: check.absPath,
+      fileUri: check.fileUri,
+      relBriefPath: loc.relBriefPath,
+      defaultBriefPath: loc.defaultBriefPath,
+    };
+  });
+
+  let updatedTask = task;
+  if (!skipDbSync && task?.taskKey) {
+    const targetDb = db || openStoreDb();
+    const prevRoadmapJson = JSON.stringify(task.roadmapSummary || null);
+    const nextRoadmapJson = JSON.stringify(result.roadmapSummary || null);
+    if (
+      result.created ||
+      task.briefPath !== result.relBriefPath ||
+      prevRoadmapJson !== nextRoadmapJson
+    ) {
+      updatedTask =
+        updateTaskDossierFieldsInDb(targetDb, task.taskKey, {
+          briefPath: result.relBriefPath,
+          roadmapSummary: result.roadmapSummary,
+          updatedAt: result.created ? nextIsoAfter(task.updatedAt, nowIso) : task.updatedAt || nowIso,
+        }) || task;
+    }
+  }
+
+  return {
+    created: result.created,
+    alreadyExisted: result.alreadyExisted,
+    task: updatedTask,
+    dossier: {
+      exists: true,
+      briefPath: result.relBriefPath,
+      defaultBriefPath: result.defaultBriefPath,
+      absPath: result.absPath,
+      fileUri: result.fileUri,
+      content: result.content,
+      contentSha256: computeDossierContentSha256(result.content),
+      truncated: result.truncated,
+      byteSize: result.byteSize,
+      updatedAt: result.updatedAt,
+      roadmapSummary: result.roadmapSummary,
+      docs: normalizeTaskDocs(updatedTask?.docs),
+    },
+  };
+}
+
+/**
+ * Normalize and clone a task record.
  * @param {object} task
- * @param {{ nowMs?: number, pruneExpired?: boolean }} [opts]
  * @returns {object|null}
  */
-export function normalizeTaskRecord(task, { nowMs = Date.now(), pruneExpired = false } = {}) {
+export function normalizeTaskRecord(task) {
   if (!task || typeof task !== 'object') return null;
   const taskKey = String(task.taskKey || '').trim();
   if (!taskKey) return null;
@@ -463,8 +1960,7 @@ export function normalizeTaskRecord(task, { nowMs = Date.now(), pruneExpired = f
   const createdAt = String(task.createdAt || task.updatedAt || '').trim();
   const updatedAt = String(task.updatedAt || createdAt || '').trim();
   const statusUpdatedAt = String(task.statusUpdatedAt || updatedAt || createdAt || '').trim();
-  const rawLinks = buildNormalizedThreadLinks(task.threadLinks, task.threadIds, updatedAt || createdAt);
-  const threadLinks = pruneExpired ? pruneExpiredThreadLinks(rawLinks, nowMs) : rawLinks;
+  const threadLinks = buildNormalizedThreadLinks(task.threadLinks, task.threadIds, updatedAt || createdAt);
   const threadIds = rebuildOrderedThreadIds(threadLinks, task.threadIds);
 
   return {
@@ -493,6 +1989,14 @@ export function normalizeTaskRecord(task, { nowMs = Date.now(), pruneExpired = f
     statusUpdatedAt,
     completedAt: status === 'completed' || status === 'archived' ? String(task.completedAt || '') : '',
     archivedAt: status === 'archived' ? String(task.archivedAt || '') : '',
+    briefPath: normalizeTaskBriefPath(task.briefPath),
+    docs: normalizeTaskDocs(task.docs),
+    roadmapSummary: normalizeTaskRoadmapSummary(task.roadmapSummary),
+    ...(task.lastDossierRefresh &&
+    typeof task.lastDossierRefresh === 'object' &&
+    !Array.isArray(task.lastDossierRefresh)
+      ? { lastDossierRefresh: { ...task.lastDossierRefresh } }
+      : {}),
   };
 }
 
@@ -505,10 +2009,25 @@ export function cloneTaskRecord(task) {
       clonedLinks[tid] = { ...entry };
     }
   }
+  const clonedDocs = Array.isArray(task.docs) ? task.docs.filter((d) => d && typeof d === 'object').map((d) => ({ ...d })) : [];
+  const clonedRoadmap =
+    task.roadmapSummary && typeof task.roadmapSummary === 'object' && !Array.isArray(task.roadmapSummary)
+      ? { ...task.roadmapSummary }
+      : null;
+  const clonedRefresh =
+    task.lastDossierRefresh &&
+    typeof task.lastDossierRefresh === 'object' &&
+    !Array.isArray(task.lastDossierRefresh)
+      ? { ...task.lastDossierRefresh }
+      : undefined;
   return {
     ...task,
     threadIds: Array.isArray(task.threadIds) ? [...task.threadIds] : [],
     threadLinks: clonedLinks,
+    briefPath: normalizeTaskBriefPath(task.briefPath),
+    docs: clonedDocs,
+    roadmapSummary: clonedRoadmap,
+    ...(clonedRefresh !== undefined ? { lastDossierRefresh: clonedRefresh } : {}),
   };
 }
 
@@ -520,250 +2039,6 @@ export function cloneTasksMap(tasksMap) {
     if (cloned) out[k] = cloned;
   }
   return out;
-}
-
-function mergeSingleTaskRecord(memRaw, diskRaw, { nowMs = Date.now(), coordinators = null } = {}) {
-  const memTask = normalizeTaskRecord(memRaw, { nowMs, pruneExpired: false });
-  const diskTask = normalizeTaskRecord(diskRaw, { nowMs, pruneExpired: false });
-  if (!memTask) return diskTask ? normalizeTaskRecord(diskTask, { nowMs, pruneExpired: true }) : null;
-  if (!diskTask) return normalizeTaskRecord(memTask, { nowMs, pruneExpired: true });
-
-  const memUpdated = String(memTask.updatedAt || memTask.createdAt || '');
-  const diskUpdated = String(diskTask.updatedAt || diskTask.createdAt || '');
-  const diskMetaWins = diskUpdated > memUpdated;
-  const metaWinner = diskMetaWins ? diskTask : memTask;
-  const metaLoser = diskMetaWins ? memTask : diskTask;
-
-  const memStatusTs = getTaskStatusTimestamp(memTask);
-  const diskStatusTs = getTaskStatusTimestamp(diskTask);
-  let statusWinner;
-  if (diskStatusTs > memStatusTs) {
-    statusWinner = diskTask;
-  } else if (memStatusTs > diskStatusTs) {
-    statusWinner = memTask;
-  } else {
-    statusWinner =
-      (TASK_STATUS_PRIORITY[diskTask.status] || 0) >= (TASK_STATUS_PRIORITY[memTask.status] || 0)
-        ? diskTask
-        : memTask;
-  }
-
-  const finalStatus = statusWinner.status;
-  const finalStatusUpdatedAt =
-    statusWinner.statusUpdatedAt ||
-    (diskStatusTs >= memStatusTs ? diskStatusTs : memStatusTs) ||
-    metaWinner.updatedAt;
-  const newerCompletedAt =
-    String(diskTask.completedAt || '') > String(memTask.completedAt || '')
-      ? String(diskTask.completedAt || '')
-      : String(memTask.completedAt || '');
-  const finalCompletedAt =
-    finalStatus === 'completed'
-      ? statusWinner.completedAt || finalStatusUpdatedAt
-      : finalStatus === 'archived'
-        ? statusWinner.completedAt || newerCompletedAt
-        : '';
-  const finalArchivedAt =
-    finalStatus === 'archived' ? statusWinner.archivedAt || finalStatusUpdatedAt : '';
-
-  const mergedLinksRaw = {};
-  const allTids = new Set([
-    ...Object.keys(diskTask.threadLinks || {}),
-    ...Object.keys(memTask.threadLinks || {}),
-  ]);
-  for (const tid of allTids) {
-    const dEntry = diskTask.threadLinks?.[tid];
-    const mEntry = memTask.threadLinks?.[tid];
-    if (!dEntry) {
-      mergedLinksRaw[tid] = { ...mEntry };
-    } else if (!mEntry) {
-      mergedLinksRaw[tid] = { ...dEntry };
-    } else {
-      const dTs = String(dEntry.updatedAt || '');
-      const mTs = String(mEntry.updatedAt || '');
-      if (dTs > mTs) {
-        mergedLinksRaw[tid] = { ...dEntry };
-      } else if (mTs > dTs) {
-        mergedLinksRaw[tid] = { ...mEntry };
-      } else {
-        mergedLinksRaw[tid] =
-          dEntry.state === 'unlinked' ? { ...dEntry } : mEntry.state === 'unlinked' ? { ...mEntry } : { ...mEntry };
-      }
-    }
-  }
-  const mergedLinks = pruneExpiredThreadLinks(mergedLinksRaw, nowMs);
-  const mergedThreadIds = rebuildOrderedThreadIds(
-    mergedLinks,
-    metaWinner.threadIds,
-    metaLoser.threadIds,
-  );
-
-  const scopeKey = metaWinner.workspaceKey || metaLoser.workspaceKey;
-  let coordinatorId = metaWinner.coordinatorId || metaLoser.coordinatorId || '';
-  if (finalStatus !== 'archived' && coordinators && scopeKey) {
-    const scopeCoord =
-      coordinators[scopeKey] ||
-      Object.values(coordinators).find((c) => c && isSameTaskScopeKey(c.key, scopeKey)) ||
-      null;
-    if (
-      scopeCoord?.conversationId &&
-      Array.isArray(scopeCoord.retiredCoordinatorIds) &&
-      scopeCoord.retiredCoordinatorIds.includes(coordinatorId)
-    ) {
-      coordinatorId = scopeCoord.conversationId;
-    }
-  }
-
-  const createdAt =
-    memTask.createdAt && diskTask.createdAt
-      ? memTask.createdAt <= diskTask.createdAt
-        ? memTask.createdAt
-        : diskTask.createdAt
-      : memTask.createdAt || diskTask.createdAt;
-  const maxUpdatedAt =
-    [memUpdated, diskUpdated, finalStatusUpdatedAt].sort().pop() || metaWinner.updatedAt;
-
-  return {
-    taskKey: metaWinner.taskKey,
-    id: metaWinner.localId || metaLoser.localId,
-    localId: metaWinner.localId || metaLoser.localId,
-    projectSeq: metaWinner.projectSeq || metaLoser.projectSeq,
-    workspaceKey: scopeKey,
-    projectId: metaWinner.projectId || metaLoser.projectId || '',
-    coordinatorId,
-    title: metaWinner.title || metaLoser.title,
-    status: finalStatus,
-    issueRef: metaWinner.issueRef,
-    summary: metaWinner.summary,
-    threadIds: mergedThreadIds,
-    threadLinks: mergedLinks,
-    createdAt,
-    updatedAt: maxUpdatedAt,
-    statusUpdatedAt: finalStatusUpdatedAt,
-    completedAt: finalCompletedAt,
-    archivedAt: finalArchivedAt,
-  };
-}
-
-/**
- * Merge memory and disk `tasks` maps with status monotonicity and `threadLinks` tombstone reconciliation.
- * @param {object} memMap
- * @param {object} diskMap
- * @param {{ nowMs?: number, coordinators?: object }} [opts]
- * @returns {object}
- */
-export function mergeTasksMaps(memMap, diskMap, { nowMs = Date.now(), coordinators = null } = {}) {
-  const out = {};
-  const m = memMap && typeof memMap === 'object' && !Array.isArray(memMap) ? memMap : {};
-  const d = diskMap && typeof diskMap === 'object' && !Array.isArray(diskMap) ? diskMap : {};
-  const allKeys = new Set([...Object.keys(d), ...Object.keys(m)]);
-  for (const tk of allKeys) {
-    const merged = mergeSingleTaskRecord(m[tk], d[tk], { nowMs, coordinators });
-    if (merged) out[tk] = merged;
-  }
-  return out;
-}
-
-/**
- * Monotonically reconcile `taskId` and `taskLinkUpdatedAt` on a thread record during `saveRegistry()`.
- * Prevents stale snapshots from resurrecting an old `taskId` over a newer `""` unlink state.
- * @param {object} memT
- * @param {object} diskT
- */
-export function mergeThreadTaskLinkFields(memT, diskT) {
-  if (!memT || !diskT) return;
-  const diskAt = String(diskT.taskLinkUpdatedAt || '');
-  const memAt = String(memT.taskLinkUpdatedAt || '');
-  const diskTaskId = String(diskT.taskId || '').trim();
-  const memTaskId = String(memT.taskId || '').trim();
-
-  if (diskAt > memAt) {
-    if (diskTaskId) {
-      memT.taskId = diskTaskId;
-    } else if ('taskId' in memT || 'taskId' in diskT) {
-      memT.taskId = '';
-    }
-    memT.taskLinkUpdatedAt = diskAt;
-  } else if (diskAt === memAt) {
-    if (!diskAt && !memTaskId && diskTaskId) {
-      memT.taskId = diskTaskId;
-    } else if (diskAt && memTaskId !== diskTaskId && !diskTaskId) {
-      memT.taskId = '';
-    }
-  }
-}
-
-/**
- * Bidirectionally converge `threads[*].taskId` and `tasks[*].threadLinks` / `threadIds` after merging
- * concurrent registry writes. Preserves the strict `1 Task : N Threads` unique ownership invariant.
- * @param {object} reg
- * @param {{ nowMs?: number }} [opts]
- */
-export function reconcileThreadTaskLinksInRegistry(reg, { nowMs = Date.now() } = {}) {
-  if (!reg || typeof reg !== 'object' || !reg.tasks || !reg.threads) return;
-  const tasks = reg.tasks;
-  const threads = reg.threads;
-
-  // Pass 1: if a thread's current task already holds a strictly newer unlink tombstone, honor it
-  for (const thread of Object.values(threads)) {
-    if (!thread || typeof thread !== 'object') continue;
-    const tid = String(thread.threadId || '').trim();
-    const ownerKey = String(thread.taskId || '').trim();
-    if (!tid || !ownerKey) continue;
-    const ownerTask = tasks[ownerKey];
-    if (!ownerTask || typeof ownerTask !== 'object') continue;
-    if (
-      thread.workspaceKey &&
-      ownerTask.workspaceKey &&
-      !isSameScopeKey(thread.workspaceKey, ownerTask.workspaceKey)
-    ) {
-      continue;
-    }
-    const ownerLink = ownerTask.threadLinks?.[tid];
-    const threadTs = String(thread.taskLinkUpdatedAt || '').trim();
-    if (ownerLink?.state === 'unlinked' && String(ownerLink.updatedAt || '') > threadTs) {
-      thread.taskId = '';
-      thread.taskLinkUpdatedAt = String(ownerLink.updatedAt || '');
-    }
-  }
-
-  // Pass 2: demote older `linked` entries in sibling same-scope tasks when `thread.taskId` has newer state
-  for (const thread of Object.values(threads)) {
-    if (!thread || typeof thread !== 'object') continue;
-    const tid = String(thread.threadId || '').trim();
-    if (!tid) continue;
-    const ownerKey = String(thread.taskId || '').trim();
-    const threadTs = String(thread.taskLinkUpdatedAt || '').trim();
-    if (!threadTs) continue;
-
-    for (const task of Object.values(tasks)) {
-      if (!task || typeof task !== 'object' || task.taskKey === ownerKey) continue;
-      if (
-        thread.workspaceKey &&
-        task.workspaceKey &&
-        !isSameScopeKey(thread.workspaceKey, task.workspaceKey)
-      ) {
-        continue;
-      }
-      const hasLinksObj =
-        task.threadLinks && typeof task.threadLinks === 'object' && !Array.isArray(task.threadLinks);
-      const linkEntry = hasLinksObj ? task.threadLinks[tid] : null;
-      const inThreadIds = Array.isArray(task.threadIds) && task.threadIds.includes(tid);
-      const isClaimedLinked = linkEntry ? linkEntry.state === 'linked' : inThreadIds;
-      if (!isClaimedLinked) continue;
-
-      const linkTs = String(linkEntry?.updatedAt || '').trim();
-      if (!linkTs || threadTs > linkTs) {
-        if (!hasLinksObj) task.threadLinks = {};
-        task.threadLinks[tid] = { state: 'unlinked', updatedAt: threadTs };
-        task.threadLinks = pruneExpiredThreadLinks(task.threadLinks, nowMs);
-        task.threadIds = rebuildOrderedThreadIds(task.threadLinks, task.threadIds);
-        if (!task.updatedAt || threadTs > String(task.updatedAt || '')) {
-          task.updatedAt = threadTs;
-        }
-      }
-    }
-  }
 }
 
 function computeScopeMaxExistingTaskSeq(reg, workspaceKey) {
@@ -895,7 +2170,7 @@ function collectTaskLinkedThreads(reg, task, threadOverlayById = null) {
     if (!cleanTid || seen.has(cleanTid)) return;
     if (links[cleanTid]?.state === 'unlinked') return;
     const rawT = threadOverlayById?.get(cleanTid) || reg?.threads?.[cleanTid] || null;
-    if (!rawT || typeof rawT !== 'object') return;
+    if (!rawT || typeof rawT !== 'object' || isTaskDossierRefreshThread(rawT)) return;
     if (rawT.workspaceKey && scopeKey && !isSameTaskScopeKey(rawT.workspaceKey, scopeKey)) return;
     const rawTaskId = String(rawT.taskId || '').trim();
     if ((rawTaskId && rawTaskId !== task.taskKey) || (!rawTaskId && rawT.taskLinkUpdatedAt)) return;
@@ -977,7 +2252,7 @@ function sortTaskSummaries(list) {
   });
 }
 
-function buildCompactTaskSummary(task, reg, { threadOverlayById = null, decorateThread = null, hasPendingCleanupWorktree = null, summaryMaxLen = TASK_COMPACT_SUMMARY_MAX_LEN } = {}) {
+export function buildCompactTaskSummary(task, reg, { threadOverlayById = null, decorateThread = null, hasPendingCleanupWorktree = null, summaryMaxLen = TASK_COMPACT_SUMMARY_MAX_LEN } = {}) {
   const localId = getTaskDisplayId(task);
   const rawLinked = collectTaskLinkedThreads(reg, task, threadOverlayById);
   const linked =
@@ -990,6 +2265,8 @@ function buildCompactTaskSummary(task, reg, { threadOverlayById = null, decorate
     summaryMaxLen > 0 && rawSummary.length > summaryMaxLen
       ? `${rawSummary.slice(0, Math.max(1, summaryMaxLen - 3))}...`
       : rawSummary;
+  const docs = normalizeTaskDocs(task.docs).map((d) => ({ ...d }));
+  const roadmapSummary = normalizeTaskRoadmapSummary(task.roadmapSummary);
 
   return {
     taskKey: task.taskKey,
@@ -1003,6 +2280,9 @@ function buildCompactTaskSummary(task, reg, { threadOverlayById = null, decorate
     status: normalizeTaskStatus(task.status, 'active'),
     issueRef: task.issueRef || '',
     summary: compactSummary,
+    briefPath: normalizeTaskBriefPath(task.briefPath),
+    docs,
+    roadmapSummary,
     threadIds: linked.map((th) => th.threadId),
     createdAt: task.createdAt || '',
     updatedAt: task.updatedAt || '',
@@ -1013,7 +2293,7 @@ function buildCompactTaskSummary(task, reg, { threadOverlayById = null, decorate
   };
 }
 
-function computeTasksDigest(tasks, archivedTasksCount = 0) {
+export function computeTasksDigest(tasks, archivedTasksCount = 0) {
   const list = Array.isArray(tasks) ? tasks : [];
   const archCount = Number(archivedTasksCount) || 0;
   if (list.length === 0 && archCount === 0) return '0:0:empty';
@@ -1022,6 +2302,11 @@ function computeTasksDigest(tasks, archivedTasksCount = 0) {
   hash.update(`arch:${archCount}\n`);
   for (const t of sorted) {
     const c = t.counts || {};
+    const docsSig = Array.isArray(t.docs)
+      ? t.docs.map((d) => `${d.id || ''}:${d.kind || ''}:${d.target || ''}:${d.label || ''}`).join('|')
+      : '';
+    const rm = t.roadmapSummary && typeof t.roadmapSummary === 'object' ? t.roadmapSummary : null;
+    const roadmapSig = rm ? `${rm.done || 0}/${rm.total || 0}:${rm.nextTodo || ''}:${rm.updatedAt || ''}` : '';
     hash.update(
       [
         t.taskKey || '',
@@ -1030,6 +2315,9 @@ function computeTasksDigest(tasks, archivedTasksCount = 0) {
         t.status || '',
         t.issueRef || '',
         t.summary || '',
+        t.briefPath || '',
+        docsSig,
+        roadmapSig,
         t.coordinatorId || '',
         t.updatedAt || '',
         t.statusUpdatedAt || '',
@@ -1073,7 +2361,8 @@ export function buildStateTasksPayload(reg, scopeKey, threadsOverride = null, op
       if (th?.threadId) threadOverlayById.set(th.threadId, th);
     }
   }
-  let archivedTasksCount = 0;
+  const precomputedArchived = Number.isInteger(reg?.__archivedTasksCount) ? reg.__archivedTasksCount : null;
+  let archivedTasksCount = precomputedArchived !== null ? precomputedArchived : 0;
   const activeSummaries = [];
   for (const rawTask of Object.values(reg.tasks)) {
     if (!rawTask || typeof rawTask !== 'object' || !isSameTaskScopeKey(rawTask.workspaceKey, normScope)) {
@@ -1081,7 +2370,9 @@ export function buildStateTasksPayload(reg, scopeKey, threadsOverride = null, op
     }
     const status = normalizeTaskStatus(rawTask.status, 'active');
     if (status === 'archived') {
-      archivedTasksCount += 1;
+      if (precomputedArchived === null) {
+        archivedTasksCount += 1;
+      }
       continue;
     }
     activeSummaries.push(
@@ -1247,6 +2538,29 @@ function parseThreadRefListInput(threadId, threadIds) {
 }
 
 /**
+ * Run an async worker across items with a bounded concurrency cap and ordered results.
+ * @template T, R
+ * @param {T[]} items
+ * @param {number} limit
+ * @param {(item: T, index: number) => Promise<R>} worker
+ * @returns {Promise<R[]>}
+ */
+export async function mapWithConcurrency(items, limit, worker) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const cap = Math.max(1, Math.min(Number(limit) || 1, items.length));
+  const results = new Array(items.length);
+  let cursor = 0;
+  const runners = Array.from({ length: cap }, async () => {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      results[idx] = await worker(items[idx], idx);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
+/**
  * Create a Coordinator task orchestration service wired to store persistence & scope primitives.
  * @param {object} deps
  * @returns {{ manageTasks: Function, listTasksForScope: Function, executeTaskAction: Function }}
@@ -1267,10 +2581,150 @@ export function createTaskService(deps) {
     assertValidConversationIdFormat,
     lookupCoordinatorForScope,
     inferScopeKeyFromRegistry,
+    archiveThread,
+    inspectThreadRunningState,
+    invokeAgentApiSend = null,
+    dispatchThread = null,
+    cancelThread = null,
+    finalizeTaskDossierRefreshThread = null,
+    probeTaskDossierRefreshThread = null,
+    extractSideThreadRawOutput = null,
+    isProcessAlive = null,
+    resolveAppLocale = () => 'en',
+    resolveFastKnownScopeSync = null,
+    useSqliteDirect = false,
   } = deps;
 
-  async function resolveTaskScope(params = {}, actionLabel = 'task operation', { reg = null } = {}) {
-    const activeReg = reg || loadRegistry({ bypassCache: true });
+  function makeDbAuthCtx(db = openStoreDb()) {
+    return {
+      __isDbScopeContext: true,
+      __db: db,
+      coordinators: {},
+      threads: {},
+      tasks: {},
+    };
+  }
+
+  function loadScopeTasksCtxFromDb(
+    db,
+    scopeKey,
+    { extraThreadIds = [], preloadedCoord = undefined } = {},
+  ) {
+    const coord =
+      preloadedCoord !== undefined ? preloadedCoord : queryCoordinatorByScope(db, scopeKey);
+    const scopeTasksList = queryTasksByScope(db, scopeKey, { includeArchived: true });
+    const activeThreads = queryActiveThreadsByScope(db, scopeKey, { includeTaskPrompt: false });
+    const archivedLinked = queryArchivedLinkedThreadsForActiveTasks(db, scopeKey);
+    const threadsMap = {};
+    for (const th of activeThreads) {
+      if (th?.threadId) threadsMap[th.threadId] = th;
+    }
+    for (const th of archivedLinked) {
+      if (th?.threadId && !threadsMap[th.threadId]) threadsMap[th.threadId] = th;
+    }
+    const wantedIds = new Set(extraThreadIds.filter(Boolean));
+    for (const tk of scopeTasksList) {
+      for (const tid of Array.isArray(tk?.threadIds) ? tk.threadIds : []) {
+        if (tid && !threadsMap[tid]) wantedIds.add(tid);
+      }
+    }
+    const missingIds = [...wantedIds].filter((tid) => tid && !threadsMap[tid]);
+    if (missingIds.length > 0) {
+      const batched = queryThreadsByIds(db, missingIds, { includeTaskPrompt: false });
+      for (const th of batched) {
+        if (th?.threadId) threadsMap[th.threadId] = th;
+      }
+    }
+    const tasksMap = {};
+    for (const tk of scopeTasksList) {
+      if (tk?.taskKey) tasksMap[tk.taskKey] = tk;
+    }
+    return {
+      __isDbScopeContext: true,
+      __db: db,
+      coordinators: coord ? { [coord.key]: coord } : {},
+      tasks: tasksMap,
+      threads: threadsMap,
+    };
+  }
+
+  function resolveScopedTaskInDb(db, scopeKey, taskIdRef, { expectedProjectId = '' } = {}) {
+    const rawRef = String(taskIdRef || '').trim();
+    const normScope = normalizeTaskScopeKey(scopeKey);
+    if (!normScope) {
+      throw new Error(`Unable to resolve project scope for task "${rawRef || '(empty)'}" (fail-closed).`);
+    }
+    if (!rawRef) {
+      throw new Error('`taskId` is required.');
+    }
+    const matched = queryTaskByRefInScope(db, normScope, rawRef);
+    if (!matched) {
+      const globalHit = queryTasksByKeys(db, [rawRef])[rawRef] || null;
+      if (globalHit && globalHit.workspaceKey && !isSameTaskScopeKey(globalHit.workspaceKey, normScope)) {
+        throw new Error(
+          `Cross-project access denied: task "${getTaskDisplayId(globalHit) || rawRef}" belongs to a different project scope than "${normScope}".`,
+        );
+      }
+      throw new Error(`Task not found in project scope "${normScope}": ${rawRef}`);
+    }
+    const cleanExpectedProj =
+      expectedProjectId && expectedProjectId !== 'outside-of-project'
+        ? String(expectedProjectId).trim()
+        : '';
+    const taskProj =
+      matched.projectId && matched.projectId !== 'outside-of-project'
+        ? String(matched.projectId).trim()
+        : '';
+    if (cleanExpectedProj && taskProj && taskProj !== cleanExpectedProj) {
+      throw new Error(
+        `Cross-project access denied: task "${getTaskDisplayId(matched) || matched.taskKey}" belongs to a different project than "${cleanExpectedProj}".`,
+      );
+    }
+    return matched;
+  }
+
+  function buildSingleTaskFormatCtxFromDb(
+    db,
+    task,
+    extraThreads = [],
+    { preloadedCoord = undefined } = {},
+  ) {
+    const threadsMap = {};
+    for (const th of extraThreads) {
+      if (th?.threadId) threadsMap[th.threadId] = th;
+    }
+    const missingIds = (Array.isArray(task?.threadIds) ? task.threadIds : []).filter(
+      (tid) => tid && !threadsMap[tid],
+    );
+    if (missingIds.length > 0) {
+      const batched = queryThreadsByIds(db, missingIds, { includeTaskPrompt: false });
+      for (const th of batched) {
+        if (th?.threadId) threadsMap[th.threadId] = th;
+      }
+    }
+    const coord =
+      preloadedCoord !== undefined
+        ? preloadedCoord
+        : task?.workspaceKey
+          ? queryCoordinatorByScope(db, task.workspaceKey)
+          : null;
+    return {
+      __isDbScopeContext: true,
+      __db: db,
+      coordinators: coord ? { [coord.key]: coord } : {},
+      tasks: task?.taskKey ? { [task.taskKey]: task } : {},
+      threads: threadsMap,
+    };
+  }
+
+  async function resolveTaskScope(
+    params = {},
+    actionLabel = 'task operation',
+    { reg = null, preferFastScope = false } = {},
+  ) {
+    const activeReg = reg || (useSqliteDirect ? makeDbAuthCtx() : loadRegistry({ bypassCache: true }));
+    const isDbCtx = Boolean(activeReg?.__isDbScopeContext);
+    const db = isDbCtx ? activeReg.__db || openStoreDb() : null;
     const { rawWsPath, rawWsKey, rawCoordId, rawConvId, rawProjId } =
       parseAndValidateRawScopeInputs(params, actionLabel);
 
@@ -1289,10 +2743,37 @@ export function createTaskService(deps) {
       conversationId: rawConvId,
     });
 
+    const coordByConvCache = new Map();
+    const threadByConvCache = new Map();
+    const lookupCoordByConvCached = (cid) => {
+      if (!cid || !isDbCtx) return null;
+      if (!coordByConvCache.has(cid)) {
+        coordByConvCache.set(cid, queryCoordinatorByConversationId(db, cid) || null);
+      }
+      return coordByConvCache.get(cid);
+    };
+    const lookupThreadByConvCached = (cid) => {
+      if (!cid || !isDbCtx) return null;
+      if (!threadByConvCache.has(cid)) {
+        threadByConvCache.set(cid, queryThreadByConversationId(db, cid, { includeTaskPrompt: false }) || null);
+      }
+      return threadByConvCache.get(cid);
+    };
+
     const isKnownCoordConv = (cid) =>
-      Boolean(cid && Object.values(activeReg.coordinators || {}).some((c) => c?.conversationId === cid));
+      Boolean(
+        cid &&
+          (isDbCtx
+            ? lookupCoordByConvCached(cid)
+            : Object.values(activeReg.coordinators || {}).some((c) => c?.conversationId === cid)),
+      );
     const isKnownWorkerConv = (cid) =>
-      Boolean(cid && Object.values(activeReg.threads || {}).some((t) => t?.conversationId === cid));
+      Boolean(
+        cid &&
+          (isDbCtx
+            ? lookupThreadByConvCached(cid)
+            : Object.values(activeReg.threads || {}).some((t) => t?.conversationId === cid)),
+      );
 
     if (rawCoordId && isKnownWorkerConv(rawCoordId) && !isKnownCoordConv(rawCoordId)) {
       throw new Error(
@@ -1313,16 +2794,37 @@ export function createTaskService(deps) {
       }
     }
 
-    let resolvedScope =
-      rawWsPath || rawCoordId || rawConvId || rawProjId
-        ? await resolveProjectScope({
-            workspacePath: rawWsPath,
-            conversationId: rawConvId || rawCoordId,
-            coordinatorId: rawCoordId,
-            projectId: rawProjId,
-            reg: activeReg,
-          })
-        : { scopeKey: '', scopeKind: '', baseDir: '', projectId: '' };
+    let resolvedScope = null;
+    if (
+      preferFastScope &&
+      typeof resolveFastKnownScopeSync === 'function' &&
+      (rawWsPath || rawWsKey || rawCoordId || rawConvId || rawProjId)
+    ) {
+      try {
+        resolvedScope = resolveFastKnownScopeSync({
+          workspacePath: rawWsPath,
+          workspaceKey: normRawWsKey || rawWsKey,
+          conversationId: rawConvId || rawCoordId,
+          coordinatorId: rawCoordId,
+          projectId: rawProjId,
+          reg: activeReg,
+        });
+      } catch {
+        resolvedScope = null;
+      }
+    }
+    if (!resolvedScope) {
+      resolvedScope =
+        rawWsPath || rawCoordId || rawConvId || rawProjId
+          ? await resolveProjectScope({
+              workspacePath: rawWsPath,
+              conversationId: rawConvId || rawCoordId,
+              coordinatorId: rawCoordId,
+              projectId: rawProjId,
+              reg: activeReg,
+            })
+          : { scopeKey: '', scopeKind: '', baseDir: '', projectId: '' };
+    }
 
     if (!resolvedScope.scopeKey && normRawWsKey) {
       const matchedCoord = lookupCoordinatorForScope(activeReg, { scopeKey: normRawWsKey });
@@ -1334,9 +2836,11 @@ export function createTaskService(deps) {
           reg: activeReg,
         });
       } else {
-        const hasKnownScopeData =
-          Object.values(activeReg.threads || {}).some((t) => t && isSameTaskScopeKey(t.workspaceKey, normRawWsKey)) ||
-          Object.values(activeReg.tasks || {}).some((tk) => tk && isSameTaskScopeKey(tk.workspaceKey, normRawWsKey));
+        const hasKnownScopeData = isDbCtx
+          ? hasAnyThreadOrDecisionInScope(db, normRawWsKey) ||
+            queryTasksByScope(db, normRawWsKey, { includeArchived: true }).length > 0
+          : Object.values(activeReg.threads || {}).some((t) => t && isSameTaskScopeKey(t.workspaceKey, normRawWsKey)) ||
+            Object.values(activeReg.tasks || {}).some((tk) => tk && isSameTaskScopeKey(tk.workspaceKey, normRawWsKey));
         if (
           normRawWsKey.startsWith('project:') ||
           (isFilesystemPathKey(normRawWsKey) && parseStrictWorkspaceInput(normRawWsKey)) ||
@@ -1358,17 +2862,17 @@ export function createTaskService(deps) {
     }
 
     for (const cid of [rawCoordId, rawConvId].filter(Boolean)) {
-      const coordMatch = Object.values(activeReg.coordinators || {}).find(
-        (c) => c && c.conversationId === cid,
-      );
+      const coordMatch = isDbCtx
+        ? lookupCoordByConvCached(cid)?.coordinator || null
+        : Object.values(activeReg.coordinators || {}).find((c) => c && c.conversationId === cid);
       if (coordMatch?.key && !isSameTaskScopeKey(coordMatch.key, effectiveScopeKey)) {
         throw new Error(
           `Cross-project access denied: coordinator "${cid}" belongs to a different project scope than "${effectiveScopeKey}".`,
         );
       }
-      const threadMatch = Object.values(activeReg.threads || {}).find(
-        (t) => t && t.conversationId === cid,
-      );
+      const threadMatch = isDbCtx
+        ? lookupThreadByConvCached(cid)
+        : Object.values(activeReg.threads || {}).find((t) => t && t.conversationId === cid);
       if (threadMatch?.workspaceKey && !isSameTaskScopeKey(threadMatch.workspaceKey, effectiveScopeKey)) {
         throw new Error(
           `Cross-project access denied: conversation "${cid}" belongs to a different project scope than "${effectiveScopeKey}".`,
@@ -1377,32 +2881,38 @@ export function createTaskService(deps) {
     }
 
     if (rawProjId) {
-      const projCoord = Object.values(activeReg.coordinators || {}).find(
-        (c) => c && c.projectId === rawProjId && c.key,
-      );
+      const projCoord = isDbCtx
+        ? queryCoordinatorByProjectId(db, rawProjId)?.coordinator || null
+        : Object.values(activeReg.coordinators || {}).find(
+            (c) => c && c.projectId === rawProjId && c.key,
+          );
       if (projCoord?.key && !isSameTaskScopeKey(projCoord.key, effectiveScopeKey)) {
         throw new Error(
           `Cross-project access denied: project "${rawProjId}" belongs to a different scope than "${effectiveScopeKey}".`,
         );
       }
       if (!projCoord) {
-        const foreignThread = Object.values(activeReg.threads || {}).find(
-          (t) =>
-            t &&
-            t.projectId === rawProjId &&
-            t.workspaceKey &&
-            !isSameTaskScopeKey(t.workspaceKey, effectiveScopeKey),
-        );
-        const foreignTask = !foreignThread
-          ? Object.values(activeReg.tasks || {}).find(
-              (tk) =>
-                tk &&
-                tk.projectId === rawProjId &&
-                tk.workspaceKey &&
-                !isSameTaskScopeKey(tk.workspaceKey, effectiveScopeKey),
+        const hasForeignScope = isDbCtx
+          ? queryDistinctScopesByProjectIdInDb(db, rawProjId).some(
+              (wk) => wk && !isSameTaskScopeKey(wk, effectiveScopeKey),
             )
-          : null;
-        if (foreignThread || foreignTask) {
+          : Boolean(
+              Object.values(activeReg.threads || {}).find(
+                (t) =>
+                  t &&
+                  t.projectId === rawProjId &&
+                  t.workspaceKey &&
+                  !isSameTaskScopeKey(t.workspaceKey, effectiveScopeKey),
+              ) ||
+                Object.values(activeReg.tasks || {}).find(
+                  (tk) =>
+                    tk &&
+                    tk.projectId === rawProjId &&
+                    tk.workspaceKey &&
+                    !isSameTaskScopeKey(tk.workspaceKey, effectiveScopeKey),
+                ),
+            );
+        if (hasForeignScope) {
           throw new Error(
             `Cross-project access denied: project "${rawProjId}" belongs to a different scope than "${effectiveScopeKey}".`,
           );
@@ -1461,6 +2971,7 @@ export function createTaskService(deps) {
       scopeKey: effectiveScopeKey,
       projectId: effectiveProjectId,
       coordinatorId: effectiveCoordinatorId,
+      scopeCoord: scopeCoord || null,
       workspacePath: rawWsPath || resolvedScope.baseDir || '',
       rawWsKey,
       rawCoordId,
@@ -1533,6 +3044,96 @@ export function createTaskService(deps) {
       throw new Error(`Invalid initial task status "${status}". Expected "active" or "blocked".`);
     }
 
+    if (useSqliteDirect) {
+      const db = openStoreDb();
+      return runInWriteTransaction(db, (txDb) => {
+        assertNotRetiredCoordinator(makeDbAuthCtx(txDb), {
+          coordinatorId: scopeCtx.rawCoordId || scopeCtx.coordinatorId,
+          conversationId: scopeCtx.rawConvId,
+        });
+        const verifiedThreads = [];
+        const prevTaskKeys = new Set();
+        for (const tid of resolvedThreadIds) {
+          const freshT = queryThreadById(txDb, tid, { includeTaskPrompt: false });
+          if (!freshT || !isSameTaskScopeKey(freshT.workspaceKey, scopeCtx.scopeKey)) {
+            throw new Error(`Thread "${tid}" is unavailable in scope "${scopeCtx.scopeKey}".`);
+          }
+          if (isTaskDossierRefreshThread(freshT)) {
+            throw buildDossierError(
+              `Thread "${getThreadDisplayId(freshT) || freshT.threadId}" is an internal background task dossier refresh session and cannot be linked to a task.`,
+              { code: 'invalid_request', statusCode: 400 },
+            );
+          }
+          verifiedThreads.push(freshT);
+          if (freshT.taskId) prevTaskKeys.add(freshT.taskId);
+        }
+        const prevTasksMap = prevTaskKeys.size > 0 ? queryTasksByKeys(txDb, [...prevTaskKeys]) : {};
+        let monotoneNow = new Date().toISOString();
+        for (const freshT of verifiedThreads) {
+          monotoneNow = nextIsoAfter(freshT.taskLinkUpdatedAt, monotoneNow);
+        }
+        for (const prevTask of Object.values(prevTasksMap)) {
+          monotoneNow = nextIsoAfter(prevTask?.updatedAt, monotoneNow);
+        }
+        const created = allocateAndCreateTaskWithLinksInDb(txDb, {
+          scopeKey: scopeCtx.scopeKey,
+          nowIso: monotoneNow,
+          threadIdsToLink: resolvedThreadIds,
+          taskBuilderFn: ({ projectSeq, localId, existingTaskKeys }) => {
+            const keyCtx = {
+              tasks: Object.fromEntries([...existingTaskKeys].map((k) => [k, true])),
+            };
+            const taskKey = allocateInternalTaskKeyInReg(keyCtx, scopeCtx.scopeKey, localId, projectSeq);
+            return {
+              taskKey,
+              id: localId,
+              localId,
+              projectSeq,
+              workspaceKey: scopeCtx.scopeKey,
+              projectId: scopeCtx.projectId || '',
+              coordinatorId: scopeCtx.coordinatorId || '',
+              title: cleanTitle,
+              status: rawStatus,
+              issueRef: cleanIssueRef,
+              summary: cleanSummary,
+              threadIds: [],
+              threadLinks: {},
+              createdAt: monotoneNow,
+              updatedAt: monotoneNow,
+              statusUpdatedAt: monotoneNow,
+              completedAt: '',
+              archivedAt: '',
+              briefPath: '',
+              docs: [],
+              roadmapSummary: null,
+            };
+          },
+        });
+        const reassigned = [];
+        for (const freshT of verifiedThreads) {
+          const prevTaskId = String(freshT.taskId || '').trim();
+          if (prevTaskId && prevTaskId !== created.task.taskKey) {
+            const prevTask = prevTasksMap[prevTaskId] || null;
+            reassigned.push({
+              threadId: freshT.threadId,
+              localId: getThreadDisplayId(freshT),
+              previousTaskId: prevTaskId,
+              previousTaskLocalId: prevTask ? getTaskDisplayId(prevTask) : '',
+            });
+          }
+        }
+        const refreshedThreads = resolvedThreadIds
+          .map((tid) => queryThreadById(txDb, tid, { includeTaskPrompt: false }))
+          .filter(Boolean);
+        const fmtCtx = buildSingleTaskFormatCtxFromDb(txDb, created.task, refreshedThreads);
+        return {
+          task: formatFullTaskResult(created.task, fmtCtx),
+          linkedThreadIds: [...(created.task.threadIds || [])],
+          reassigned,
+        };
+      });
+    }
+
     return mutateRegistry((freshReg) => {
       assertNotRetiredCoordinator(freshReg, {
         coordinatorId: scopeCtx.rawCoordId || scopeCtx.coordinatorId,
@@ -1544,6 +3145,12 @@ export function createTaskService(deps) {
         const freshT = freshReg.threads?.[tid];
         if (!freshT || !isSameTaskScopeKey(freshT.workspaceKey, scopeCtx.scopeKey)) {
           throw new Error(`Thread "${tid}" is unavailable in scope "${scopeCtx.scopeKey}".`);
+        }
+        if (isTaskDossierRefreshThread(freshT)) {
+          throw buildDossierError(
+            `Thread "${getThreadDisplayId(freshT) || freshT.threadId}" is an internal background task dossier refresh session and cannot be linked to a task.`,
+            { code: 'invalid_request', statusCode: 400 },
+          );
         }
         verifiedThreads.push(freshT);
       }
@@ -1638,11 +3245,129 @@ export function createTaskService(deps) {
       nextStatus = normalized;
     }
 
+    if (useSqliteDirect) {
+      const db = openStoreDb();
+      return runInWriteTransaction(db, (txDb) => {
+        const authCtx = makeDbAuthCtx(txDb);
+        assertNotRetiredCoordinator(authCtx, {
+          coordinatorId: scopeCtx.rawCoordId || scopeCtx.coordinatorId,
+          conversationId: scopeCtx.rawConvId,
+        });
+        if (scopeCtx.rawCoordId && typeof lookupCoordinatorForScope === 'function') {
+          const coordRecord = lookupCoordinatorForScope(authCtx, {
+            scopeKey: scopeCtx.scopeKey,
+            workspacePath: scopeCtx.workspacePath || '',
+            projectId: scopeCtx.rawProjId || scopeCtx.projectId || '',
+          });
+          const registeredCoordId = String(coordRecord?.conversationId || '').trim();
+          if (
+            !coordRecord ||
+            !registeredCoordId ||
+            (coordRecord.key && !isSameTaskScopeKey(coordRecord.key, scopeCtx.scopeKey))
+          ) {
+            throw new Error(
+              'No active Coordinator conversation found for this project scope. Bind a Coordinator first.',
+            );
+          }
+          if (scopeCtx.rawCoordId !== registeredCoordId) {
+            throw new Error(
+              `Target coordinator "${scopeCtx.rawCoordId}" does not match the active Coordinator for this project scope.`,
+            );
+          }
+          if (queryThreadByConversationId(txDb, registeredCoordId, { includeTaskPrompt: false })) {
+            throw new Error(
+              `Conversation "${registeredCoordId}" is a worker thread session and cannot authorize task update (fail-closed).`,
+            );
+          }
+        }
+        const existing = resolveScopedTaskInDb(txDb, scopeCtx.scopeKey, cleanTaskId, {
+          expectedProjectId: scopeCtx.rawProjId || scopeCtx.projectId,
+        });
+
+        const now = new Date().toISOString();
+        const prevStatus = normalizeTaskStatus(existing.status, 'active');
+        let updatedAt = nextIsoAfter(existing.updatedAt, now);
+
+        if (hasTitle) existing.title = nextTitle;
+        if (hasSummary) existing.summary = nextSummary;
+        if (hasIssueRef) existing.issueRef = nextIssueRef;
+        if (hasStatus) {
+          const statusTs = nextIsoAfter(existing.statusUpdatedAt, updatedAt);
+          existing.status = nextStatus;
+          existing.statusUpdatedAt = statusTs;
+          updatedAt = nextIsoAfter(updatedAt, statusTs);
+          if (nextStatus === 'completed') {
+            existing.completedAt = statusTs;
+            existing.archivedAt = '';
+          } else if (nextStatus === 'archived') {
+            if (!existing.completedAt && prevStatus === 'completed') {
+              existing.completedAt = existing.statusUpdatedAt;
+            }
+            existing.archivedAt = statusTs;
+          } else {
+            existing.completedAt = '';
+            existing.archivedAt = '';
+          }
+        }
+        existing.updatedAt = updatedAt;
+        const savedTask = upsertTaskInDb(txDb, existing.taskKey, existing, { syncLinks: false }) || existing;
+        const scopeActiveThreads = queryActiveThreadsByScope(txDb, scopeCtx.scopeKey, {
+          includeTaskPrompt: false,
+        });
+        const fmtCtx = buildSingleTaskFormatCtxFromDb(txDb, savedTask, scopeActiveThreads);
+        const remainingActiveThreads =
+          nextStatus === 'completed' || nextStatus === 'archived'
+            ? buildRemainingActiveThreadsSummary(fmtCtx, savedTask, {
+                decorateThread: decorateThreadRecord,
+                getThreadDisplayId,
+              })
+            : undefined;
+
+        return {
+          previousStatus: prevStatus,
+          task: formatFullTaskResult(savedTask, fmtCtx),
+          ...(remainingActiveThreads !== undefined
+            ? {
+                remainingActiveThreads,
+                remainingActiveCount: remainingActiveThreads.length,
+              }
+            : {}),
+        };
+      });
+    }
+
     return mutateRegistry((freshReg) => {
       assertNotRetiredCoordinator(freshReg, {
         coordinatorId: scopeCtx.rawCoordId || scopeCtx.coordinatorId,
         conversationId: scopeCtx.rawConvId,
       });
+      if (scopeCtx.rawCoordId && typeof lookupCoordinatorForScope === 'function') {
+        const coordRecord = lookupCoordinatorForScope(freshReg, {
+          scopeKey: scopeCtx.scopeKey,
+          workspacePath: scopeCtx.workspacePath || '',
+          projectId: scopeCtx.rawProjId || scopeCtx.projectId || '',
+        });
+        const registeredCoordId = String(coordRecord?.conversationId || '').trim();
+        if (
+          !coordRecord ||
+          !registeredCoordId ||
+          (coordRecord.key && !isSameTaskScopeKey(coordRecord.key, scopeCtx.scopeKey))
+        ) {
+          throw new Error(
+            'No active Coordinator conversation found for this project scope. Bind a Coordinator first.',
+          );
+        }
+        if (scopeCtx.rawCoordId !== registeredCoordId) {
+          throw new Error(
+            `Target coordinator "${scopeCtx.rawCoordId}" does not match the active Coordinator for this project scope.`,
+          );
+        }
+        if (Object.values(freshReg.threads || {}).some((t) => t?.conversationId === registeredCoordId)) {
+          throw new Error(
+            `Conversation "${registeredCoordId}" is a worker thread session and cannot authorize task update (fail-closed).`,
+          );
+        }
+      }
       const existing = resolveScopedTaskTarget(freshReg, scopeCtx.scopeKey, cleanTaskId, {
         expectedProjectId: scopeCtx.rawProjId || scopeCtx.projectId,
       });
@@ -1695,6 +3420,210 @@ export function createTaskService(deps) {
     });
   }
 
+  function resolveTaskThreadDisplayId(threadRec, reg, fallbackId = '') {
+    const dec = typeof decorateThreadRecord === 'function' ? decorateThreadRecord(threadRec, reg) : threadRec;
+    return (
+      (typeof getThreadDisplayId === 'function' ? getThreadDisplayId(dec) : dec?.localId) ||
+      fallbackId ||
+      threadRec?.threadId
+    );
+  }
+
+  function isThreadLinkedActiveInScope(reg, taskKey, scopeKey, th) {
+    if (!th || th.archived) return false;
+    if (!isSameTaskScopeKey(th.workspaceKey, scopeKey)) return false;
+    const thrTaskId = String(th.taskId || '').trim();
+    if (thrTaskId && thrTaskId !== taskKey) return false;
+    const taskRec = reg?.tasks?.[taskKey] || null;
+    if (
+      taskRec &&
+      (taskRec.threadLinks?.[th.threadId]?.state === 'unlinked' ||
+        (!thrTaskId && th.taskLinkUpdatedAt))
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  async function archiveTaskWithThreads({ scopeCtx, taskId, summary, reg }) {
+    const cleanTaskId = String(taskId || '').trim();
+    if (!cleanTaskId) {
+      throw new Error('`taskId` is required.');
+    }
+    if (typeof archiveThread !== 'function') {
+      throw new Error('Thread archival dependency is unavailable.');
+    }
+
+    const db = useSqliteDirect ? openStoreDb() : null;
+    const baseReg = useSqliteDirect
+      ? loadScopeTasksCtxFromDb(db, scopeCtx.scopeKey)
+      : reg || loadRegistry({ bypassCache: true });
+    assertNotRetiredCoordinator(baseReg, {
+      coordinatorId: scopeCtx.rawCoordId || scopeCtx.coordinatorId,
+      conversationId: scopeCtx.rawConvId,
+    });
+    const existingTask = resolveScopedTaskTarget(baseReg, scopeCtx.scopeKey, cleanTaskId, {
+      expectedProjectId: scopeCtx.rawProjId || scopeCtx.projectId,
+    });
+
+    const candidateThreads = collectTaskLinkedThreads(baseReg, existingTask).filter(
+      (th) => th && !th.archived,
+    );
+
+    const archivedThreadIds = [];
+    const skippedRunningThreadIds = [];
+    const failedThreads = [];
+    let worktreeRemovedCount = 0;
+    let worktreePreservedCount = 0;
+
+    const latestProbeReg = useSqliteDirect
+      ? loadScopeTasksCtxFromDb(db, scopeCtx.scopeKey, {
+          extraThreadIds: candidateThreads.map((c) => c.threadId),
+        })
+      : loadRegistry({ bypassCache: true });
+    const activeCandidates = [];
+    for (const cand of candidateThreads) {
+      const latestT = useSqliteDirect
+        ? queryThreadById(db, cand.threadId, { includeTaskPrompt: false })
+        : latestProbeReg.threads?.[cand.threadId] || null;
+      if (!isThreadLinkedActiveInScope(latestProbeReg, existingTask.taskKey, scopeCtx.scopeKey, latestT)) {
+        continue;
+      }
+      const fallbackDisplayId = resolveTaskThreadDisplayId(cand, baseReg, cand.threadId);
+      const displayId = resolveTaskThreadDisplayId(latestT, latestProbeReg, fallbackDisplayId);
+      activeCandidates.push({ cand, thread: latestT, displayId });
+    }
+
+    // Bounded-concurrency live state probing; isolate single-thread probe errors so one failure never blocks siblings.
+    const inspectedCandidates = await mapWithConcurrency(activeCandidates, 6, async (item) => {
+      try {
+        let liveState;
+        if (typeof inspectThreadRunningState === 'function') {
+          liveState = await inspectThreadRunningState(item.thread, { reg: latestProbeReg });
+        } else {
+          const isRunning =
+            item.thread.runState === 'RUN_STATE_RUNNING' ||
+            item.thread.bucket === 'working' ||
+            Boolean(item.thread.hasPendingBgTask);
+          liveState = {
+            exists: true,
+            archived: Boolean(item.thread.archived),
+            running: isRunning,
+            thread: item.thread,
+          };
+        }
+        return { ...item, liveState, probeErr: null };
+      } catch (err) {
+        return { ...item, liveState: null, probeErr: err };
+      }
+    });
+
+    for (const entry of inspectedCandidates) {
+      if (entry.probeErr) {
+        failedThreads.push({
+          threadId: entry.displayId,
+          error: entry.probeErr?.message || String(entry.probeErr || 'Failed to inspect thread state'),
+        });
+        continue;
+      }
+      const { liveState } = entry;
+      if (liveState?.probeError) {
+        failedThreads.push({
+          threadId: entry.displayId,
+          error: String(liveState.probeError),
+        });
+        continue;
+      }
+      if (!liveState?.exists || liveState.archived) {
+        continue;
+      }
+      if (liveState.running) {
+        skippedRunningThreadIds.push(entry.displayId);
+        continue;
+      }
+
+      const freshReg = useSqliteDirect
+        ? (() => {
+            const ft = queryTasksByKeys(db, [existingTask.taskKey])[existingTask.taskKey] || null;
+            const thr = queryThreadById(db, entry.thread.threadId, { includeTaskPrompt: false });
+            const coord = queryCoordinatorByScope(db, scopeCtx.scopeKey);
+            return {
+              __isDbScopeContext: true,
+              __db: db,
+              coordinators: coord ? { [coord.key]: coord } : {},
+              tasks: ft ? { [ft.taskKey]: ft } : {},
+              threads: thr ? { [thr.threadId]: thr } : {},
+            };
+          })()
+        : loadRegistry({ bypassCache: true });
+      const freshT = freshReg.threads?.[entry.thread.threadId] || null;
+      if (!isThreadLinkedActiveInScope(freshReg, existingTask.taskKey, scopeCtx.scopeKey, freshT)) {
+        continue;
+      }
+      const displayId = resolveTaskThreadDisplayId(freshT, freshReg, entry.displayId);
+      if (
+        freshT.runState === 'RUN_STATE_RUNNING' ||
+        freshT.bucket === 'working' ||
+        Boolean(freshT.hasPendingBgTask)
+      ) {
+        skippedRunningThreadIds.push(displayId);
+        continue;
+      }
+
+      const targetThread = liveState.thread || freshT;
+      const hadWorktree = Boolean(String(targetThread.worktreePath || '').trim());
+      try {
+        const archRes = await archiveThread(targetThread.threadId, {
+          removeWorktree: true,
+          deleteBranch: true,
+          forceWorktree: false,
+          workspacePath: scopeCtx.workspacePath,
+          workspaceKey: scopeCtx.scopeKey,
+          coordinatorId: scopeCtx.rawCoordId || scopeCtx.coordinatorId,
+          conversationId: scopeCtx.rawConvId,
+          projectId: scopeCtx.rawProjId || scopeCtx.projectId,
+          requireScope: true,
+        });
+        const archDisplayId =
+          archRes?.localId ||
+          (archRes?.thread && typeof getThreadDisplayId === 'function'
+            ? getThreadDisplayId(archRes.thread)
+            : '') ||
+          displayId;
+        archivedThreadIds.push(archDisplayId);
+        if (archRes?.worktreeRemoved) {
+          worktreeRemovedCount += 1;
+        } else if (hadWorktree && !archRes?.pruned) {
+          worktreePreservedCount += 1;
+        }
+      } catch (err) {
+        failedThreads.push({
+          threadId: displayId,
+          error: err?.message || String(err || 'Failed to archive thread'),
+        });
+      }
+    }
+
+    const taskArchiveRes = mutateUpdateTask({
+      scopeCtx,
+      taskId: existingTask.taskKey,
+      ...(summary !== undefined ? { summary } : {}),
+      status: 'archived',
+    });
+
+    return {
+      ...taskArchiveRes,
+      archiveThreads: true,
+      threadArchiveSummary: {
+        archivedThreadIds,
+        skippedRunningThreadIds,
+        failedThreads,
+        worktreeRemovedCount,
+        worktreePreservedCount,
+      },
+    };
+  }
+
   function mutateLinkThreads({ scopeCtx, taskId, resolvedThreadIds, forceReassign = true }) {
     const cleanTaskId = String(taskId || '').trim();
     if (!cleanTaskId) {
@@ -1703,6 +3632,93 @@ export function createTaskService(deps) {
     if (!resolvedThreadIds.length) {
       throw new Error('`threadId` or non-empty `threadIds` is required.');
     }
+    if (useSqliteDirect) {
+      const db = openStoreDb();
+      return runInWriteTransaction(db, (txDb) => {
+        assertNotRetiredCoordinator(makeDbAuthCtx(txDb), {
+          coordinatorId: scopeCtx.rawCoordId || scopeCtx.coordinatorId,
+          conversationId: scopeCtx.rawConvId,
+        });
+        const targetTask = resolveScopedTaskInDb(txDb, scopeCtx.scopeKey, cleanTaskId, {
+          expectedProjectId: scopeCtx.rawProjId || scopeCtx.projectId,
+        });
+        const verifiedThreads = [];
+        const prevTaskKeys = new Set();
+        for (const tid of resolvedThreadIds) {
+          const freshT = queryThreadById(txDb, tid, { includeTaskPrompt: false });
+          if (!freshT || !isSameTaskScopeKey(freshT.workspaceKey, scopeCtx.scopeKey)) {
+            throw new Error(`Thread "${tid}" is unavailable in scope "${scopeCtx.scopeKey}".`);
+          }
+          if (isTaskDossierRefreshThread(freshT)) {
+            throw buildDossierError(
+              `Thread "${getThreadDisplayId(freshT) || freshT.threadId}" is an internal background task dossier refresh session and cannot be linked to a task.`,
+              { code: 'invalid_request', statusCode: 400 },
+            );
+          }
+          const curTaskKey = String(freshT.taskId || '').trim();
+          if (curTaskKey && curTaskKey !== targetTask.taskKey) {
+            const existingPrev = queryTasksByKeys(txDb, [curTaskKey])[curTaskKey] || null;
+            if (!forceReassign && existingPrev) {
+              throw new Error(
+                `Thread "${getThreadDisplayId(freshT) || freshT.threadId}" is already linked to task "${getTaskDisplayId(existingPrev)}".`,
+              );
+            }
+            if (existingPrev) prevTaskKeys.add(curTaskKey);
+          }
+          verifiedThreads.push(freshT);
+        }
+
+        const prevTasksMap = prevTaskKeys.size > 0 ? queryTasksByKeys(txDb, [...prevTaskKeys]) : {};
+        let monotoneNow = nextIsoAfter(targetTask.updatedAt, new Date().toISOString());
+        for (const freshT of verifiedThreads) {
+          monotoneNow = nextIsoAfter(freshT.taskLinkUpdatedAt, monotoneNow);
+          monotoneNow = nextIsoAfter(targetTask.threadLinks?.[freshT.threadId]?.updatedAt, monotoneNow);
+        }
+        for (const pt of Object.values(prevTasksMap)) {
+          monotoneNow = nextIsoAfter(pt?.updatedAt, monotoneNow);
+        }
+
+        const linkRes = linkThreadsToTaskInDb(txDb, {
+          taskKey: targetTask.taskKey,
+          scopeKey: scopeCtx.scopeKey,
+          threadIds: resolvedThreadIds,
+          nowIso: monotoneNow,
+        });
+        const updatedTask = linkRes?.task || targetTask;
+
+        const reassigned = [];
+        const linkedThreadIds = [];
+        const linkedThreadLocalIds = [];
+        const refreshedThreads = [];
+        for (const prevT of verifiedThreads) {
+          const refreshedT = queryThreadById(txDb, prevT.threadId, { includeTaskPrompt: false }) || prevT;
+          refreshedThreads.push(refreshedT);
+          linkedThreadIds.push(refreshedT.threadId);
+          linkedThreadLocalIds.push(getThreadDisplayId(refreshedT) || refreshedT.threadId);
+          const oldTaskId = String(prevT.taskId || '').trim();
+          if (oldTaskId && oldTaskId !== updatedTask.taskKey) {
+            const prevTask = prevTasksMap[oldTaskId] || null;
+            reassigned.push({
+              threadId: refreshedT.threadId,
+              localId: getThreadDisplayId(refreshedT) || refreshedT.threadId,
+              previousTaskId: oldTaskId,
+              previousTaskLocalId: prevTask ? getTaskDisplayId(prevTask) : '',
+            });
+          }
+        }
+
+        const fmtCtx = buildSingleTaskFormatCtxFromDb(txDb, updatedTask, refreshedThreads);
+        return {
+          task: formatFullTaskResult(updatedTask, fmtCtx),
+          linkedThreadIds,
+          linkedThreadLocalIds,
+          previousTaskId: reassigned[0]?.previousTaskId || '',
+          previousTaskLocalId: reassigned[0]?.previousTaskLocalId || '',
+          reassigned,
+        };
+      });
+    }
+
     return mutateRegistry((freshReg) => {
       assertNotRetiredCoordinator(freshReg, {
         coordinatorId: scopeCtx.rawCoordId || scopeCtx.coordinatorId,
@@ -1716,6 +3732,12 @@ export function createTaskService(deps) {
         const freshT = freshReg.threads?.[tid];
         if (!freshT || !isSameTaskScopeKey(freshT.workspaceKey, scopeCtx.scopeKey)) {
           throw new Error(`Thread "${tid}" is unavailable in scope "${scopeCtx.scopeKey}".`);
+        }
+        if (isTaskDossierRefreshThread(freshT)) {
+          throw buildDossierError(
+            `Thread "${getThreadDisplayId(freshT) || freshT.threadId}" is an internal background task dossier refresh session and cannot be linked to a task.`,
+            { code: 'invalid_request', statusCode: 400 },
+          );
         }
         if (!forceReassign) {
           const curTaskKey = String(freshT.taskId || '').trim();
@@ -1764,6 +3786,97 @@ export function createTaskService(deps) {
       throw new Error('`threadId` or non-empty `threadIds` is required.');
     }
     const cleanTaskId = String(taskId || '').trim();
+    if (useSqliteDirect) {
+      const db = openStoreDb();
+      return runInWriteTransaction(db, (txDb) => {
+        assertNotRetiredCoordinator(makeDbAuthCtx(txDb), {
+          coordinatorId: scopeCtx.rawCoordId || scopeCtx.coordinatorId,
+          conversationId: scopeCtx.rawConvId,
+        });
+        const expectedTask = cleanTaskId
+          ? resolveScopedTaskInDb(txDb, scopeCtx.scopeKey, cleanTaskId, {
+              expectedProjectId: scopeCtx.rawProjId || scopeCtx.projectId,
+            })
+          : null;
+
+        const verifiedThreads = [];
+        for (const tid of resolvedThreadIds) {
+          const freshT = queryThreadById(txDb, tid, { includeTaskPrompt: false });
+          if (!freshT || !isSameTaskScopeKey(freshT.workspaceKey, scopeCtx.scopeKey)) {
+            throw new Error(`Thread "${tid}" is unavailable in scope "${scopeCtx.scopeKey}".`);
+          }
+          if (expectedTask) {
+            const isLinkedToExpected =
+              freshT.taskId === expectedTask.taskKey ||
+              (Array.isArray(expectedTask.threadIds) && expectedTask.threadIds.includes(freshT.threadId));
+            if (!isLinkedToExpected) {
+              throw new Error(
+                `Thread "${getThreadDisplayId(freshT) || freshT.threadId}" is not linked to task "${getTaskDisplayId(expectedTask)}".`,
+              );
+            }
+          }
+          verifiedThreads.push(freshT);
+        }
+
+        const now = new Date().toISOString();
+        const scopeTasks = queryTasksByScope(txDb, scopeCtx.scopeKey, { includeArchived: true });
+        const tasksByKey = Object.fromEntries(scopeTasks.map((tk) => [tk.taskKey, tk]));
+        const tidsByOwner = new Map();
+        const unlinkedThreadIds = [];
+        const unlinkedThreadLocalIds = [];
+        const unlinkedFromTaskIds = [];
+        const touchedTasks = new Map();
+
+        let globalUnlinkTs = now;
+        for (const freshT of verifiedThreads) {
+          const ownerKeys = new Set();
+          if (freshT.taskId) ownerKeys.add(freshT.taskId);
+          if (expectedTask) ownerKeys.add(expectedTask.taskKey);
+          for (const taskRec of scopeTasks) {
+            if (
+              (Array.isArray(taskRec.threadIds) && taskRec.threadIds.includes(freshT.threadId)) ||
+              taskRec.threadLinks?.[freshT.threadId]?.state === 'linked'
+            ) {
+              ownerKeys.add(taskRec.taskKey);
+            }
+          }
+          globalUnlinkTs = nextIsoAfter(freshT.taskLinkUpdatedAt, globalUnlinkTs);
+          for (const okKey of ownerKeys) {
+            const owner = tasksByKey[okKey];
+            if (!owner) continue;
+            globalUnlinkTs = nextIsoAfter(owner.threadLinks?.[freshT.threadId]?.updatedAt, globalUnlinkTs);
+            globalUnlinkTs = nextIsoAfter(owner.updatedAt, globalUnlinkTs);
+            if (!tidsByOwner.has(okKey)) tidsByOwner.set(okKey, []);
+            tidsByOwner.get(okKey).push(freshT.threadId);
+            if (!unlinkedFromTaskIds.includes(okKey)) unlinkedFromTaskIds.push(okKey);
+          }
+          unlinkedThreadIds.push(freshT.threadId);
+          unlinkedThreadLocalIds.push(getThreadDisplayId(freshT) || freshT.threadId);
+        }
+
+        for (const [okKey, tids] of tidsByOwner.entries()) {
+          const res = unlinkThreadsFromTaskInDb(txDb, {
+            taskKey: okKey,
+            threadIds: tids,
+            nowIso: globalUnlinkTs,
+          });
+          if (res?.task) touchedTasks.set(okKey, res.task);
+        }
+
+        const primaryTaskKey = expectedTask?.taskKey || [...touchedTasks.keys()][0] || '';
+        const refreshedPrimary = primaryTaskKey
+          ? touchedTasks.get(primaryTaskKey) || queryTasksByKeys(txDb, [primaryTaskKey])[primaryTaskKey] || null
+          : null;
+        const fmtCtx = refreshedPrimary ? buildSingleTaskFormatCtxFromDb(txDb, refreshedPrimary) : makeDbAuthCtx(txDb);
+        return {
+          ...(refreshedPrimary ? { task: formatFullTaskResult(refreshedPrimary, fmtCtx) } : {}),
+          unlinkedThreadIds,
+          unlinkedThreadLocalIds,
+          unlinkedFromTaskIds,
+        };
+      });
+    }
+
     return mutateRegistry((freshReg) => {
       assertNotRetiredCoordinator(freshReg, {
         coordinatorId: scopeCtx.rawCoordId || scopeCtx.coordinatorId,
@@ -1919,8 +4032,49 @@ export function createTaskService(deps) {
   }
 
   async function listTasksForScope(params = {}) {
-    const scopeCtx = await resolveTaskScope(params, 'list tasks');
-    return buildScopedTaskListResult(scopeCtx, params);
+    const rawStatus = String(params.status || '').trim().toLowerCase();
+    if (rawStatus && rawStatus !== 'all' && !TASK_STATUSES.has(rawStatus)) {
+      throw new Error(
+        `Invalid task status filter "${params.status}". Expected active, blocked, completed, archived, or all.`,
+      );
+    }
+    const rawTaskId = String(params.taskId || '').trim();
+    const scopeCtx = await resolveTaskScope(params, 'list tasks', { preferFastScope: true });
+    if (useSqliteDirect && rawTaskId) {
+      const db = scopeCtx.reg?.__db || openStoreDb();
+      const target = resolveScopedTaskInDb(db, scopeCtx.scopeKey, rawTaskId, {
+        expectedProjectId: scopeCtx.rawProjId || scopeCtx.projectId,
+      });
+      const includeThreads =
+        params.includeThreads !== undefined &&
+        params.includeThreads !== null &&
+        params.includeThreads !== ''
+          ? parseBooleanParam(params.includeThreads, true)
+          : true;
+      const singleCtx = buildSingleTaskFormatCtxFromDb(db, target, [], {
+        preloadedCoord: scopeCtx.scopeCoord,
+      });
+      const archivedTasksCount = queryArchivedTasksCountByScope(db, scopeCtx.scopeKey);
+      const item = formatFullTaskResult(target, singleCtx, { includeThreads });
+      // Exclude archived task from active digest list so slot 0 tracks only non-archived items.
+      const digestItems = item.status === 'archived' ? [] : [item];
+      return {
+        ok: true,
+        scopeKey: scopeCtx.scopeKey,
+        projectId: scopeCtx.projectId,
+        task: item,
+        tasks: [item],
+        total: 1,
+        archivedTasksCount,
+        tasksDigest: computeTasksDigest(digestItems, archivedTasksCount),
+      };
+    }
+    const regForList = useSqliteDirect
+      ? loadScopeTasksCtxFromDb(scopeCtx.reg?.__db || openStoreDb(), scopeCtx.scopeKey, {
+          preloadedCoord: scopeCtx.scopeCoord,
+        })
+      : scopeCtx.reg;
+    return buildScopedTaskListResult(scopeCtx, params, regForList);
   }
 
   async function runCanonicalTaskAction(canonicalAction, { scopeCtx, params = {}, reg }) {
@@ -1964,6 +4118,14 @@ export function createTaskService(deps) {
     }
 
     if (canonicalAction === 'task_archive') {
+      if (params.archiveThreads === true) {
+        return archiveTaskWithThreads({
+          scopeCtx,
+          taskId: params.taskId,
+          summary: params.summary,
+          reg,
+        });
+      }
       return mutateUpdateTask({
         scopeCtx,
         taskId: params.taskId,
@@ -2009,11 +4171,806 @@ export function createTaskService(deps) {
     });
   }
 
+  function resolveEffectiveBaseDir(scopeCtx) {
+    if (!scopeCtx) return '';
+    const candidate =
+      scopeCtx.scopeCoord?.repoRoot ||
+      scopeCtx.workspacePath ||
+      scopeCtx.scopeCoord?.workspacePath ||
+      (isFilesystemPathKey(scopeCtx.scopeKey) ? scopeCtx.scopeKey : '');
+    const clean = String(candidate || '').trim();
+    if (!clean || clean.startsWith('project:') || clean.startsWith('conv:')) return '';
+    return parseStrictWorkspaceInput(clean) || clean;
+  }
+
+  function assertCoordinatorMatchForMutation(db, scopeCtx, actionLabel = 'task mutation') {
+    const authCtx = makeDbAuthCtx(db);
+    assertNotRetiredCoordinator(authCtx, {
+      coordinatorId: scopeCtx.rawCoordId || scopeCtx.coordinatorId,
+      conversationId: scopeCtx.rawConvId,
+    });
+    if (scopeCtx.rawCoordId && typeof lookupCoordinatorForScope === 'function') {
+      const coordRecord = lookupCoordinatorForScope(authCtx, {
+        scopeKey: scopeCtx.scopeKey,
+        workspacePath: scopeCtx.workspacePath || '',
+        projectId: scopeCtx.rawProjId || scopeCtx.projectId || '',
+      });
+      const registeredCoordId = String(coordRecord?.conversationId || '').trim();
+      if (
+        !coordRecord ||
+        !registeredCoordId ||
+        (coordRecord.key && !isSameTaskScopeKey(coordRecord.key, scopeCtx.scopeKey))
+      ) {
+        throw new Error(
+          'No active Coordinator conversation found for this project scope. Bind a Coordinator first.',
+        );
+      }
+      if (scopeCtx.rawCoordId !== registeredCoordId) {
+        throw new Error(
+          `Target coordinator "${scopeCtx.rawCoordId}" does not match the active Coordinator for this project scope.`,
+        );
+      }
+      if (queryThreadByConversationId(db, registeredCoordId, { includeTaskPrompt: false })) {
+        throw new Error(
+          `Conversation "${registeredCoordId}" is a worker thread session and cannot authorize ${actionLabel} (fail-closed).`,
+        );
+      }
+    }
+  }
+
+  function resolveThreadDisplayRefForTimeline(db, scopeKey, rawThreadRef) {
+    const raw = String(rawThreadRef || '').trim();
+    if (!raw) return '';
+    const localMatch = /^thr-0*(\d+)$/i.exec(raw);
+    if (localMatch) {
+      const n = Number(localMatch[1]);
+      if (Number.isInteger(n) && n > 0) {
+        const padded = `thr-${String(n).padStart(3, '0')}`;
+        const hit = queryThreadByLocalIdInScope(db, scopeKey, padded, { includeTaskPrompt: false });
+        if (hit) return getThreadDisplayId(hit) || padded;
+        return padded;
+      }
+    }
+    const hashMatch = /^#(\d+)$/.exec(raw);
+    if (hashMatch) {
+      const n = Number(hashMatch[1]);
+      if (Number.isInteger(n) && n > 0) {
+        return `thr-${String(n).padStart(3, '0')}`;
+      }
+    }
+    const byId =
+      queryThreadById(db, raw, { includeTaskPrompt: false }) ||
+      queryThreadByConversationId(db, raw, { includeTaskPrompt: false });
+    if (byId) {
+      if (byId.workspaceKey && !isSameTaskScopeKey(byId.workspaceKey, scopeKey)) {
+        throw new Error(
+          `Cross-project access denied: thread "${raw}" belongs to a different project scope than "${scopeKey}".`,
+        );
+      }
+      return getThreadDisplayId(byId) || byId.localId || byId.threadId;
+    }
+    return sanitizeSingleLineTaskText(raw, 64);
+  }
+
+  function buildBackgroundRefreshPayload(db, task, dossierBlock = null) {
+    const raw = task?.lastDossierRefresh;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const status = String(raw.status || '').trim();
+    if (!status) return null;
+    const dismissedAt = String(raw.dismissedAt || '').trim();
+    if (dismissedAt && status !== 'running') {
+      return null;
+    }
+
+    let localId = String(raw.localId || '').trim();
+    let conversationId = String(raw.conversationId || '').trim();
+    let activeTool = String(raw.activeTool || '').trim();
+    let toolStepCount = Number(raw.toolStepCount) || 0;
+    const threadId = String(raw.threadId || '').trim();
+
+    if (status === 'running' && threadId && db) {
+      const liveThread = queryThreadById(db, threadId, { includeTaskPrompt: false });
+      if (liveThread) {
+        if (!localId) {
+          localId = String(getThreadDisplayId(liveThread) || liveThread.localId || '').trim();
+        }
+        if (!conversationId) {
+          conversationId = String(liveThread.conversationId || '').trim();
+        }
+        activeTool = String(liveThread.activeTool || liveThread.activeToolObj?.name || '').trim();
+        toolStepCount = Number(liveThread.toolStepCount) || 0;
+      }
+    }
+
+    const currentSha256 =
+      dossierBlock && typeof dossierBlock.contentSha256 === 'string'
+        ? dossierBlock.contentSha256
+        : String(raw.currentSha256 || '');
+
+    return {
+      status,
+      threadId,
+      localId,
+      conversationId,
+      engine: raw.engine === 'codex' ? 'codex' : 'antigravity',
+      startedAt: String(raw.startedAt || ''),
+      finishedAt: String(raw.finishedAt || ''),
+      baseSha256: String(raw.baseSha256 || ''),
+      currentSha256,
+      appliedAt: String(raw.appliedAt || ''),
+      errorCode: String(raw.errorCode || ''),
+      error: String(raw.error || ''),
+      activeTool,
+      toolStepCount,
+      hasCandidate: Boolean(raw.hasCandidate),
+      candidateBytes: Number(raw.candidateBytes) || 0,
+      candidatePreview: String(raw.candidatePreview || ''),
+      dismissedAt,
+    };
+  }
+
+  function syncTaskLastDossierRefreshFromArchivedThread(
+    db,
+    scopeCtx,
+    task,
+    archivedSideThread,
+    briefPathOverride = '',
+  ) {
+    if (!db || !task || !archivedSideThread || !archivedSideThread.archived) return false;
+    const curBg = task.lastDossierRefresh;
+    if (!curBg || curBg.status !== 'running' || curBg.threadId !== archivedSideThread.threadId) {
+      return false;
+    }
+    const sideStatus = String(archivedSideThread.dossierRefreshStatus || '').trim();
+    if (!sideStatus || sideStatus === 'running') {
+      return false;
+    }
+
+    let currentSha256 = '';
+    try {
+      const baseDir = resolveEffectiveBaseDir(scopeCtx);
+      const loc = resolveTaskDossierLocation({
+        task,
+        baseDir,
+        scopeKey: scopeCtx.scopeKey,
+        briefPathOverride:
+          briefPathOverride || archivedSideThread.dossierRefreshBriefPath || task.briefPath || '',
+      });
+      if (loc.exists && loc.byteSize <= TASK_DOSSIER_MAX_BYTES) {
+        currentSha256 = computeDossierContentSha256(readFileSync(loc.absPath, 'utf8'));
+      }
+    } catch {
+      currentSha256 = String(curBg.currentSha256 || '');
+    }
+
+    const finishedAt = String(
+      archivedSideThread.dossierRefreshFinishedAt ||
+        archivedSideThread.archivedAt ||
+        archivedSideThread.updatedAt ||
+        new Date().toISOString(),
+    );
+    const hasCand = Boolean(
+      archivedSideThread.dossierCandidateSha256 &&
+        (sideStatus === 'applied' || sideStatus === 'conflict'),
+    );
+    let candidateBytes = Number(curBg.candidateBytes) || 0;
+    let candidatePreview = String(curBg.candidatePreview || '');
+    if (hasCand && !candidateBytes && typeof extractSideThreadRawOutput === 'function') {
+      try {
+        const rawOut = extractSideThreadRawOutput(archivedSideThread);
+        const ext = extractDossierBlockFromText(rawOut?.rawText || '');
+        if (ext.ok) {
+          candidateBytes = ext.byteSize;
+          candidatePreview =
+            ext.content.length > 400
+              ? `${ext.content.slice(0, 397).replace(/\u00b7+/g, '-').trimEnd()}...`
+              : ext.content.replace(/\u00b7+/g, '-').trim();
+        }
+      } catch {
+        // Non-fatal candidate metadata fallback
+      }
+    }
+
+    const healedRecord = {
+      status: sideStatus,
+      threadId: archivedSideThread.threadId,
+      localId:
+        getThreadDisplayId(archivedSideThread) ||
+        archivedSideThread.localId ||
+        String(curBg.localId || archivedSideThread.threadId),
+      conversationId: String(archivedSideThread.conversationId || curBg.conversationId || ''),
+      engine: archivedSideThread.engine === 'codex' ? 'codex' : 'antigravity',
+      startedAt: String(
+        archivedSideThread.dossierRefreshStartedAt ||
+          curBg.startedAt ||
+          archivedSideThread.createdAt ||
+          finishedAt,
+      ),
+      finishedAt,
+      baseSha256: String(archivedSideThread.dossierBaseSha256 ?? curBg.baseSha256 ?? ''),
+      currentSha256,
+      appliedAt: String(archivedSideThread.dossierAppliedAt || ''),
+      errorCode: String(archivedSideThread.dossierErrorCode || ''),
+      error: String(archivedSideThread.dossierError || ''),
+      activeTool: '',
+      toolStepCount: Number(archivedSideThread.toolStepCount ?? curBg.toolStepCount) || 0,
+      hasCandidate: hasCand,
+      candidateBytes: hasCand ? candidateBytes : 0,
+      candidatePreview: hasCand ? candidatePreview : '',
+      ...(archivedSideThread.dossierCandidateSha256
+        ? { candidateSha256: String(archivedSideThread.dossierCandidateSha256) }
+        : {}),
+      dismissedAt: '',
+    };
+
+    updateTaskLastDossierRefreshInDb(db, task.taskKey, (current) => {
+      if (
+        !current ||
+        current.status !== 'running' ||
+        current.threadId !== archivedSideThread.threadId
+      ) {
+        return undefined;
+      }
+      return healedRecord;
+    });
+    try {
+      releaseInFlightLockInDb(db, {
+        lockKind: 'task_dossier_refresh',
+        lockKey: task.taskKey,
+        claimToken: String(archivedSideThread.dossierRefreshLockToken || ''),
+        preserveTombstone: false,
+      });
+    } catch {
+      // Best-effort lock cleanup
+    }
+    return true;
+  }
+
+  function buildTaskDossierPayloadFromDb(
+    db,
+    scopeCtx,
+    task,
+    { briefPathOverride = '', createIfMissing = false } = {},
+  ) {
+    const baseDir = resolveEffectiveBaseDir(scopeCtx);
+    const repoRoot = scopeCtx.scopeCoord?.repoRoot || baseDir;
+    let currentTask = task;
+    let dossierBlock = null;
+    if (createIfMissing) {
+      const initRes = ensureTaskDossierFileInitialized({
+        db,
+        task: currentTask,
+        baseDir,
+        repoRoot,
+        scopeKey: scopeCtx.scopeKey,
+        briefPath: briefPathOverride,
+      });
+      currentTask = initRes.task;
+      dossierBlock = initRes.dossier;
+    } else {
+      const loc = resolveTaskDossierLocation({
+        task: currentTask,
+        baseDir,
+        scopeKey: scopeCtx.scopeKey,
+        briefPathOverride,
+      });
+      const readRes = loc.exists
+        ? readDossierFileCapped(loc.absPath, loc.byteSize)
+        : { content: '', truncated: false, byteSize: 0 };
+      const effectiveUpdatedAt = loc.exists ? loc.updatedAt : currentTask.updatedAt || '';
+      const roadmapSummary = loc.exists
+        ? parseDossierRoadmapSummary(readRes.content, effectiveUpdatedAt)
+        : normalizeTaskRoadmapSummary(currentTask.roadmapSummary);
+      const contentSha256 = loc.exists ? computeDossierContentSha256(readRes.content) : '';
+      dossierBlock = {
+        exists: loc.exists,
+        briefPath: currentTask.briefPath || (loc.exists ? loc.defaultBriefPath : ''),
+        defaultBriefPath: loc.defaultBriefPath,
+        absPath: loc.absPath,
+        fileUri: loc.fileUri,
+        content: readRes.content,
+        contentSha256,
+        truncated: readRes.truncated,
+        byteSize: readRes.byteSize,
+        updatedAt: effectiveUpdatedAt,
+        roadmapSummary,
+        docs: normalizeTaskDocs(currentTask.docs),
+      };
+    }
+
+    const linkedIds = Array.isArray(currentTask.threadIds) ? currentTask.threadIds : [];
+    const linkedRawThreads =
+      linkedIds.length > 0
+        ? queryThreadsByIds(db, linkedIds, { includeTaskPrompt: false }).filter(
+            (th) => !isTaskDossierRefreshThread(th),
+          )
+        : [];
+    const singleCtx = buildSingleTaskFormatCtxFromDb(db, currentTask, linkedRawThreads, {
+      preloadedCoord: scopeCtx.scopeCoord,
+    });
+    const decoratedThreads = linkedRawThreads
+      .map((th) => decorateThreadRecord(th, singleCtx))
+      .filter(Boolean);
+    const counts = computeTaskThreadCounts(decoratedThreads, { hasPendingCleanupWorktree });
+    const timeline = decoratedThreads
+      .map((th) => {
+        const c = toCompactThreadRecord(th);
+        const summary = c.completionSummary || c.lastSummary || '';
+        return {
+          threadId: c.threadId,
+          localId: c.localId || getThreadDisplayId(c) || c.threadId,
+          displayId: c.displayId || c.localId || getThreadDisplayId(c) || c.threadId,
+          conversationId: c.conversationId || '',
+          projectSeq: c.projectSeq || 0,
+          title: c.title || '',
+          engine: c.engine || 'antigravity',
+          engineCapabilities: c.engineCapabilities || null,
+          threadType: c.threadType || '',
+          archived: Boolean(c.archived),
+          runState: c.runState || '',
+          bucket: c.bucket || '',
+          waitingReason: c.waitingReason || '',
+          summary,
+          lastSummary: c.lastSummary || '',
+          completionSummary: c.completionSummary || '',
+          lastCompletedAt: c.lastCompletedAt || '',
+          archivedAt: c.archivedAt || '',
+          updatedAt: c.updatedAt || '',
+          createdAt: c.createdAt || '',
+          branch: c.branch || '',
+          worktreePath: c.worktreePath || '',
+          git: c.git || null,
+        };
+      })
+      .sort((a, b) => {
+        const ta = String(a.lastCompletedAt || a.archivedAt || a.updatedAt || a.createdAt || '');
+        const tb = String(b.lastCompletedAt || b.archivedAt || b.updatedAt || b.createdAt || '');
+        if (ta !== tb) return tb.localeCompare(ta);
+        const sa = parsePositiveSeq(a.projectSeq);
+        const sb = parsePositiveSeq(b.projectSeq);
+        if (sa !== sb) return sb - sa;
+        return String(b.threadId || '').localeCompare(String(a.threadId || ''));
+      });
+
+    const formattedTask = formatFullTaskResult(currentTask, singleCtx, { includeThreads: false });
+    const backgroundRefresh = buildBackgroundRefreshPayload(db, currentTask, dossierBlock);
+    return {
+      scopeKey: scopeCtx.scopeKey,
+      projectId: scopeCtx.projectId,
+      task: formattedTask,
+      dossier: dossierBlock,
+      timeline,
+      counts,
+      backgroundRefresh,
+    };
+  }
+
+  function mutateAttachTaskDoc({
+    db,
+    scopeCtx,
+    taskId,
+    docId = '',
+    docKind = '',
+    label = '',
+    target = '',
+    path = '',
+    url = '',
+  }) {
+    const cleanTaskId = String(taskId || '').trim();
+    if (!cleanTaskId) throw buildDossierError('`taskId` is required.', { code: 'invalid_request', statusCode: 400 });
+    const hasExplicitUrlOnly =
+      typeof url === 'string' &&
+      url.trim().length > 0 &&
+      !(typeof target === 'string' && target.trim()) &&
+      !(typeof path === 'string' && path.trim());
+    const effectiveTarget =
+      typeof target === 'string' && target.trim()
+        ? target
+        : typeof path === 'string' && path.trim()
+          ? path
+          : typeof url === 'string'
+            ? url
+            : '';
+    if (typeof effectiveTarget !== 'string' || !effectiveTarget.trim()) {
+      throw buildDossierError('`target` is required for attach_doc.', { code: 'invalid_request', statusCode: 400 });
+    }
+    const trimmedTarget = effectiveTarget.trim();
+    const rawKind = String(docKind || '').trim().toLowerCase();
+    let kind = rawKind;
+    if (kind && !VALID_TASK_DOC_KINDS.has(kind)) {
+      throw buildDossierError(
+        `Invalid docKind "${docKind}". Expected one of: file, doc, plan, spec, reference, memory, dossier, url.`,
+        { code: 'invalid_request', statusCode: 400 },
+      );
+    }
+    if (!kind) {
+      if (hasExplicitUrlOnly || /^https:\/\//i.test(trimmedTarget)) {
+        kind = 'url';
+      } else if (SCHEME_PREFIX_RE.test(trimmedTarget)) {
+        throw buildDossierError('Unsafe or unsupported URL scheme; only https:// URLs or workspace relative paths are allowed.', {
+          code: 'invalid_request',
+          statusCode: 400,
+        });
+      } else {
+        kind = 'file';
+      }
+    }
+
+    const baseDir = resolveEffectiveBaseDir(scopeCtx);
+    let normalizedTarget = '';
+    if (kind === 'url') {
+      normalizedTarget = validateTaskDocUrl(trimmedTarget);
+    } else {
+      if (!baseDir) {
+        throw buildDossierError(
+          'Workspace file docs require a workspace-bound project; only https:// URLs are allowed in workspace-less projects.',
+          { code: 'invalid_request', statusCode: 400 },
+        );
+      }
+      const checked = resolveSafeWorkspaceFilePath(baseDir, trimmedTarget, {
+        maxBytes: TASK_DOSSIER_MAX_BYTES,
+      });
+      normalizedTarget = checked.relPath;
+    }
+
+    const fallbackLabel =
+      kind === 'url'
+        ? normalizedTarget.slice(0, TASK_DOC_LABEL_MAX_LEN)
+        : basename(normalizedTarget).slice(0, TASK_DOC_LABEL_MAX_LEN);
+    const hasExplicitLabel = typeof label === 'string' && label.trim().length > 0;
+    const cleanLabel = hasExplicitLabel
+      ? sanitizeSingleLineTaskText(label, TASK_DOC_LABEL_MAX_LEN) || fallbackLabel
+      : fallbackLabel;
+
+    let cleanCustomId = '';
+    if (typeof docId === 'string' && docId.trim()) {
+      const candidateId = docId.trim();
+      if (!/^[a-zA-Z0-9._-]{1,64}$/.test(candidateId) || ['__proto__', 'constructor', 'prototype'].includes(candidateId)) {
+        throw buildDossierError('Invalid docId format.', { code: 'invalid_request', statusCode: 400 });
+      }
+      cleanCustomId = candidateId;
+    }
+
+    const expectedProj = scopeCtx.rawProjId || scopeCtx.projectId;
+    return runInWriteTransaction(db, (txDb) => {
+      assertCoordinatorMatchForMutation(txDb, scopeCtx, 'attach_doc');
+      const existing = resolveScopedTaskInDb(txDb, scopeCtx.scopeKey, cleanTaskId, {
+        expectedProjectId: expectedProj,
+      });
+      const nowIso = nextIsoAfter(existing.updatedAt, new Date().toISOString());
+      const curDocs = normalizeTaskDocs(existing.docs);
+      const dedupKey = normalizeDocDedupKey(kind, normalizedTarget);
+      const dupIdx = curDocs.findIndex((d) => normalizeDocDedupKey(d.kind, d.target) === dedupKey);
+
+      let nextDocs = curDocs;
+      let docEntry = null;
+      let deduplicated = false;
+      if (dupIdx >= 0) {
+        deduplicated = true;
+        docEntry = {
+          ...curDocs[dupIdx],
+          ...(hasExplicitLabel ? { label: cleanLabel } : {}),
+        };
+        if (hasExplicitLabel && docEntry.label !== curDocs[dupIdx].label) {
+          nextDocs = curDocs.map((d, i) => (i === dupIdx ? docEntry : d));
+        }
+      } else {
+        if (curDocs.length >= TASK_DOCS_MAX_COUNT) {
+          throw buildDossierError(
+            `Maximum linked documents limit (${TASK_DOCS_MAX_COUNT}) reached for task "${getTaskDisplayId(existing)}".`,
+            { code: 'invalid_request', statusCode: 400 },
+          );
+        }
+        const newId = cleanCustomId || buildDeterministicDocId(kind, normalizedTarget);
+        docEntry = {
+          id: newId,
+          kind,
+          label: cleanLabel,
+          target: normalizedTarget,
+          addedAt: nowIso,
+        };
+        nextDocs = [...curDocs, docEntry];
+      }
+
+      const savedTask =
+        updateTaskDossierFieldsInDb(txDb, existing.taskKey, {
+          docs: nextDocs,
+          updatedAt: deduplicated && nextDocs === curDocs ? existing.updatedAt : nowIso,
+        }) || existing;
+      const fmtCtx = buildSingleTaskFormatCtxFromDb(txDb, savedTask, [], {
+        preloadedCoord: scopeCtx.scopeCoord,
+      });
+      return {
+        task: formatFullTaskResult(savedTask, fmtCtx),
+        doc: { ...docEntry },
+        deduplicated,
+      };
+    });
+  }
+
+  function mutateDetachTaskDoc({
+    db,
+    scopeCtx,
+    taskId,
+    docId = '',
+    docKind = '',
+    target = '',
+    path = '',
+    url = '',
+  }) {
+    const cleanTaskId = String(taskId || '').trim();
+    if (!cleanTaskId) throw buildDossierError('`taskId` is required.', { code: 'invalid_request', statusCode: 400 });
+    const cleanDocId = String(docId || '').trim();
+    const rawTarget = String(target || path || url || '').trim();
+    if (!cleanDocId && !rawTarget) {
+      throw buildDossierError('`docId` or `target` is required for detach_doc.', {
+        code: 'invalid_request',
+        statusCode: 400,
+      });
+    }
+    const filterKind = String(docKind || '').trim().toLowerCase();
+    const normTarget = rawTarget
+      ? /^https:\/\//i.test(rawTarget)
+        ? rawTarget
+        : normalizeTaskBriefPath(rawTarget) || rawTarget
+      : '';
+
+    const expectedProj = scopeCtx.rawProjId || scopeCtx.projectId;
+    return runInWriteTransaction(db, (txDb) => {
+      assertCoordinatorMatchForMutation(txDb, scopeCtx, 'detach_doc');
+      const existing = resolveScopedTaskInDb(txDb, scopeCtx.scopeKey, cleanTaskId, {
+        expectedProjectId: expectedProj,
+      });
+      const curDocs = normalizeTaskDocs(existing.docs);
+      const matchIdx = curDocs.findIndex((d) => {
+        if (cleanDocId && d.id === cleanDocId) return true;
+        if (normTarget) {
+          if (filterKind && d.kind !== filterKind) return false;
+          if (d.kind === 'url') {
+            return d.target.toLowerCase() === normTarget.toLowerCase();
+          }
+          return process.platform === 'win32'
+            ? d.target.toLowerCase() === normTarget.toLowerCase()
+            : d.target === normTarget;
+        }
+        return false;
+      });
+      if (matchIdx < 0) {
+        throw buildDossierError(
+          `Document "${cleanDocId || rawTarget}" not found on task "${getTaskDisplayId(existing)}".`,
+          { code: 'doc_not_found', statusCode: 404 },
+        );
+      }
+      const detachedDoc = { ...curDocs[matchIdx] };
+      const nextDocs = curDocs.filter((_, i) => i !== matchIdx);
+      const nowIso = nextIsoAfter(existing.updatedAt, new Date().toISOString());
+      const savedTask =
+        updateTaskDossierFieldsInDb(txDb, existing.taskKey, {
+          docs: nextDocs,
+          updatedAt: nowIso,
+        }) || existing;
+      const fmtCtx = buildSingleTaskFormatCtxFromDb(txDb, savedTask, [], {
+        preloadedCoord: scopeCtx.scopeCoord,
+      });
+      return {
+        task: formatFullTaskResult(savedTask, fmtCtx),
+        detachedDoc,
+      };
+    });
+  }
+
+  async function getTaskDossierForScope(params = {}) {
+    const createIfMissing = parseBooleanParam(params.createIfMissing, false);
+    const scopeCtx = await resolveTaskScope(params, 'task dossier', {
+      preferFastScope: !createIfMissing,
+    });
+    const db = scopeCtx.reg?.__db || openStoreDb();
+    if (createIfMissing) {
+      assertCoordinatorMatchForMutation(db, scopeCtx, 'get_dossier(createIfMissing)');
+    }
+    let target = resolveScopedTaskInDb(db, scopeCtx.scopeKey, params.taskId, {
+      expectedProjectId: scopeCtx.rawProjId || scopeCtx.projectId,
+    });
+    const bgState = target?.lastDossierRefresh;
+    const briefPathParam = typeof params.briefPath === 'string' ? params.briefPath : '';
+    if (
+      bgState &&
+      bgState.status === 'running' &&
+      bgState.threadId &&
+      typeof probeTaskDossierRefreshThread === 'function'
+    ) {
+      try {
+        const probeRes = await probeTaskDossierRefreshThread(bgState.threadId);
+        if (probeRes?.alreadyArchived && probeRes.thread) {
+          syncTaskLastDossierRefreshFromArchivedThread(
+            db,
+            scopeCtx,
+            target,
+            probeRes.thread,
+            briefPathParam,
+          );
+        }
+        target = resolveScopedTaskInDb(db, scopeCtx.scopeKey, params.taskId, {
+          expectedProjectId: scopeCtx.rawProjId || scopeCtx.projectId,
+        });
+      } catch {
+        // Non-fatal single-thread probe failure: still return latest cached state
+      }
+    }
+    const payload = buildTaskDossierPayloadFromDb(db, scopeCtx, target, {
+      briefPathOverride: briefPathParam,
+      createIfMissing,
+    });
+    return { ok: true, ...payload };
+  }
+
+  async function readTaskDossierDocForScope(params = {}) {
+    const scopeCtx = await resolveTaskScope(params, 'task dossier doc', { preferFastScope: true });
+    const db = scopeCtx.reg?.__db || openStoreDb();
+    const target = resolveScopedTaskInDb(db, scopeCtx.scopeKey, params.taskId, {
+      expectedProjectId: scopeCtx.rawProjId || scopeCtx.projectId,
+    });
+    const cleanDocId = String(params.docId || '').trim();
+    const rawTarget = String(params.target || params.path || '').trim();
+    if (!cleanDocId && !rawTarget) {
+      throw buildDossierError('`docId` or `target` is required.', {
+        code: 'invalid_request',
+        statusCode: 400,
+      });
+    }
+
+    const localId = getTaskDisplayId(target);
+    const baseDir = resolveEffectiveBaseDir(scopeCtx);
+    const docs = normalizeTaskDocs(target.docs);
+    const boundBrief = normalizeTaskBriefPath(target.briefPath);
+
+    let matched = null;
+    if (cleanDocId) {
+      if (cleanDocId === '__brief__' && boundBrief) {
+        matched = {
+          id: '__brief__',
+          label: `${localId} Dossier`,
+          target: boundBrief,
+          kind: 'brief',
+        };
+      } else {
+        const hit = docs.find((d) => d.id === cleanDocId);
+        if (!hit) {
+          throw buildDossierError(
+            `Access denied: document "${cleanDocId}" is not bound to task "${localId}".`,
+            { code: 'doc_not_bound', statusCode: 403 },
+          );
+        }
+        if (hit.kind === 'url') {
+          throw buildDossierError(
+            'External URL documents cannot be read from workspace disk via task_dossier_doc.',
+            { code: 'invalid_request', statusCode: 400 },
+          );
+        }
+        matched = hit;
+      }
+    } else {
+      if (CONTROL_CHAR_RE.test(rawTarget) || rawTarget.includes('\0')) {
+        throw buildDossierError('Invalid target path.', { code: 'invalid_request', statusCode: 400 });
+      }
+      if (/^https?:/i.test(rawTarget) || SCHEME_PREFIX_RE.test(rawTarget)) {
+        throw buildDossierError(
+          'External URL or scheme targets cannot be read via task_dossier_doc.',
+          { code: 'invalid_request', statusCode: 400 },
+        );
+      }
+      const normReq = normalizeTaskBriefPath(rawTarget);
+      if (!normReq) {
+        throw buildDossierError(
+          `Access denied: invalid or unsafe target path "${rawTarget}".`,
+          { code: 'doc_not_bound', statusCode: 403 },
+        );
+      }
+      const eqTarget = (a, b) =>
+        process.platform === 'win32'
+          ? String(a || '').toLowerCase() === String(b || '').toLowerCase()
+          : String(a || '') === String(b || '');
+      const docHit = docs.find((d) => d.kind !== 'url' && eqTarget(d.target, normReq));
+      if (docHit) {
+        matched = docHit;
+      } else if (boundBrief && eqTarget(boundBrief, normReq)) {
+        matched = {
+          id: '__brief__',
+          label: `${localId} Dossier`,
+          target: boundBrief,
+          kind: 'brief',
+        };
+      } else {
+        throw buildDossierError(
+          `Access denied: target "${normReq}" is not bound to task "${localId}".`,
+          { code: 'doc_not_bound', statusCode: 403 },
+        );
+      }
+    }
+
+    const rootForRead =
+      matched.kind === 'brief' && !baseDir ? String(getStateDir() || '').trim() : baseDir;
+    if (!rootForRead) {
+      throw buildDossierError('Workspace root unavailable to read bound file.', {
+        code: 'scope_required',
+        statusCode: 403,
+      });
+    }
+    const resolved = resolveSafeWorkspaceFilePath(rootForRead, matched.target, {
+      maxBytes: TASK_DOSSIER_MAX_BYTES,
+    });
+    const content = resolved.exists ? normalizeEol(readFileSync(resolved.absPath, 'utf8')) : '';
+
+    return {
+      ok: true,
+      taskId: localId,
+      doc: {
+        id: matched.id,
+        label: matched.label,
+        target: matched.target,
+        kind: matched.kind,
+        exists: resolved.exists,
+        absPath: resolved.absPath,
+        fileUri: resolved.fileUri,
+        uri: resolved.fileUri,
+        content,
+        truncated: false,
+        byteSize: resolved.byteSize,
+        updatedAt: resolved.updatedAt,
+      },
+    };
+  }
+
+  function runUpdateTaskDossier(scopeCtx, params = {}) {
+    const db = scopeCtx.reg?.__db || openStoreDb();
+    assertCoordinatorMatchForMutation(db, scopeCtx, 'update_dossier');
+    const existing = resolveScopedTaskInDb(db, scopeCtx.scopeKey, params.taskId, {
+      expectedProjectId: scopeCtx.rawProjId || scopeCtx.projectId,
+    });
+    if (params.content === undefined || params.content === null) {
+      throw buildDossierError('`content` is required for update_dossier.', {
+        code: 'invalid_request',
+        statusCode: 400,
+      });
+    }
+    const baseDir = resolveEffectiveBaseDir(scopeCtx);
+    const repoRoot = scopeCtx.scopeCoord?.repoRoot || baseDir;
+    const threadLabel = params.threadId
+      ? resolveThreadDisplayRefForTimeline(db, scopeCtx.scopeKey, params.threadId)
+      : '';
+    const createIfMissing =
+      params.createIfMissing !== undefined && params.createIfMissing !== null && params.createIfMissing !== ''
+        ? parseBooleanParam(params.createIfMissing, true)
+        : true;
+    const updated = updateTaskDossierSection({
+      db,
+      task: existing,
+      baseDir,
+      repoRoot,
+      scopeKey: scopeCtx.scopeKey,
+      briefPath: typeof params.briefPath === 'string' ? params.briefPath : '',
+      section: params.section,
+      mode: params.mode || '',
+      content: String(params.content),
+      threadId: threadLabel,
+      createIfMissing,
+    });
+    const fmtCtx = buildSingleTaskFormatCtxFromDb(db, updated.task, [], {
+      preloadedCoord: scopeCtx.scopeCoord,
+    });
+    return {
+      section: updated.section,
+      mode: updated.mode,
+      task: formatFullTaskResult(updated.task, fmtCtx),
+      dossier: updated.dossier,
+    };
+  }
+
   async function manageTasks(args = {}) {
     const action = String(args.action || '').trim().toLowerCase();
-    if (!['create', 'update', 'list', 'link_thread', 'unlink_thread', 'complete', 'archive'].includes(action)) {
+    if (!TASK_MANAGE_ACTIONS.includes(action)) {
       throw new Error(
-        `Invalid action "${args.action || ''}". Expected one of: create, update, list, link_thread, unlink_thread, complete, archive.`,
+        `Invalid action "${args.action || ''}". Expected one of: ${TASK_MANAGE_ACTIONS.join(', ')}.`,
       );
     }
 
@@ -2021,68 +4978,110 @@ export function createTaskService(deps) {
       return listTasksForScope(args);
     }
 
+    if (action === 'get_dossier') {
+      const res = await getTaskDossierForScope(args);
+      return { ...res, action };
+    }
+
     const scopeCtx = await resolveTaskScope(args, `manage_tasks(${action})`);
+    if (action === 'update_dossier') {
+      const res = runUpdateTaskDossier(scopeCtx, args);
+      return { ok: true, action, scopeKey: scopeCtx.scopeKey, ...res };
+    }
+    if (action === 'attach_doc') {
+      const db = scopeCtx.reg?.__db || openStoreDb();
+      const res = mutateAttachTaskDoc({ db, scopeCtx, ...args });
+      return { ok: true, action, scopeKey: scopeCtx.scopeKey, ...res };
+    }
+    if (action === 'detach_doc') {
+      const db = scopeCtx.reg?.__db || openStoreDb();
+      const res = mutateDetachTaskDoc({ db, scopeCtx, ...args });
+      return { ok: true, action, scopeKey: scopeCtx.scopeKey, ...res };
+    }
+
     const canonicalAction = TASK_ACTION_ALIAS_MAP[action];
+    const safeParams = action === 'archive' ? { ...args, archiveThreads: false } : args;
     const res = await runCanonicalTaskAction(canonicalAction, {
       scopeCtx,
-      params: args,
+      params: safeParams,
       reg: scopeCtx.reg,
     });
     return { ok: true, action, scopeKey: scopeCtx.scopeKey, ...res };
   }
 
-  async function executeTaskAction(params = {}) {
-    const requestedAction = String(params?.action || '').trim().toLowerCase();
-    const canonicalAction = TASK_ACTION_ALIAS_MAP[requestedAction] || '';
-    if (!canonicalAction) {
-      throw new Error(
-        `Unsupported or missing task action: ${requestedAction || '(empty)'}. Expected one of: ${[...TASK_ACTION_SET].join(', ')}.`,
-      );
-    }
-
+  async function authorizeCoordinatorActionScope(params = {}, actionLabel = 'task action') {
     const { rawWsPath, rawWsKey, rawCoordId, rawConvId, rawProjId } =
-      parseAndValidateRawScopeInputs(params, requestedAction);
+      parseAndValidateRawScopeInputs(params, actionLabel);
 
     if (rawWsPath && !parseStrictWorkspaceInput(rawWsPath)) {
       throw new Error(
-        `Invalid workspacePath "${rawWsPath}" for ${requestedAction}: expected an absolute path or valid file:// URI without query/fragment (fail-closed).`,
+        `Invalid workspacePath "${rawWsPath}" for ${actionLabel}: expected an absolute path or valid file:// URI without query/fragment (fail-closed).`,
       );
     }
     const normRawWsKey = rawWsKey ? normalizeTaskScopeKey(rawWsKey) : '';
     if (rawWsKey && !normRawWsKey) {
-      throw new Error(`Invalid workspaceKey "${rawWsKey}" for ${requestedAction} (fail-closed).`);
+      throw new Error(`Invalid workspaceKey "${rawWsKey}" for ${actionLabel} (fail-closed).`);
     }
     if (typeof assertValidConversationIdFormat === 'function') {
       if (rawCoordId) assertValidConversationIdFormat(rawCoordId, 'coordinatorId');
       if (rawConvId) assertValidConversationIdFormat(rawConvId, 'conversationId');
     }
 
-    const activeReg = loadRegistry({ bypassCache: true });
+    const activeReg = useSqliteDirect ? makeDbAuthCtx() : loadRegistry({ bypassCache: true });
+    const isDbCtx = Boolean(activeReg?.__isDbScopeContext);
+    const db = isDbCtx ? activeReg.__db || openStoreDb() : null;
     assertNotRetiredCoordinator(activeReg, {
       coordinatorId: rawCoordId,
       conversationId: rawConvId,
     });
 
+    const coordByConvCache = new Map();
+    const threadByConvCache = new Map();
+    const lookupCoordByConvCached = (cid) => {
+      if (!cid || !isDbCtx) return null;
+      if (!coordByConvCache.has(cid)) {
+        coordByConvCache.set(cid, queryCoordinatorByConversationId(db, cid) || null);
+      }
+      return coordByConvCache.get(cid);
+    };
+    const lookupThreadByConvCached = (cid) => {
+      if (!cid || !isDbCtx) return null;
+      if (!threadByConvCache.has(cid)) {
+        threadByConvCache.set(cid, queryThreadByConversationId(db, cid, { includeTaskPrompt: false }) || null);
+      }
+      return threadByConvCache.get(cid);
+    };
+
     const isKnownCoordConv = (cid) =>
-      Boolean(cid && Object.values(activeReg.coordinators || {}).some((c) => c?.conversationId === cid));
+      Boolean(
+        cid &&
+          (isDbCtx
+            ? lookupCoordByConvCached(cid)
+            : Object.values(activeReg.coordinators || {}).some((c) => c?.conversationId === cid)),
+      );
     const isKnownWorkerConv = (cid) =>
-      Boolean(cid && Object.values(activeReg.threads || {}).some((t) => t?.conversationId === cid));
+      Boolean(
+        cid &&
+          (isDbCtx
+            ? lookupThreadByConvCached(cid)
+            : Object.values(activeReg.threads || {}).some((t) => t?.conversationId === cid)),
+      );
 
     if (rawCoordId && isKnownWorkerConv(rawCoordId) && !isKnownCoordConv(rawCoordId)) {
       throw new Error(
-        `Conversation "${rawCoordId}" is a worker thread session and cannot be assigned as Coordinator for ${requestedAction} (fail-closed).`,
+        `Conversation "${rawCoordId}" is a worker thread session and cannot be assigned as Coordinator for ${actionLabel} (fail-closed).`,
       );
     }
     if (rawConvId && isKnownWorkerConv(rawConvId) && !isKnownCoordConv(rawConvId)) {
       throw new Error(
-        `Worker thread conversation "${rawConvId}" cannot authorize ${requestedAction} (fail-closed).`,
+        `Worker thread conversation "${rawConvId}" cannot authorize ${actionLabel} (fail-closed).`,
       );
     }
     const hasPathOrKeyOrProj = Boolean(rawWsPath || normRawWsKey || rawProjId);
     if (!hasPathOrKeyOrProj && (rawCoordId || rawConvId)) {
       const ids = [...new Set([rawConvId, rawCoordId].filter(Boolean))];
       if (!ids.some((cid) => isKnownCoordConv(cid))) {
-        throw new Error(`Unable to resolve project scope for ${requestedAction} (fail-closed).`);
+        throw new Error(`Unable to resolve project scope for ${actionLabel} (fail-closed).`);
       }
     }
 
@@ -2106,12 +5105,12 @@ export function createTaskService(deps) {
       rawConvId,
       rawProjId,
       rejectWorkerTarget: true,
-      actionLabel: requestedAction,
+      actionLabel,
     });
 
     const effectiveScopeKey = normalizeTaskScopeKey(auth.scopeKey);
     if (!effectiveScopeKey) {
-      throw new Error(`Unable to resolve project scope for ${requestedAction} (fail-closed).`);
+      throw new Error(`Unable to resolve project scope for ${actionLabel} (fail-closed).`);
     }
 
     const scopeCtx = {
@@ -2127,17 +5126,38 @@ export function createTaskService(deps) {
           : '') ||
         '',
       coordinatorId: auth.registeredCoordId,
-      workspacePath: rawWsPath || auth.scope?.baseDir || auth.coordRecord?.repoRoot || auth.coordRecord?.workspacePath || '',
+      scopeCoord: auth.coordRecord || null,
+      workspacePath:
+        rawWsPath || auth.scope?.baseDir || auth.coordRecord?.repoRoot || auth.coordRecord?.workspacePath || '',
       rawWsKey: normRawWsKey || rawWsKey,
       rawCoordId: rawCoordId || auth.registeredCoordId,
       rawConvId,
       rawProjId,
     };
 
+    return { auth, db, isDbCtx, scopeCtx };
+  }
+
+  async function executeTaskAction(params = {}) {
+    const requestedAction = String(params?.action || '').trim().toLowerCase();
+    const canonicalAction = TASK_ACTION_ALIAS_MAP[requestedAction] || '';
+    if (!canonicalAction) {
+      throw new Error(
+        `Unsupported or missing task action: ${requestedAction || '(empty)'}. Expected one of: ${[...TASK_ACTION_SET].join(', ')}.`,
+      );
+    }
+
+    const { auth, db, isDbCtx, scopeCtx } = await authorizeCoordinatorActionScope(params, requestedAction);
+
+    const effectiveRegForAction =
+      isDbCtx && canonicalAction === 'task_list'
+        ? loadScopeTasksCtxFromDb(db, scopeCtx.scopeKey)
+        : auth.reg;
+
     const res = await runCanonicalTaskAction(canonicalAction, {
-      scopeCtx,
+      scopeCtx: { ...scopeCtx, reg: effectiveRegForAction },
       params,
-      reg: auth.reg,
+      reg: effectiveRegForAction,
     });
     return {
       ok: true,
@@ -2148,9 +5168,948 @@ export function createTaskService(deps) {
     };
   }
 
+  async function executeTaskDossierAction(params = {}) {
+    const requestedAction = String(params?.action || '').trim().toLowerCase();
+    const allowedActions = [
+      'init',
+      'attach_doc',
+      'detach_doc',
+      'refresh_by_coordinator',
+      'refresh_background',
+      'cancel_background_refresh',
+      'apply_background_refresh',
+      'dismiss_background_refresh',
+    ];
+    if (!allowedActions.includes(requestedAction)) {
+      throw buildDossierError(
+        `Unsupported or missing dossier action: ${requestedAction || '(empty)'}. Expected one of: ${allowedActions.join(', ')}.`,
+        { code: 'invalid_request', statusCode: 400 },
+      );
+    }
+
+    const { auth, db, scopeCtx } = await authorizeCoordinatorActionScope(
+      params,
+      `task_dossier_action(${requestedAction})`,
+    );
+    const activeDb = db || openStoreDb();
+    const briefPathOverride = typeof params.briefPath === 'string' ? params.briefPath : '';
+    const expectedProjId = scopeCtx.rawProjId || scopeCtx.projectId;
+
+    if (requestedAction === 'init') {
+      const existing = resolveScopedTaskInDb(activeDb, scopeCtx.scopeKey, params.taskId, {
+        expectedProjectId: expectedProjId,
+      });
+      const baseDir = resolveEffectiveBaseDir(scopeCtx);
+      const repoRoot = scopeCtx.scopeCoord?.repoRoot || baseDir;
+      const initRes = ensureTaskDossierFileInitialized({
+        db: activeDb,
+        task: existing,
+        baseDir,
+        repoRoot,
+        scopeKey: scopeCtx.scopeKey,
+        briefPath: briefPathOverride,
+      });
+      const singleCtx = buildSingleTaskFormatCtxFromDb(activeDb, initRes.task, [], {
+        preloadedCoord: scopeCtx.scopeCoord,
+      });
+      return {
+        ok: true,
+        action: requestedAction,
+        scopeKey: scopeCtx.scopeKey,
+        coordinatorId: auth.registeredCoordId,
+        created: initRes.created,
+        alreadyExisted: initRes.alreadyExisted,
+        task: formatFullTaskResult(initRes.task, singleCtx),
+        dossier: initRes.dossier,
+      };
+    }
+
+    if (requestedAction === 'attach_doc') {
+      const res = mutateAttachTaskDoc({ db: activeDb, scopeCtx, ...params });
+      return {
+        ok: true,
+        action: requestedAction,
+        scopeKey: scopeCtx.scopeKey,
+        coordinatorId: auth.registeredCoordId,
+        ...res,
+      };
+    }
+
+    if (requestedAction === 'detach_doc') {
+      const res = mutateDetachTaskDoc({ db: activeDb, scopeCtx, ...params });
+      return {
+        ok: true,
+        action: requestedAction,
+        scopeKey: scopeCtx.scopeKey,
+        coordinatorId: auth.registeredCoordId,
+        ...res,
+      };
+    }
+
+    if (requestedAction === 'refresh_background') {
+      const rawEngine = String(params.engine || '').trim().toLowerCase();
+      if (rawEngine && rawEngine !== 'antigravity' && rawEngine !== 'codex') {
+        throw buildDossierError(
+          `Invalid engine "${params.engine}". Expected "antigravity" or "codex".`,
+          { code: 'invalid_request', statusCode: 400 },
+        );
+      }
+      if (typeof dispatchThread !== 'function') {
+        throw new Error('dispatchThread is not configured.');
+      }
+
+      let curTask = resolveScopedTaskInDb(activeDb, scopeCtx.scopeKey, params.taskId, {
+        expectedProjectId: expectedProjId,
+      });
+      if (
+        curTask.lastDossierRefresh?.status === 'running' &&
+        curTask.lastDossierRefresh?.threadId &&
+        typeof probeTaskDossierRefreshThread === 'function'
+      ) {
+        const staleTid = curTask.lastDossierRefresh.threadId;
+        const probeRes = await probeTaskDossierRefreshThread(staleTid).catch(() => null);
+        if (probeRes?.alreadyArchived && probeRes.thread) {
+          syncTaskLastDossierRefreshFromArchivedThread(
+            activeDb,
+            scopeCtx,
+            curTask,
+            probeRes.thread,
+            briefPathOverride,
+          );
+        } else if (probeRes && probeRes.exists === false) {
+          const recoverLock = claimInFlightLockInDb(activeDb, {
+            lockKind: 'task_dossier_refresh',
+            lockKey: curTask.taskKey,
+            ownerPid: process.pid,
+            claimToken: randomUUID(),
+            state: 'active',
+            nowMs: Date.now(),
+            ttlMs: 5000,
+            isPidAliveFn: typeof isProcessAlive === 'function' ? isProcessAlive : undefined,
+          });
+          if (recoverLock.claimed) {
+            updateTaskLastDossierRefreshInDb(activeDb, curTask.taskKey, (cur) => {
+              if (!cur || cur.threadId !== staleTid || cur.status !== 'running') {
+                return undefined;
+              }
+              return {
+                ...cur,
+                status: 'failed',
+                finishedAt: new Date().toISOString(),
+                errorCode: 'thread_not_found',
+                error: 'Background dossier refresh thread no longer exists.',
+              };
+            });
+            releaseInFlightLockInDb(activeDb, {
+              lockKind: 'task_dossier_refresh',
+              lockKey: curTask.taskKey,
+              claimToken: recoverLock.claimToken,
+              preserveTombstone: false,
+            });
+          }
+        }
+        curTask = resolveScopedTaskInDb(activeDb, scopeCtx.scopeKey, params.taskId, {
+          expectedProjectId: expectedProjId,
+        });
+      }
+
+      if (curTask.lastDossierRefresh?.status === 'running') {
+        const existingPayload = buildTaskDossierPayloadFromDb(activeDb, scopeCtx, curTask, {
+          briefPathOverride,
+        });
+        return {
+          ok: true,
+          action: requestedAction,
+          scopeKey: scopeCtx.scopeKey,
+          coordinatorId: auth.registeredCoordId,
+          deduplicated: true,
+          backgroundRefresh: existingPayload.backgroundRefresh,
+          refresh: existingPayload.backgroundRefresh,
+          task: existingPayload.task,
+          dossier: existingPayload.dossier,
+        };
+      }
+
+      const lockClaimToken = randomUUID();
+      const startNowMs = Date.now();
+      const startedAt = new Date(startNowMs).toISOString();
+      const lockRes = claimInFlightLockInDb(activeDb, {
+        lockKind: 'task_dossier_refresh',
+        lockKey: curTask.taskKey,
+        ownerPid: process.pid,
+        claimToken: lockClaimToken,
+        state: 'active',
+        meta: {
+          taskKey: curTask.taskKey,
+          taskLocalId: getTaskDisplayId(curTask),
+          localId: '',
+          startedAt,
+        },
+        nowMs: startNowMs,
+        ttlMs: 120_000,
+        isPidAliveFn: typeof isProcessAlive === 'function' ? isProcessAlive : undefined,
+      });
+      if (!lockRes.claimed) {
+        const racedTask = resolveScopedTaskInDb(activeDb, scopeCtx.scopeKey, params.taskId, {
+          expectedProjectId: expectedProjId,
+        });
+        const racedPayload = buildTaskDossierPayloadFromDb(activeDb, scopeCtx, racedTask, {
+          briefPathOverride,
+        });
+        let holderMeta = {};
+        if (lockRes.existing?.meta_json) {
+          try {
+            holderMeta = JSON.parse(lockRes.existing.meta_json) || {};
+          } catch {
+            holderMeta = {};
+          }
+        }
+        const dedupBg =
+          racedPayload.backgroundRefresh && racedPayload.backgroundRefresh.status === 'running'
+            ? racedPayload.backgroundRefresh
+            : {
+                status: 'running',
+                threadId: String(holderMeta.threadId || ''),
+                localId: String(holderMeta.localId || ''),
+                conversationId: String(holderMeta.conversationId || ''),
+                engine: holderMeta.engine === 'codex' ? 'codex' : 'antigravity',
+                startedAt: String(holderMeta.startedAt || startedAt),
+                finishedAt: '',
+                baseSha256: String(holderMeta.baseSha256 || racedPayload.dossier.contentSha256 || ''),
+                currentSha256: String(racedPayload.dossier.contentSha256 || ''),
+                appliedAt: '',
+                errorCode: '',
+                error: '',
+                activeTool: '',
+                toolStepCount: 0,
+                hasCandidate: false,
+                candidateBytes: 0,
+                candidatePreview: '',
+                dismissedAt: '',
+              };
+        return {
+          ok: true,
+          action: requestedAction,
+          scopeKey: scopeCtx.scopeKey,
+          coordinatorId: auth.registeredCoordId,
+          deduplicated: true,
+          backgroundRefresh: dedupBg,
+          refresh: dedupBg,
+          task: racedPayload.task,
+          dossier: racedPayload.dossier,
+        };
+      }
+
+      let handedOffToThread = false;
+      try {
+        const baseDir = resolveEffectiveBaseDir(scopeCtx);
+        const repoRoot = scopeCtx.scopeCoord?.repoRoot || baseDir;
+        const loc = resolveTaskDossierLocation({
+          task: curTask,
+          baseDir,
+          scopeKey: scopeCtx.scopeKey,
+          briefPathOverride,
+        });
+        let dossierContent = '';
+        let baseSha256 = '';
+        if (loc.exists) {
+          if (loc.byteSize > TASK_DOSSIER_MAX_BYTES) {
+            throw buildDossierError(
+              `Existing dossier "${loc.relBriefPath}" exceeds 256 KB limit (${loc.byteSize} bytes).`,
+              { code: 'FILE_TOO_LARGE', statusCode: 400 },
+            );
+          }
+          dossierContent = normalizeEol(readFileSync(loc.absPath, 'utf8'));
+          baseSha256 = computeDossierContentSha256(dossierContent);
+        }
+
+        const linkedIds = Array.isArray(curTask.threadIds) ? curTask.threadIds : [];
+        const linkedRaw =
+          linkedIds.length > 0
+            ? queryThreadsByIds(activeDb, linkedIds, { includeTaskPrompt: false }).filter(
+                (th) => !isTaskDossierRefreshThread(th),
+              )
+            : [];
+        const singleCtx = buildSingleTaskFormatCtxFromDb(activeDb, curTask, linkedRaw, {
+          preloadedCoord: scopeCtx.scopeCoord,
+        });
+        const decoratedLinked = linkedRaw
+          .map((th) => decorateThreadRecord(th, singleCtx))
+          .filter(Boolean);
+
+        const appLoc = typeof resolveAppLocale === 'function' ? resolveAppLocale() : 'en';
+        const isZh = appLoc === 'zh-CN' || appLoc === 'zh-TW';
+        const taskLocalId = getTaskDisplayId(curTask);
+        const refreshPrompt = buildDossierRefreshPrompt({
+          task: curTask,
+          dossierContent,
+          briefPath: curTask.briefPath || loc.relBriefPath,
+          linkedThreads: decoratedLinked,
+          docs: curTask.docs,
+          userNote: params.message || params.reason || '',
+          locale: appLoc,
+          baseDir,
+          repoRoot,
+        });
+        const sideTitle = isZh
+          ? `[${taskLocalId}] 后台汇总任务档案`
+          : `[${taskLocalId}] Background Dossier Refresh`;
+        const targetProjectId =
+          scopeCtx.projectId && scopeCtx.projectId !== 'outside-of-project' ? scopeCtx.projectId : '';
+
+        const dispatched = await dispatchThread({
+          workspacePath: scopeCtx.workspacePath || baseDir || '',
+          workspaceKey: scopeCtx.scopeKey,
+          coordinatorId: auth.registeredCoordId,
+          projectId: targetProjectId,
+          title: sideTitle,
+          taskPrompt: refreshPrompt,
+          threadType: 'readonly',
+          createWorktree: false,
+          ...(rawEngine ? { engine: rawEngine } : {}),
+          ...(typeof params.model === 'string' && params.model.trim()
+            ? { model: params.model.trim() }
+            : {}),
+          ...(typeof params.reasoningEffort === 'string' && params.reasoningEffort.trim()
+            ? { reasoningEffort: params.reasoningEffort.trim() }
+            : {}),
+          taskId: curTask.taskKey,
+          purpose: THREAD_PURPOSE_TASK_DOSSIER_REFRESH,
+          skipTaskLink: true,
+          rawPromptMode: true,
+          extraMeta: {
+            dossierRefreshTaskKey: curTask.taskKey,
+            dossierRefreshTaskLocalId: taskLocalId,
+            dossierRefreshBriefPath: loc.relBriefPath,
+            dossierBaseSha256: baseSha256,
+            dossierBaseExists: loc.exists,
+            dossierRefreshStatus: 'running',
+            dossierRefreshStartedAt: startedAt,
+            dossierRefreshLockToken: lockClaimToken,
+          },
+        });
+        handedOffToThread = Boolean(dispatched?.threadId);
+
+        const actualEngine = dispatched.engine === 'codex' ? 'codex' : 'antigravity';
+        const actualLocalId = String(
+          getThreadDisplayId(dispatched) || dispatched.localId || dispatched.displayId || '',
+        ).trim();
+        const runningRecord = {
+          status: 'running',
+          threadId: dispatched.threadId,
+          localId: actualLocalId,
+          conversationId: String(dispatched.conversationId || ''),
+          engine: actualEngine,
+          startedAt,
+          finishedAt: '',
+          baseSha256,
+          currentSha256: baseSha256,
+          appliedAt: '',
+          errorCode: '',
+          error: '',
+          activeTool: String(dispatched.activeTool || ''),
+          toolStepCount: Number(dispatched.toolStepCount) || 0,
+          hasCandidate: false,
+          candidateBytes: 0,
+          candidatePreview: '',
+          dismissedAt: '',
+        };
+
+        updateTaskLastDossierRefreshInDb(activeDb, curTask.taskKey, (current) => {
+          if (
+            current &&
+            current.threadId === dispatched.threadId &&
+            current.status &&
+            current.status !== 'running'
+          ) {
+            return undefined;
+          }
+          return runningRecord;
+        });
+
+        const afterT = queryThreadById(activeDb, dispatched.threadId, { includeTaskPrompt: false });
+        if (
+          afterT &&
+          !afterT.archived &&
+          (afterT.runState === 'RUN_STATE_IDLE' || afterT.codex?.abnormalExit) &&
+          typeof finalizeTaskDossierRefreshThread === 'function'
+        ) {
+          await finalizeTaskDossierRefreshThread({
+            threadId: afterT.threadId,
+            exitCode: afterT.codex?.exitCode ?? null,
+            exitSignal: afterT.codex?.exitSignal || '',
+            canceled: Boolean(afterT.canceledAt || afterT.dossierCancelRequestedAt),
+          }).catch(() => {});
+        } else if (afterT && !afterT.archived && afterT.dossierRefreshStatus === 'running') {
+          claimInFlightLockInDb(activeDb, {
+            lockKind: 'task_dossier_refresh',
+            lockKey: curTask.taskKey,
+            ownerPid: process.pid,
+            claimToken: lockClaimToken,
+            allowSameClaimToken: 'existing_only',
+            state: 'active',
+            meta: {
+              taskKey: curTask.taskKey,
+              taskLocalId: getTaskDisplayId(curTask),
+              localId: actualLocalId,
+              threadId: dispatched.threadId,
+              conversationId: String(dispatched.conversationId || ''),
+              engine: actualEngine,
+              startedAt,
+              baseSha256,
+            },
+            nowMs: Date.now(),
+            ttlMs: 120_000,
+            isPidAliveFn: typeof isProcessAlive === 'function' ? isProcessAlive : undefined,
+          });
+        }
+
+        const refreshedTask = resolveScopedTaskInDb(activeDb, scopeCtx.scopeKey, params.taskId, {
+          expectedProjectId: expectedProjId,
+        });
+        const refreshedPayload = buildTaskDossierPayloadFromDb(activeDb, scopeCtx, refreshedTask, {
+          briefPathOverride,
+        });
+        return {
+          ok: true,
+          action: requestedAction,
+          scopeKey: scopeCtx.scopeKey,
+          coordinatorId: auth.registeredCoordId,
+          deduplicated: false,
+          backgroundRefresh: refreshedPayload.backgroundRefresh,
+          refresh: refreshedPayload.backgroundRefresh,
+          task: refreshedPayload.task,
+          dossier: refreshedPayload.dossier,
+        };
+      } catch (err) {
+        if (!handedOffToThread) {
+          try {
+            releaseInFlightLockInDb(activeDb, {
+              lockKind: 'task_dossier_refresh',
+              lockKey: curTask.taskKey,
+              claimToken: lockClaimToken,
+              preserveTombstone: false,
+            });
+          } catch {
+            // Best-effort lock cleanup
+          }
+        }
+        throw err;
+      }
+    }
+
+    if (requestedAction === 'cancel_background_refresh') {
+      const targetTask = resolveScopedTaskInDb(activeDb, scopeCtx.scopeKey, params.taskId, {
+        expectedProjectId: expectedProjId,
+      });
+      const explicitTid = String(params.threadId || '').trim();
+      const taskBg = targetTask?.lastDossierRefresh;
+      const targetThreadId =
+        explicitTid ||
+        (taskBg && taskBg.status === 'running' && taskBg.threadId ? String(taskBg.threadId).trim() : '');
+
+      if (!targetThreadId) {
+        if (taskBg && taskBg.status === 'running') {
+          throw buildDossierError(
+            'Background dossier refresh is still dispatching and cannot be canceled yet. Retry in a moment.',
+            { code: 'refresh_dispatching', statusCode: 409 },
+          );
+        }
+        const activeLock = queryActiveInFlightLockInDb(activeDb, {
+          lockKind: 'task_dossier_refresh',
+          lockKey: targetTask.taskKey,
+          nowMs: Date.now(),
+          pidGraceMs: 2000,
+          isPidAliveFn: typeof isProcessAlive === 'function' ? isProcessAlive : undefined,
+        });
+        if (activeLock) {
+          throw buildDossierError(
+            'Background dossier refresh is still dispatching and cannot be canceled yet. Retry in a moment.',
+            { code: 'refresh_dispatching', statusCode: 409 },
+          );
+        }
+        if (taskBg && taskBg.status && taskBg.status !== 'running') {
+          throw buildDossierError(
+            `Background dossier refresh is not running (status: ${taskBg.status}).`,
+            { code: 'refresh_not_running', statusCode: 409 },
+          );
+        }
+        throw buildDossierError('No running background dossier refresh found for this task.', {
+          code: 'refresh_not_found',
+          statusCode: 404,
+        });
+      }
+
+      let sideThread = queryThreadById(activeDb, targetThreadId, { includeTaskPrompt: false });
+      if (!sideThread) {
+        throw buildDossierError(
+          `Background dossier refresh thread "${targetThreadId}" not found.`,
+          { code: 'refresh_not_found', statusCode: 404 },
+        );
+      }
+      if (sideThread.workspaceKey && !isSameTaskScopeKey(sideThread.workspaceKey, scopeCtx.scopeKey)) {
+        throw buildDossierError(
+          `Cross-project access denied: thread "${targetThreadId}" belongs to a different project scope.`,
+          { code: 'forbidden_cross_project', statusCode: 403 },
+        );
+      }
+      if (
+        !isTaskDossierRefreshThread(sideThread) ||
+        (sideThread.dossierRefreshTaskKey && sideThread.dossierRefreshTaskKey !== targetTask.taskKey)
+      ) {
+        throw buildDossierError(
+          `Thread "${targetThreadId}" is not a background dossier refresh thread for task "${getTaskDisplayId(targetTask)}".`,
+          { code: 'invalid_request', statusCode: 400 },
+        );
+      }
+
+      if (sideThread.archived) {
+        if (
+          sideThread.dossierRefreshStatus === 'running' &&
+          typeof finalizeTaskDossierRefreshThread === 'function'
+        ) {
+          await finalizeTaskDossierRefreshThread({
+            threadId: sideThread.threadId,
+            canceled: true,
+          });
+        } else if (sideThread.dossierRefreshStatus !== 'canceled') {
+          throw buildDossierError(
+            `Background dossier refresh already finished with status "${sideThread.dossierRefreshStatus}".`,
+            { code: 'refresh_not_running', statusCode: 409 },
+          );
+        }
+      } else {
+        if (typeof cancelThread !== 'function') {
+          throw new Error('cancelThread is not configured.');
+        }
+        if (typeof finalizeTaskDossierRefreshThread !== 'function') {
+          throw new Error('finalizeTaskDossierRefreshThread is not configured.');
+        }
+        const cancelReqIso = new Date().toISOString();
+        updateThreadFieldsOptimistic(
+          activeDb,
+          sideThread.threadId,
+          { dossierCancelRequestedAt: cancelReqIso },
+          { nowIso: cancelReqIso },
+        );
+        let cancelErr = null;
+        try {
+          const cancelOut = await cancelThread({
+            threadId: sideThread.threadId,
+            workspacePath: scopeCtx.workspacePath || '',
+            workspaceKey: scopeCtx.scopeKey,
+            coordinatorId: auth.registeredCoordId,
+            projectId: scopeCtx.projectId || '',
+            killBackgroundTasks: true,
+            notifyParent: false,
+          });
+          if (cancelOut && cancelOut.ok === false) {
+            cancelErr = new Error(cancelOut.error || 'Failed to cancel background dossier refresh.');
+          }
+        } catch (err) {
+          cancelErr = err;
+        }
+        sideThread =
+          queryThreadById(activeDb, sideThread.threadId, { includeTaskPrompt: false }) || sideThread;
+        const cancelErrMsg = String(cancelErr?.message || cancelErr || '');
+        const isMissingConversationCancelErr =
+          Boolean(cancelErr) &&
+          /\bHTTP\s+404\b|(?:conversation|cascade|thread)(?:_id)?\s+not\s+found|\bnot_found\b/i.test(
+            cancelErrMsg,
+          ) &&
+          !/404\s+page\s+not\s+found|unimplemented|\bHTTP\s+(?:401|403|5\d\d)\b|ECONNREFUSED|ECONNRESET|ETIMEDOUT/i.test(
+            cancelErrMsg,
+          );
+        if (cancelErr && !sideThread.archived && !isMissingConversationCancelErr) {
+          throw cancelErr;
+        }
+        if (!sideThread.archived || sideThread.dossierRefreshStatus === 'running') {
+          await finalizeTaskDossierRefreshThread({
+            threadId: sideThread.threadId,
+            canceled: true,
+          });
+        } else if (sideThread.dossierRefreshStatus !== 'canceled') {
+          throw buildDossierError(
+            `Background dossier refresh already finished with status "${sideThread.dossierRefreshStatus}".`,
+            { code: 'refresh_not_running', statusCode: 409 },
+          );
+        }
+      }
+
+      const finalTask = resolveScopedTaskInDb(activeDb, scopeCtx.scopeKey, params.taskId, {
+        expectedProjectId: expectedProjId,
+      });
+      const finalPayload = buildTaskDossierPayloadFromDb(activeDb, scopeCtx, finalTask, {
+        briefPathOverride: briefPathOverride || sideThread.dossierRefreshBriefPath || '',
+      });
+      return {
+        ok: true,
+        action: requestedAction,
+        scopeKey: scopeCtx.scopeKey,
+        coordinatorId: auth.registeredCoordId,
+        backgroundRefresh: finalPayload.backgroundRefresh,
+        task: finalPayload.task,
+        dossier: finalPayload.dossier,
+      };
+    }
+
+    if (requestedAction === 'apply_background_refresh') {
+      if (
+        params.forceOverwrite !== undefined &&
+        !parseBooleanParam(params.forceOverwrite, false)
+      ) {
+        throw buildDossierError(
+          'forceOverwrite must be true when invoking apply_background_refresh.',
+          { code: 'invalid_request', statusCode: 400 },
+        );
+      }
+      if (typeof extractSideThreadRawOutput !== 'function') {
+        throw new Error('extractSideThreadRawOutput is not configured.');
+      }
+
+      const targetTask = resolveScopedTaskInDb(activeDb, scopeCtx.scopeKey, params.taskId, {
+        expectedProjectId: expectedProjId,
+      });
+      const explicitTid = String(params.threadId || '').trim();
+      const taskBg = targetTask?.lastDossierRefresh;
+      const sideThreadId = explicitTid || String(taskBg?.threadId || '').trim();
+      if (!sideThreadId) {
+        throw buildDossierError('No background dossier refresh candidate found for this task.', {
+          code: 'refresh_not_found',
+          statusCode: 404,
+        });
+      }
+
+      const sideThread = queryThreadById(activeDb, sideThreadId, { includeTaskPrompt: false });
+      if (!sideThread) {
+        throw buildDossierError(
+          `Background dossier refresh thread "${sideThreadId}" not found.`,
+          { code: 'refresh_not_found', statusCode: 404 },
+        );
+      }
+      if (sideThread.workspaceKey && !isSameTaskScopeKey(sideThread.workspaceKey, scopeCtx.scopeKey)) {
+        throw buildDossierError(
+          `Cross-project access denied: thread "${sideThreadId}" belongs to a different project scope.`,
+          { code: 'forbidden_cross_project', statusCode: 403 },
+        );
+      }
+      if (
+        !isTaskDossierRefreshThread(sideThread) ||
+        (sideThread.dossierRefreshTaskKey && sideThread.dossierRefreshTaskKey !== targetTask.taskKey)
+      ) {
+        throw buildDossierError(
+          `Thread "${sideThreadId}" is not a background dossier refresh thread for task "${getTaskDisplayId(targetTask)}".`,
+          { code: 'invalid_request', statusCode: 400 },
+        );
+      }
+
+      const effectiveSideStatus = String(sideThread.dossierRefreshStatus || taskBg?.status || '').trim();
+      if (!sideThread.archived || effectiveSideStatus === 'running') {
+        throw buildDossierError(
+          'Cannot apply candidate while background dossier refresh is still running.',
+          { code: 'refresh_running', statusCode: 409 },
+        );
+      }
+      if (!sideThread.dossierCandidateSha256) {
+        throw buildDossierError(
+          'Background dossier refresh has no valid candidate output to apply.',
+          { code: 'no_candidate', statusCode: 409 },
+        );
+      }
+      if (effectiveSideStatus !== 'conflict') {
+        throw buildDossierError(
+          `Cannot apply background dossier refresh in status "${effectiveSideStatus}". Expected "conflict".`,
+          {
+            code: effectiveSideStatus === 'applied' ? 'already_applied' : 'invalid_state',
+            statusCode: 409,
+          },
+        );
+      }
+
+      const rawOut = extractSideThreadRawOutput(sideThread);
+      const extracted = extractDossierBlockFromText(rawOut?.rawText || '');
+      if (!extracted.ok || extracted.sha256 !== sideThread.dossierCandidateSha256) {
+        throw buildDossierError(
+          'Stored candidate dossier checksum does not match extracted assistant output.',
+          { code: 'candidate_mismatch', statusCode: 409 },
+        );
+      }
+
+      const baseDir = resolveEffectiveBaseDir(scopeCtx);
+      const repoRoot = scopeCtx.scopeCoord?.repoRoot || baseDir;
+      const effectiveBriefPath = String(
+        briefPathOverride || sideThread.dossierRefreshBriefPath || targetTask.briefPath || '',
+      ).trim();
+      const hasExpectedCurrent =
+        params.expectedCurrentSha256 !== undefined && params.expectedCurrentSha256 !== null;
+      const expectedCurrentSha = hasExpectedCurrent ? String(params.expectedCurrentSha256) : undefined;
+      const nowIso = new Date().toISOString();
+
+      const writeRes = updateTaskDossierSection({
+        db: activeDb,
+        task: targetTask,
+        baseDir,
+        repoRoot,
+        scopeKey: scopeCtx.scopeKey,
+        briefPath: effectiveBriefPath,
+        section: 'full',
+        mode: 'replace',
+        content: extracted.content,
+        createIfMissing: true,
+        expectedBaseSha256: expectedCurrentSha,
+        nowIso,
+      });
+
+      if (writeRes.conflict) {
+        updateTaskLastDossierRefreshInDb(activeDb, targetTask.taskKey, (current) => {
+          if (!current || (current.threadId && current.threadId !== sideThread.threadId)) {
+            return undefined;
+          }
+          return {
+            ...current,
+            currentSha256: String(writeRes.currentSha256 || ''),
+          };
+        });
+        const conflictTask = resolveScopedTaskInDb(activeDb, scopeCtx.scopeKey, params.taskId, {
+          expectedProjectId: expectedProjId,
+        });
+        const conflictPayload = buildTaskDossierPayloadFromDb(activeDb, scopeCtx, conflictTask, {
+          briefPathOverride: effectiveBriefPath,
+        });
+        const conflictErr = buildDossierError(
+          'Task dossier changed on disk again since the conflict was detected.',
+          { code: 'dossier_conflict', statusCode: 409 },
+        );
+        conflictErr.backgroundRefresh = conflictPayload.backgroundRefresh;
+        conflictErr.dossier = conflictPayload.dossier;
+        conflictErr.task = conflictPayload.task;
+        conflictErr.currentSha256 = String(writeRes.currentSha256 || '');
+        conflictErr.expectedCurrentSha256 = String(expectedCurrentSha ?? '');
+        throw conflictErr;
+      }
+
+      const appliedAt = nowIso;
+      const appliedSha = String(writeRes.dossier?.contentSha256 || extracted.sha256 || '');
+      const candidateBytes = Buffer.byteLength(extracted.content, 'utf8');
+      updateThreadFieldsOptimistic(
+        activeDb,
+        sideThread.threadId,
+        {
+          dossierRefreshStatus: 'applied',
+          dossierAppliedAt: appliedAt,
+          dossierErrorCode: '',
+          dossierError: '',
+        },
+        { nowIso: appliedAt },
+      );
+
+      updateTaskLastDossierRefreshInDb(activeDb, targetTask.taskKey, (current) => {
+        if (
+          current &&
+          current.threadId &&
+          current.threadId !== sideThread.threadId &&
+          current.status === 'running'
+        ) {
+          return undefined;
+        }
+        return {
+          status: 'applied',
+          threadId: sideThread.threadId,
+          localId: getThreadDisplayId(sideThread) || sideThread.localId || sideThread.threadId,
+          conversationId: sideThread.conversationId || '',
+          engine: sideThread.engine === 'codex' ? 'codex' : 'antigravity',
+          startedAt: String(sideThread.dossierRefreshStartedAt || current?.startedAt || appliedAt),
+          finishedAt: String(sideThread.dossierRefreshFinishedAt || current?.finishedAt || appliedAt),
+          baseSha256: String(sideThread.dossierBaseSha256 || current?.baseSha256 || ''),
+          currentSha256: appliedSha,
+          appliedAt,
+          errorCode: '',
+          error: '',
+          activeTool: '',
+          toolStepCount: Number(sideThread.toolStepCount ?? current?.toolStepCount) || 0,
+          hasCandidate: true,
+          candidateBytes,
+          candidatePreview:
+            String(current?.candidatePreview || '') ||
+            (extracted.content.length > 400
+              ? `${extracted.content.slice(0, 397).trimEnd()}...`
+              : extracted.content),
+          candidateSha256: extracted.sha256,
+          dismissedAt: '',
+        };
+      });
+
+      const finalTask = resolveScopedTaskInDb(activeDb, scopeCtx.scopeKey, params.taskId, {
+        expectedProjectId: expectedProjId,
+      });
+      const finalPayload = buildTaskDossierPayloadFromDb(activeDb, scopeCtx, finalTask, {
+        briefPathOverride: effectiveBriefPath,
+      });
+      return {
+        ok: true,
+        action: requestedAction,
+        scopeKey: scopeCtx.scopeKey,
+        coordinatorId: auth.registeredCoordId,
+        backgroundRefresh: finalPayload.backgroundRefresh,
+        task: finalPayload.task,
+        dossier: finalPayload.dossier,
+      };
+    }
+
+    if (requestedAction === 'dismiss_background_refresh') {
+      const targetTask = resolveScopedTaskInDb(activeDb, scopeCtx.scopeKey, params.taskId, {
+        expectedProjectId: expectedProjId,
+      });
+      const curBg = targetTask?.lastDossierRefresh;
+      const filterTid = String(params.threadId || '').trim();
+
+      if (curBg && curBg.status === 'running') {
+        throw buildDossierError(
+          'Cannot dismiss a running background dossier refresh. Cancel it first.',
+          { code: 'refresh_running', statusCode: 409 },
+        );
+      }
+
+      if (curBg && curBg.status) {
+        if (filterTid && curBg.threadId && curBg.threadId !== filterTid) {
+          throw buildDossierError(
+            `Background dossier refresh "${filterTid}" does not match current task record.`,
+            { code: 'refresh_not_found', statusCode: 404 },
+          );
+        }
+        const dismissedIso = new Date().toISOString();
+        updateTaskLastDossierRefreshInDb(activeDb, targetTask.taskKey, (current) => {
+          if (!current || !current.status || current.status === 'running') return undefined;
+          if (filterTid && current.threadId && current.threadId !== filterTid) return undefined;
+          return {
+            ...current,
+            dismissedAt: current.dismissedAt || dismissedIso,
+          };
+        });
+      }
+
+      const finalTask = resolveScopedTaskInDb(activeDb, scopeCtx.scopeKey, params.taskId, {
+        expectedProjectId: expectedProjId,
+      });
+      const finalPayload = buildTaskDossierPayloadFromDb(activeDb, scopeCtx, finalTask, {
+        briefPathOverride,
+      });
+      return {
+        ok: true,
+        action: requestedAction,
+        scopeKey: scopeCtx.scopeKey,
+        coordinatorId: auth.registeredCoordId,
+        backgroundRefresh: finalPayload.backgroundRefresh,
+        task: finalPayload.task,
+        dossier: finalPayload.dossier,
+      };
+    }
+
+    // refresh_by_coordinator: read task + linked threads OUTSIDE write lock before RPC
+    const registeredCoordId = String(auth.registeredCoordId || '').trim();
+    if (!registeredCoordId) {
+      throw new Error(
+        'No active Coordinator conversation found for this project scope. Bind a Coordinator first.',
+      );
+    }
+    const targetTask = resolveScopedTaskInDb(activeDb, scopeCtx.scopeKey, params.taskId, {
+      expectedProjectId: scopeCtx.rawProjId || scopeCtx.projectId,
+    });
+    const linkedIds = Array.isArray(targetTask.threadIds) ? targetTask.threadIds : [];
+    const linkedThreads =
+      linkedIds.length > 0
+        ? queryThreadsByIds(activeDb, linkedIds, { includeTaskPrompt: false })
+        : [];
+    const singleCtx = buildSingleTaskFormatCtxFromDb(activeDb, targetTask, linkedThreads, {
+      preloadedCoord: scopeCtx.scopeCoord,
+    });
+    const decoratedThreads = linkedThreads
+      .map((th) => decorateThreadRecord(th, singleCtx))
+      .filter(Boolean);
+
+    const loc = resolveTaskDossierLocation({
+      task: targetTask,
+      baseDir: resolveEffectiveBaseDir(scopeCtx),
+      scopeKey: scopeCtx.scopeKey,
+    });
+    const appLoc = typeof resolveAppLocale === 'function' ? resolveAppLocale() : 'en';
+    const isZh = appLoc === 'zh-CN' || appLoc === 'zh-TW';
+    const localId = getTaskDisplayId(targetTask);
+    const threadLines = decoratedThreads.map((th) => {
+      const tid = getThreadDisplayId(th) || th.localId || th.threadId;
+      const st = th.archived ? 'archived' : th.bucket || th.runState || 'idle';
+      const summary = sanitizeSingleLineTaskText(th.lastSummary || th.completionSummary || '', 120);
+      return `- \`${tid}\` [${st}] ${sanitizeSingleLineTaskText(th.title || '', 80)}${summary ? ` — ${summary}` : ''}`;
+    });
+    const userNote = sanitizeSingleLineTaskText(params.message || params.reason || '', 240);
+    const messageLines = isZh
+      ? [
+          `[TASK_DOSSIER_REFRESH_REQUEST] 请整理并更新任务 **\`${localId}\`**（${targetTask.title}）的任务档案。`,
+          `- **任务状态**: \`${targetTask.status}\`${targetTask.issueRef ? ` | **Issue**: \`${targetTask.issueRef}\`` : ''}`,
+          `- **档案路径**: \`${targetTask.briefPath || loc.defaultBriefPath}\``,
+          userNote ? `- **补充说明**: ${userNote}` : '',
+          `- **关联线程 (${decoratedThreads.length})**:`,
+          ...(threadLines.length > 0 ? threadLines : ['- （暂无关联线程）']),
+          '',
+          `请审阅上述线程进展与产出，调用 \`manage_tasks(action="update_dossier", taskId="${localId}", ...)\`（及按需 \`attach_doc\`）更新最新背景、方案、时间线与待办路线图。`,
+        ].filter(Boolean)
+      : [
+          `[TASK_DOSSIER_REFRESH_REQUEST] Please consolidate and refresh the task dossier for **\`${localId}\`** (${targetTask.title}).`,
+          `- **Status**: \`${targetTask.status}\`${targetTask.issueRef ? ` | **Issue**: \`${targetTask.issueRef}\`` : ''}`,
+          `- **Dossier Path**: \`${targetTask.briefPath || loc.defaultBriefPath}\``,
+          userNote ? `- **Note**: ${userNote}` : '',
+          `- **Linked Threads (${decoratedThreads.length})**:`,
+          ...(threadLines.length > 0 ? threadLines : ['- (none)']),
+          '',
+          `Please review the linked thread progress and call \`manage_tasks(action="update_dossier", taskId="${localId}", ...)\` (and \`attach_doc\` if needed) to update background, solution, timeline, and roadmap todos.`,
+        ].filter(Boolean);
+
+    if (typeof invokeAgentApiSend !== 'function') {
+      throw new Error('invokeAgentApiSend is not configured.');
+    }
+    const targetProjectId =
+      scopeCtx.projectId && scopeCtx.projectId !== 'outside-of-project' ? scopeCtx.projectId : '';
+    const sendTitle = isZh ? `整理任务档案 ${localId}` : `Refresh Task Dossier ${localId}`;
+    try {
+      await invokeAgentApiSend({
+        conversationId: registeredCoordId,
+        message: messageLines.join('\n'),
+        title: sendTitle,
+        projectId: targetProjectId,
+        timeoutMs: 12000,
+      });
+    } catch (err) {
+      if (targetProjectId && !err?.isTimeout && err?.code !== 'ENOENT') {
+        await invokeAgentApiSend({
+          conversationId: registeredCoordId,
+          message: messageLines.join('\n'),
+          title: sendTitle,
+          projectId: '',
+          timeoutMs: 10000,
+        });
+      } else {
+        throw err;
+      }
+    }
+
+    return {
+      ok: true,
+      action: requestedAction,
+      scopeKey: scopeCtx.scopeKey,
+      coordinatorId: registeredCoordId,
+      taskId: localId,
+      briefPath: targetTask.briefPath || loc.defaultBriefPath,
+      threadCount: decoratedThreads.length,
+      sentAt: new Date().toISOString(),
+    };
+  }
+
   return {
     manageTasks,
     listTasksForScope,
     executeTaskAction,
+    getTaskDossierForScope,
+    readTaskDossierDocForScope,
+    executeTaskDossierAction,
   };
 }

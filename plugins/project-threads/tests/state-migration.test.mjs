@@ -6,16 +6,20 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
-  rmSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
-import { pathToFileURL } from 'node:url';
 
+import {
+  buildTestChildEnv,
+  makeTestTempDir,
+  removeTestTempDir,
+} from './helpers/test-tmp.mjs';
+
+import { DB_FILENAME } from '../lib/db.mjs';
 import { getCodexEventsPath, getCodexRunDir } from '../lib/engines/codex-events.mjs';
 import { getStateDir } from '../lib/ls-client.mjs';
 import {
@@ -30,14 +34,11 @@ import {
   remapLegacyStatePath,
   resetStateMigrationCache,
 } from '../lib/migration.mjs';
+import { exportDatabaseToLegacyJson } from '../lib/sqlite-migration.mjs';
 import { loadRegistry, loadSettings, saveRegistry } from '../lib/store.mjs';
 
 function makeTempDir(t, prefix = 'apt-mig-') {
-  const dir = join(
-    tmpdir(),
-    `${prefix}${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
-  );
-  mkdirSync(dir, { recursive: true });
+  const dir = makeTestTempDir(prefix);
   const prevAppData = process.env.ANTIGRAVITY_APP_DATA_DIR;
   const prevDisable = process.env.APT_DISABLE_AUTO_MIGRATION;
   process.env.ANTIGRAVITY_APP_DATA_DIR = dir;
@@ -56,6 +57,7 @@ function makeTempDir(t, prefix = 'apt-mig-') {
     } else {
       process.env.APT_DISABLE_AUTO_MIGRATION = prevDisable;
     }
+    removeTestTempDir(dir);
   });
 
   return dir;
@@ -284,8 +286,8 @@ test('multi-process concurrent startup acquires lock cleanly and completes lossl
   const wsDir = join(appDataDir, 'ws-conc');
   seedLegacyState(appDataDir, wsDir);
 
-  const lsClientUrl = pathToFileURL(join(process.cwd(), 'lib', 'ls-client.mjs')).href;
-  const storeUrl = pathToFileURL(join(process.cwd(), 'lib', 'store.mjs')).href;
+  const lsClientUrl = new URL('../lib/ls-client.mjs', import.meta.url).href;
+  const storeUrl = new URL('../lib/store.mjs', import.meta.url).href;
   const workerScript = `
     import { getStateDir } from ${JSON.stringify(lsClientUrl)};
     import { loadRegistry, loadSettings } from ${JSON.stringify(storeUrl)};
@@ -306,11 +308,10 @@ test('multi-process concurrent startup acquires lock cleanly and completes lossl
         process.execPath,
         ['--input-type=module', '-e', workerScript],
         {
-          env: {
-            ...process.env,
+          env: buildTestChildEnv({
             ANTIGRAVITY_APP_DATA_DIR: appDataDir,
             APT_TEST_ROLE: role,
-          },
+          }),
           stdio: ['ignore', 'pipe', 'pipe'],
         },
       );
@@ -472,8 +473,9 @@ test('loadRegistry and codex-events self-heal remaining legacy path references a
   assert.equal(resolve(healed.threads['thr-009'].codex.runDir), resolve(newRunDir));
   assert.equal(resolve(healed.threads['thr-009'].codex.eventsFile), resolve(newEventsFile));
 
-  const onDisk = JSON.parse(readFileSync(join(targetDir, 'registry.json'), 'utf8'));
-  assert.equal(resolve(onDisk.coordinators['k-heal'].memoryPath), resolve(newMemFile));
+  assert.equal(existsSync(join(targetDir, DB_FILENAME)), true);
+  const exportedOnDisk = exportDatabaseToLegacyJson(targetDir);
+  assert.equal(resolve(exportedOnDisk.registry.coordinators['k-heal'].memoryPath), resolve(newMemFile));
 });
 
 test('P0-2 & P2-3(2): orphaned paths, symlinked/transient registry targets do not trigger false rollback', (t) => {

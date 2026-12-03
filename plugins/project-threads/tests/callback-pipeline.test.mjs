@@ -3,7 +3,6 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
@@ -11,11 +10,17 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { buildTestChildEnv, makeTestTempDir, removeTestTempDir } from './helpers/test-tmp.mjs';
 
+import {
+  claimCompletionSyncLocksInDb,
+  openStoreDb,
+  queryCompletionSyncLocksByThread,
+  releaseCompletionSyncLocksInDb,
+} from '../lib/db.mjs';
 import { resolveAgentApiExe, resolveLsEndpoint } from '../lib/ls-client.mjs';
 import {
   invokeAgentApiSend,
@@ -26,7 +31,7 @@ import {
 } from '../lib/store.mjs';
 
 function createTempAntigravityEnv(t, prefix = 'pt-cb-') {
-  const tempRoot = mkdtempSync(join(tmpdir(), prefix));
+  const tempRoot = makeTestTempDir(prefix);
   const geminiDir = join(tempRoot, '.gemini');
   const appDataDir = join(geminiDir, 'antigravity');
   const stateDir = join(appDataDir, 'apt');
@@ -52,7 +57,7 @@ function createTempAntigravityEnv(t, prefix = 'pt-cb-') {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
-    rmSync(tempRoot, { recursive: true, force: true });
+    removeTestTempDir(tempRoot);
   });
 
   return { tempRoot, geminiDir, appDataDir, stateDir };
@@ -241,13 +246,25 @@ test('syncCompletionToCoordinator leaves retry state clean on failure and persis
   assert.equal(tAfterFail.notifiedCoordinatorAt || '', '');
 
   const claimsDir = join(stateDir, 'sync-claims');
-  const remainingClaims = existsSync(claimsDir) ? readdirSync(claimsDir) : [];
-  assert.deepEqual(remainingClaims, [], 'failed sync must release all claim files');
+  const remainingClaimFiles = existsSync(claimsDir) ? readdirSync(claimsDir) : [];
+  assert.deepEqual(remainingClaimFiles, [], 'Stage 2 must not write sync-claims disk files');
+  const db = openStoreDb();
+  const activeLocksAfterFail = queryCompletionSyncLocksByThread(db, 'thr-010').filter(
+    (r) => r.state === 'active',
+  );
+  assert.deepEqual(activeLocksAfterFail, [], 'failed sync must release all active SQLite sync_claim locks');
 
-  // Step 2: Active concurrent claim returns already_claimed without poisoning sync markers
-  mkdirSync(claimsDir, { recursive: true });
-  const activeClaim = join(claimsDir, 'thr-010-step-5.claim');
-  writeFileSync(activeClaim, `${JSON.stringify({ pid: process.pid, at: new Date().toISOString() })}\n`);
+  // Step 2: Active concurrent SQLite sync_claim returns already_claimed without poisoning sync markers
+  const activeClaimRes = claimCompletionSyncLocksInDb(db, {
+    keys: ['thr-010:step:5'],
+    threadId: 'thr-010',
+    stepIndex: 5,
+    ownerPid: process.pid,
+    claimToken: 'tok-active-1',
+    nowMs: Date.now(),
+    ttlMs: 30_000,
+  });
+  assert.equal(activeClaimRes.claimed, true);
   const claimedRes = await syncCompletionToCoordinator({ threadId: 'thr-010', force: false });
   assert.equal(claimedRes.synced, false);
   assert.equal(claimedRes.reason, 'already_claimed');
@@ -255,7 +272,11 @@ test('syncCompletionToCoordinator leaves retry state clean on failure and persis
   assert.equal(regWhileClaimed.threads['thr-010'].lastSyncedStepIndex, undefined);
   assert.equal(regWhileClaimed.threads['thr-010'].pushedToCoordinatorAt || '', '');
   assert.equal(regWhileClaimed.threads['thr-010'].notifiedCoordinatorAt || '', '');
-  rmSync(activeClaim, { force: true });
+  releaseCompletionSyncLocksInDb(db, {
+    keys: ['thr-010:step:5'],
+    claimToken: 'tok-active-1',
+    states: ['active'],
+  });
 
   // Step 3: Retry succeeds, persists markers, and deduplicates subsequent calls
   const sendLog = join(tempRoot, 'send-calls.jsonl');
@@ -314,14 +335,21 @@ test('syncCompletionToCoordinator leaves retry state clean on failure and persis
   };
   saveRegistry(reg2);
 
-  const staleClaim = join(claimsDir, 'thr-011-step-2.claim');
-  writeFileSync(staleClaim, `${JSON.stringify({ pid: 999999999, at: '2026-11-27T00:00:00Z' })}\n`);
-  const staleTime = new Date(Date.now() - 5000);
-  utimesSync(staleClaim, staleTime, staleTime);
+  const deadPidClaim = claimCompletionSyncLocksInDb(openStoreDb(), {
+    keys: ['thr-011:step:2'],
+    threadId: 'thr-011',
+    stepIndex: 2,
+    ownerPid: 999999999,
+    claimToken: 'tok-dead-pid',
+    nowMs: Date.now() - 5000,
+    ttlMs: 30_000,
+  });
+  assert.equal(deadPidClaim.claimed, true);
 
   const reclaimedRes = await syncCompletionToCoordinator({ threadId: 'thr-011', force: false, timeoutMs: 5000 });
   assert.equal(reclaimedRes.synced, true);
   assert.equal(loadRegistry().threads['thr-011'].lastSyncedStepIndex, 2);
+  assert.equal(existsSync(join(stateDir, 'sync-claims')), false, 'Stage 2 must not create sync-claims dir');
 
   // Step 5: syncThreads keeps retrying a thread created before PROCESS_BOOT_ISO when initial sync fails
   const workerConv3 = 'conv-worker-00000012';
@@ -541,7 +569,8 @@ test('resolveLsEndpoint falls back to live daemon/hub_*.json when ls-endpoint.js
   assert.equal(epFresh?.csrfToken, 'session-token');
 });
 
-test('hooks.json and hook runner scripts satisfy cross-platform invocation and line-ending requirements', () => {
+test('hooks.json and hook runner scripts satisfy cross-platform invocation and line-ending requirements', (t) => {
+  const env = createTempAntigravityEnv(t, 'pt-cb-hooks-');
   const hooks = JSON.parse(readFileSync(new URL('../hooks.json', import.meta.url), 'utf8'));
   const lifecycle = hooks['apt-lifecycle'];
   assert.equal(lifecycle.enabled, true);
@@ -584,6 +613,13 @@ test('hooks.json and hook runner scripts satisfy cross-platform invocation and l
 
   if (process.platform === 'win32') {
     const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+    const hookChildEnv = buildTestChildEnv(
+      {
+        ANTIGRAVITY_GEMINI_DIR: env.geminiDir,
+        ANTIGRAVITY_APP_DATA_DIR: env.appDataDir,
+      },
+      { tempRoot: env.tempRoot },
+    );
     for (const [cmd, expectedOut] of [
       [lifecycle.PreInvocation[0].command, '{}'],
       [lifecycle.PreToolUse[0].hooks[0].command, '{"decision":"allow"}'],
@@ -592,6 +628,7 @@ test('hooks.json and hook runner scripts satisfy cross-platform invocation and l
       const res = spawnSync(cmd, {
         shell: true,
         cwd: repoRoot,
+        env: hookChildEnv,
         input: '{}',
         encoding: 'utf8',
       });
@@ -601,10 +638,14 @@ test('hooks.json and hook runner scripts satisfy cross-platform invocation and l
     }
 
     // Also verify run-hook.cmd works cleanly when PATH lacks node (standard paths / fallback)
-    const cleanPathEnv = {
-      ...process.env,
-      PATH: join(process.env.SystemRoot || 'C:\\Windows', 'System32'),
-    };
+    const cleanPathEnv = buildTestChildEnv(
+      {
+        ANTIGRAVITY_GEMINI_DIR: env.geminiDir,
+        ANTIGRAVITY_APP_DATA_DIR: env.appDataDir,
+        PATH: join(process.env.SystemRoot || 'C:\\Windows', 'System32'),
+      },
+      { tempRoot: env.tempRoot },
+    );
     const noPathRes = spawnSync(
       'cmd.exe',
       ['/d', '/c', join(repoRoot, 'scripts', 'run-hook.cmd'), 'Stop'],

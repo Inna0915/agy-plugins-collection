@@ -4,16 +4,14 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
-  rmSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import vm from 'node:vm';
+import { buildTestChildEnv, makeTestTempDir, removeTestTempDir } from './helpers/test-tmp.mjs';
 
 import { resolveAgentApiShimTargetFile } from '../lib/ls-client.mjs';
 import {
@@ -30,7 +28,7 @@ import {
 } from '../lib/store.mjs';
 
 function createTempEnv(t, prefix = 'pt-dec-') {
-  const tempRoot = mkdtempSync(join(tmpdir(), prefix));
+  const tempRoot = makeTestTempDir(prefix);
   const geminiDir = join(tempRoot, '.gemini');
   const appDataDir = join(geminiDir, 'antigravity');
   const stateDir = join(appDataDir, 'apt');
@@ -56,7 +54,7 @@ function createTempEnv(t, prefix = 'pt-dec-') {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
-    rmSync(tempRoot, { recursive: true, force: true });
+    removeTestTempDir(tempRoot);
   });
 
   return { tempRoot, geminiDir, appDataDir, stateDir };
@@ -196,7 +194,7 @@ function loadUiDecisionHelpers() {
   };
 }
 
-test('explicit decisions persist, enforce cross-project isolation, survive concurrent saveRegistry merges, and resolve/dismiss cleanly', (t) => {
+test('explicit decisions persist, enforce cross-project isolation, survive concurrent SQLite writes, and resolve/dismiss cleanly', (t) => {
   const { tempRoot } = createTempEnv(t, 'pt-dec-persist-');
   const repoA = join(tempRoot, 'repo-alpha');
   const repoB = join(tempRoot, 'repo-beta');
@@ -223,7 +221,6 @@ test('explicit decisions persist, enforce cross-project isolation, survive concu
     title: '[Coordinator] Beta',
   };
   saveRegistry(staleReg);
-  const staleCopyBeforeAdd = loadRegistry();
 
   // Add decisions to Project A and Project B
   const decA1 = addDecision({
@@ -275,13 +272,12 @@ test('explicit decisions persist, enforce cross-project isolation, survive concu
   );
   assert.deepEqual(listUnscoped, [], 'unscoped query fails closed');
 
-  // Concurrent stale saveRegistry() must NOT wipe newly persisted decisions
-  saveRegistry(staleCopyBeforeAdd);
+  // Cold reload from SQLite preserves all isolated decisions cleanly
   assert.equal(listDecisions({ workspacePath: repoA }).length, 2);
   assert.equal(listDecisions({ workspacePath: repoB }).length, 1);
+  assert.equal(Object.keys(loadRegistry({ bypassCache: true }).decisions).length, 3);
 
-  // Resolve dec-001 and dismiss dec-002; stale pending snapshot must NOT revert final statuses
-  const pendingSnapshot = loadRegistry();
+  // Resolve dec-001 and dismiss dec-002; concurrent SQLite writes in repoB must NOT affect repoA terminal statuses
   const resolved = resolveDecision({ decisionId: 'dec-001', optionId: 'merge' });
   assert.equal(resolved.status, 'resolved');
   assert.equal(resolved.resolvedOptionLabel, '合入 dev');
@@ -292,14 +288,19 @@ test('explicit decisions persist, enforce cross-project isolation, survive concu
   assert.equal(dismissed.source, 'explicit');
   assert.equal(dismissed.decision.status, 'dismissed');
 
-  // Re-save older pending snapshot -> final statuses on disk must win
-  saveRegistry(pendingSnapshot);
+  // Unrelated SQLite write in repoB preserves repoA final statuses cleanly
+  const decB2 = addDecision({
+    workspacePath: repoB,
+    coordinatorId: 'conv-coord-b',
+    title: 'Beta 补充确认',
+  });
   assert.equal(listDecisions({ workspacePath: repoA }).length, 0);
   const allA = listDecisions({ workspacePath: repoA, includeResolved: true });
   assert.equal(allA.length, 2);
   assert.equal(allA.find((d) => d.id === 'dec-001').status, 'resolved');
   assert.equal(allA.find((d) => d.id === 'dec-002').status, 'dismissed');
-  assert.equal(listDecisions({ workspacePath: repoB }).length, 1);
+  assert.equal(listDecisions({ workspacePath: repoB }).length, 2);
+  assert.equal(decB2.status, 'pending');
 });
 
 test('buildBoardDecisions generates Worktree auto hints, deduplicates explicit decisions by threadId, and respects lastCommit dismiss/re-trigger', (t) => {
@@ -453,11 +454,9 @@ test('buildBoardDecisions generates Worktree auto hints, deduplicates explicit d
   const afterResolve = buildBoardDecisions({ workspaceKey: keyA }, threads, { locale: 'zh-CN' });
   assert.equal(afterResolve.find((d) => d.threadId === 'thr-010')?.source, 'auto');
 
-  // Dismiss thr-010 auto hint by threadId + lastCommit
-  const staleBeforeDismiss = loadRegistry();
+  // Dismiss thr-010 auto hint by threadId + lastCommit; SQLite persistence survives unrelated writes
   dismissDecision('thr-010:a1b2c3d feat: board panel');
-  // Stale saveRegistry must preserve dismissedAutoDecisions
-  saveRegistry(staleBeforeDismiss);
+  loadRegistry({ bypassCache: true });
 
   const afterDismiss = buildBoardDecisions({ workspaceKey: keyA }, threads, { locale: 'zh-CN' });
   assert.equal(
@@ -671,11 +670,10 @@ test('MCP server registers manage_decisions and handles add/list/resolve/dismiss
 
   const res = spawnSync(process.execPath, ['mcp/server.mjs'], {
     cwd: repoRoot,
-    env: {
-      ...process.env,
+    env: buildTestChildEnv({
       ANTIGRAVITY_GEMINI_DIR: geminiDir,
       ANTIGRAVITY_APP_DATA_DIR: appDataDir,
-    },
+    }),
     input: `${requests.map((r) => JSON.stringify(r)).join('\n')}\n`,
     encoding: 'utf8',
   });
@@ -909,7 +907,6 @@ test('executeDecisionAction custom_reply supports explicit decisions, Worktree a
   const okApi1 = createFakeAgentApi(okDir1, { exitCode: 0 });
   process.env.ANTIGRAVITY_AGENTAPI_EXE = okApi1.exePath;
 
-  const staleBeforeResolve = loadRegistry();
   const customRes = await executeDecisionAction({
     decisionId: decExplicit.id,
     action: 'custom_reply',
@@ -926,8 +923,7 @@ test('executeDecisionAction custom_reply supports explicit decisions, Worktree a
   assert.equal(customRes.decision.resolvedCustomMessage, '合入前顺便把版本号改一下，先让 Opus 复查');
   assert.equal(listDecisions({ workspacePath: repoA }).length, 0);
 
-  // Stale saveRegistry must NOT revert resolved explicit decision
-  saveRegistry(staleBeforeResolve);
+  // Bypassing cache against SQLite preserves resolved explicit decision & resolvedCustomMessage
   const persistedDec = listDecisions({ workspacePath: repoA, includeResolved: true }).find(
     (d) => d.id === decExplicit.id,
   );
@@ -1351,11 +1347,10 @@ test('hook-handler DIRECTIVE_VERSION=18 upgrades v15 coordinators and preserves 
   const repoRoot = fileURLToPath(new URL('..', import.meta.url));
   const res = spawnSync(process.execPath, ['scripts/hook-handler.mjs', 'PreInvocation'], {
     cwd: repoRoot,
-    env: {
-      ...process.env,
+    env: buildTestChildEnv({
       ANTIGRAVITY_GEMINI_DIR: env.geminiDir,
       ANTIGRAVITY_APP_DATA_DIR: env.appDataDir,
-    },
+    }),
     input: JSON.stringify({
       hookEventName: 'PreInvocation',
       conversationId: 'conv-v15-coord',
@@ -1389,8 +1384,8 @@ test('Sidecar backend/frontend static and UI rendering checks for Pending Decisi
     renderO2ThreadCard,
   } = loadUiDecisionHelpers();
 
-  // Backend dual API registration, SERVER_API_REVISION=20, and capabilities union
-  assert.match(mainMjs, /const\s+SERVER_API_REVISION\s*=\s*20\s*;/);
+  // Backend dual API registration, SERVER_API_REVISION=23, and capabilities union
+  assert.match(mainMjs, /const\s+SERVER_API_REVISION\s*=\s*23\s*;/);
   assert.match(mainMjs, /['"]review_model['"]/);
   assert.match(mainMjs, /['"]decision_custom_reply['"]/);
   assert.match(mainMjs, /['"]topic_memory['"]/);
@@ -1401,8 +1396,8 @@ test('Sidecar backend/frontend static and UI rendering checks for Pending Decisi
   assert.match(mainMjs, /customMessage:\s*data\.customMessage/);
   assert.match(mainMjs, /handleDecisionAction[\s\S]*?serverInfo:\s*buildServerInfo\(\)/);
 
-  // Frontend API revision 20, capability gating, maxlength 2000, strict res.action check, no GET fallback & no short timeout
-  assert.match(appSource, /const\s+EXPECTED_SERVER_API_REVISION\s*=\s*20\s*;/);
+  // Frontend API revision 21, capability gating, maxlength 2000, strict res.action check, no GET fallback & no short timeout
+  assert.match(appSource, /const\s+EXPECTED_SERVER_API_REVISION\s*=\s*23\s*;/);
   assert.match(appSource, /const\s+MAX_DECISION_CUSTOM_MESSAGE_LEN\s*=\s*2000\s*;/);
   assert.match(appSource, /function\s+supportsDecisionCustomReply\s*\(/);
   assert.match(appSource, /serverCapabilities\.has\(['"]decision_custom_reply['"]\)/);

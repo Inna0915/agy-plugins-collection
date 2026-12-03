@@ -1,8 +1,8 @@
 {
   "mcpServers": {
     "coordinator": {
-      "command": "node",
-      "args": ["${PLUGIN_ROOT}/mcp/server.mjs"]
+      "command": "cmd.exe",
+      "args": ["/d", "/c", "${PLUGIN_ROOT}/scripts/run-mcp.cmd"]
     }
   }
 }

@@ -14,8 +14,79 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, dirname, join, normalize, resolve } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, normalize, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import {
+  allocateAndInsertThreadInDb,
+  claimCompletionSyncLocksInDb,
+  claimExplicitDecisionInDb,
+  claimInFlightLockInDb,
+  closeStoreDb,
+  countArchivedThreadsByScope,
+  createDecisionInDb,
+  getDbArchivedCacheStamp,
+  getDbCacheStamp,
+  getDbPath,
+  getDbPerfStats,
+  hasActiveSyncClaimInDb,
+  hasAnyThreadOrDecisionInScope,
+  hasScopeProjectIdConflictInDb,
+  hasScopeThreadMatchingCallerInDb,
+  hasThreadWithLocalSeqGloballyInDb,
+  healRegistryPathsInDb,
+  markCompletionSyncLocksSyncedInDb,
+  markThreadReadInDb,
+  mutateWatchdogThreadInDb,
+  openStoreDb,
+  pruneSyncClaimsInDb,
+  queryActiveThreadsByScope,
+  queryAllCoordinators,
+  queryAllThreadPathDescriptors,
+  queryArchivedDigestRowsByScope,
+  queryArchivedLinkedThreadsForActiveTasks,
+  queryArchivedTasksCountByScope,
+  queryArchivedThreadsPage,
+  queryCompletionSyncLocksByThread,
+  queryCoordinatorByConversationId,
+  queryCoordinatorByProjectId,
+  queryCoordinatorByScope,
+  queryDecisionById,
+  queryDecisionsByScope,
+  queryDismissedAutoDecisionsByScope,
+  queryDismissedAutoDecisionsByThreadKind,
+  queryDistinctScopesByProjectIdInDb,
+  queryInFlightAutoDecisions,
+  queryPendingDecisionsByScope,
+  queryResolvedExplicitDecisionForCommit,
+  queryRetiredCoordinator,
+  queryScopeArchivedFingerprintInDb,
+  querySequencesForScope,
+  queryTaskByRefInScope,
+  queryTasksByKeys,
+  queryTasksByScope,
+  queryThreadByConversationId,
+  queryThreadById,
+  queryThreadByLocalIdInScope,
+  queryThreadByProjectSeqInScope,
+  queryThreadProjectSeqSlotsInScope,
+  queryWatchdogStateByScope,
+  readRegistrySnapshotFromDb,
+  releaseCompletionSyncLocksInDb,
+  releaseExplicitDecisionClaimInDb,
+  releaseInFlightLockInDb,
+  resetDbPerfStats,
+  resolveDecisionInDb,
+  runInWriteTransaction,
+  runInWriteTransactionAsync,
+  updateCoordinatorStepCount,
+  updateTaskLastDossierRefreshInDb,
+  updateThreadFieldsOptimistic,
+  upsertCoordinator,
+  upsertDecisionInDb,
+  upsertDismissedAutoDecisionInDb,
+  upsertThreadInDb,
+  writeRegistrySnapshotToDb,
+} from './db.mjs';
 import {
   cancelCascadeInvocation,
   createConversation,
@@ -109,6 +180,7 @@ import {
 import {
   extractCoordinatorTelemetry,
   extractLatestAssistantText,
+  extractLatestRawAssistantText,
   extractThreadCompletion,
   extractTranscriptDuration,
   extractTranscriptModel,
@@ -118,15 +190,13 @@ import {
   peekLiveActivity,
 } from './transcript.mjs';
 import {
+  buildClearedWatchdogEntry,
   buildWatchdogBoardSummary,
-  clearThreadWatchdogInReg,
   describeStallReason,
   formatWatchdogDuration,
   getThreadWatchdogSummary,
   hasWatchdogOverrides,
-  mergeWatchdogStateMaps,
   normalizeWatchdogConfig,
-  resetThreadWatchdogOnMessageInReg,
   resolveEffectiveWatchdogConfig,
   snoozeThreadWatchdogInReg,
 } from './watchdog.mjs';
@@ -141,6 +211,7 @@ import {
   collectGitWorktreePathsFromDotGit,
   createCodexEngineAdapter,
   discoverExternalCodexSessions,
+  discoverExternalCodexSessionsAsync,
   formatWorkerDispatchErrorBanner,
   getDefaultCodexAdapter,
   getEngineCapabilities,
@@ -149,11 +220,13 @@ import {
   isCodexThreadProcessRunning,
   listArchivedExternalCodexSessions,
   loadExternalCodexSessionDetail,
+  loadExternalCodexSessionDetailAsync,
   normalizeEngineType,
   probeCodexEnvironment,
   resetCodexProbeCache,
   resetExternalCodexSessionsCache,
   resolveExternalCodexSessionSummariesByIds,
+  resolveExternalCodexSessionSummariesByIdsAsync,
   resolveGitRepoRootPureFs,
   unarchiveExternalCodexSessionsInStore,
 } from './engines/index.mjs';
@@ -172,26 +245,34 @@ import {
 import {
   buildStateTasksPayload as buildStateTasksPayloadCore,
   cloneTasksMap,
+  computeDossierContentSha256,
   createTaskService,
+  extractDossierBlockFromText,
   formatLocalTaskId,
   getTaskDisplayId,
   isFilesystemPathKey,
   isSameScopeKey,
+  isTaskDossierRefreshThread,
   isUnifiedLocalTaskId,
   linkDispatchedThreadInReg,
-  mergeTasksMaps,
-  mergeTaskSeqsMaps,
-  mergeThreadTaskLinkFields,
+  mapWithConcurrency,
   nextIsoAfter,
   normalizeKey,
   normalizeScopeKeyForMatch,
+  normalizeTaskBriefPath,
+  normalizeTaskDocs,
   normalizeTaskRecord,
+  normalizeTaskRoadmapSummary,
   normalizeTaskScopeKey,
   normalizeTaskSeqsMap,
   parseStrictWorkspaceInput,
   parseUnifiedLocalTaskSeq,
-  reconcileThreadTaskLinksInRegistry,
+  resolveSafeWorkspaceFilePath,
   resolveScopedTaskTarget,
+  resolveTaskDossierLocation,
+  TASK_DOSSIER_MAX_BYTES,
+  THREAD_PURPOSE_TASK_DOSSIER_REFRESH,
+  updateTaskDossierSection,
   uriToPath,
 } from './tasks.mjs';
 
@@ -250,9 +331,11 @@ export {
   formatLocalTaskId,
   getTaskDisplayId,
   isSameScopeKey,
+  isTaskDossierRefreshThread,
   isUnifiedLocalTaskId,
   normalizeKey,
   parseUnifiedLocalTaskSeq,
+  THREAD_PURPOSE_TASK_DOSSIER_REFRESH,
   uriToPath,
 };
 
@@ -261,8 +344,18 @@ const seenRunningThreadIds = new Set();
 const codexSendInFlightThreads = new Set();
 const autoCleanupInFlight = new Set();
 const autoSyncInFlight = new Set();
-const SYNC_THREADS_INFLIGHT_STALE_MS = 8000;
+const SYNC_THREADS_INFLIGHT_STALE_MS = 30_000;
 const syncThreadsInFlight = new Map(); // syncSig -> { promise, startedAt }
+
+export function hasActiveSyncThreadsInFlight() {
+  const now = Date.now();
+  for (const entry of syncThreadsInFlight.values()) {
+    if (entry && now - entry.startedAt < SYNC_THREADS_INFLIGHT_STALE_MS) {
+      return true;
+    }
+  }
+  return false;
+}
 const LEGACY_TOPIC_ID_RE = /^legacy(?:-[a-z0-9]+)*$/i;
 const SPLIT_LEGACY_DEDUP_WINDOW_MS = 10_000;
 const splitLegacyInFlight = new Set(); // `${scopeKey}|${coordId}|${topicId}`
@@ -352,10 +445,6 @@ export function resolveAppLocale() {
 
 const REGISTRY_FILE = () => join(getStateDir(), 'registry.json');
 const SETTINGS_FILE = () => join(getStateDir(), 'settings.json');
-const REGISTRY_LOCK_FILE = () => `${REGISTRY_FILE()}.lock`;
-const REGISTRY_LOCK_STALE_MS = 10_000;
-const REGISTRY_LOCK_DEAD_PID_MIN_AGE_MS = 1000;
-const REGISTRY_LOCK_WAIT_MS = 4000;
 
 function writeJsonFileAtomic(file, data) {
   const parent = dirname(file);
@@ -375,26 +464,6 @@ function writeJsonFileAtomic(file, data) {
   }
 }
 
-let registryLockDepth = 0;
-const sleepLockBuf =
-  typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
-
-function sleepSync(ms) {
-  const waitMs = Math.max(1, Math.floor(Number(ms) || 1));
-  if (sleepLockBuf) {
-    try {
-      Atomics.wait(sleepLockBuf, 0, 0, waitMs);
-      return;
-    } catch {
-      // Fallback to bounded busy-wait if Atomics.wait is disallowed on this thread
-    }
-  }
-  const end = Date.now() + waitMs;
-  while (Date.now() < end) {
-    // Busy-wait fallback
-  }
-}
-
 function isProcessAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -405,99 +474,42 @@ function isProcessAlive(pid) {
   }
 }
 
-function withRegistryLock(fn, maxWaitMs = REGISTRY_LOCK_WAIT_MS) {
-  if (registryLockDepth > 0) {
-    registryLockDepth++;
-    try {
-      return fn();
-    } finally {
-      registryLockDepth--;
-    }
-  }
+let registryWriteDepth = 0;
 
-  const lockPath = REGISTRY_LOCK_FILE();
-  const payload = `${JSON.stringify({ pid: process.pid, at: new Date().toISOString() })}\n`;
-  const deadline = Date.now() + Math.max(100, Number(maxWaitMs) || REGISTRY_LOCK_WAIT_MS);
-  let acquired = false;
-
-  let waitAttempts = 0;
-
-  while (!acquired) {
-    try {
-      writeFileSync(lockPath, payload, { flag: 'wx' });
-      acquired = true;
-      break;
-    } catch (err) {
-      if (!err || err.code !== 'EEXIST') {
-        break;
-      }
-    }
-
-    let reclaimed = false;
-    try {
-      const st = statSync(lockPath);
-      const ageMs = Date.now() - st.mtimeMs;
-      let isStale = ageMs > REGISTRY_LOCK_STALE_MS;
-      if (!isStale && ageMs > REGISTRY_LOCK_DEAD_PID_MIN_AGE_MS) {
-        try {
-          const parsed = JSON.parse(readFileSync(lockPath, 'utf8'));
-          const ownerPid = Number(parsed?.pid);
-          if (
-            Number.isInteger(ownerPid) &&
-            ownerPid > 0 &&
-            ownerPid !== process.pid &&
-            !isProcessAlive(ownerPid)
-          ) {
-            isStale = true;
-          }
-        } catch {
-          // Ignore partial/legacy lock file within TTL
-        }
-      }
-      if (isStale) {
-        try {
-          unlinkSync(lockPath);
-          reclaimed = true;
-        } catch {
-          // Another process reclaimed or released it concurrently
-        }
-      }
-    } catch (statErr) {
-      if (statErr?.code === 'ENOENT') reclaimed = true;
-    }
-
-    if (reclaimed) continue;
-    if (Date.now() >= deadline) break;
-    waitAttempts += 1;
-    const sleepMs =
-      waitAttempts <= 8
-        ? 5 + Math.floor(Math.random() * 8)
-        : 15 + Math.floor(Math.random() * 15);
-    sleepSync(sleepMs);
-  }
-
-  registryLockDepth++;
-  try {
-    return fn();
-  } finally {
-    registryLockDepth--;
-    if (acquired) {
-      try {
-        unlinkSync(lockPath);
-      } catch {
-        // Ignore lock cleanup errors
-      }
-    }
+function refreshRegistryReadCacheAfterWrite(db, stateDir, reg) {
+  if (!db || !reg || typeof reg !== 'object') return;
+  const dbFile = getDbPath(stateDir);
+  const writtenStamp = getDbCacheStamp(db, stateDir);
+  if (writtenStamp) {
+    registryReadCache = {
+      file: dbFile,
+      stamp: writtenStamp,
+      reg: cloneRegistrySnapshot(reg),
+    };
   }
 }
 
 export function mutateRegistry(mutator) {
-  return withRegistryLock(() => {
-    const reg = loadRegistry({ bypassCache: true });
-    const result = mutator(reg);
-    saveRegistry(reg);
-    return result;
-  });
+  const stateDir = getStateDir();
+  const db = openStoreDb(stateDir);
+  let result;
+  let savedReg = null;
+  registryWriteDepth += 1;
+  try {
+    result = runInWriteTransaction(db, () => {
+      const reg = loadRegistry({ bypassCache: true });
+      const res = mutator(reg);
+      saveRegistry(reg);
+      savedReg = reg;
+      return res;
+    });
+  } finally {
+    registryWriteDepth -= 1;
+  }
+  if (registryWriteDepth === 0 && savedReg) {
+    refreshRegistryReadCacheAfterWrite(db, stateDir, savedReg);
+  }
+  return result;
 }
 
 function emptyRegistry() {
@@ -596,17 +608,9 @@ function extractThreadNumericId(threadId) {
   return m ? Number(m[1]) : Number.MAX_SAFE_INTEGER;
 }
 
-function computeScopeProjectSeqMap(reg, workspaceKey) {
+function computeScopeProjectSeqMapFromSlots(slots = []) {
   const seqByThreadId = new Map();
-  const normScope = normalizeScopeKeyForMatch(workspaceKey);
-  if (!normScope || !reg?.threads || typeof reg.threads !== 'object') {
-    return { seqByThreadId, maxSeq: 0 };
-  }
-
-  const scopeThreads = Object.values(reg.threads).filter(
-    (t) => t && typeof t === 'object' && t.threadId && isSameScopeKey(t.workspaceKey, normScope),
-  );
-  if (!scopeThreads.length) {
+  if (!Array.isArray(slots) || slots.length === 0) {
     return { seqByThreadId, maxSeq: 0 };
   }
 
@@ -614,14 +618,19 @@ function computeScopeProjectSeqMap(reg, workspaceKey) {
   let maxSeq = 0;
   const missing = [];
 
-  for (const t of scopeThreads) {
-    const explicit = parsePositiveSeq(t.projectSeq);
+  for (const t of slots) {
+    const tid = String(t?.threadId || t?.thread_id || '').trim();
+    if (!tid) continue;
+    const explicit = parsePositiveSeq(t.projectSeq ?? t.project_seq);
     if (explicit > 0) {
-      seqByThreadId.set(t.threadId, explicit);
+      seqByThreadId.set(tid, explicit);
       used.add(explicit);
       if (explicit > maxSeq) maxSeq = explicit;
     } else {
-      missing.push(t);
+      missing.push({
+        threadId: tid,
+        createdAt: String(t.createdAt ?? t.created_at ?? ''),
+      });
     }
   }
 
@@ -646,6 +655,31 @@ function computeScopeProjectSeqMap(reg, workspaceKey) {
   }
 
   return { seqByThreadId, maxSeq };
+}
+
+function computeScopeProjectSeqMap(reg, workspaceKey) {
+  const normScope = normalizeScopeKeyForMatch(workspaceKey);
+  if (!normScope) {
+    return { seqByThreadId: new Map(), maxSeq: 0 };
+  }
+
+  if (reg?.__isDbScopeContext) {
+    if (!reg.__scopeSeqSlots) reg.__scopeSeqSlots = new Map();
+    if (!reg.__scopeSeqSlots.has(normScope)) {
+      const db = reg.__db || openStoreDb();
+      reg.__scopeSeqSlots.set(normScope, queryThreadProjectSeqSlotsInScope(db, normScope));
+    }
+    return computeScopeProjectSeqMapFromSlots(reg.__scopeSeqSlots.get(normScope));
+  }
+
+  if (!reg?.threads || typeof reg.threads !== 'object') {
+    return { seqByThreadId: new Map(), maxSeq: 0 };
+  }
+
+  const scopeThreads = Object.values(reg.threads).filter(
+    (t) => t && typeof t === 'object' && t.threadId && isSameScopeKey(t.workspaceKey, normScope),
+  );
+  return computeScopeProjectSeqMapFromSlots(scopeThreads);
 }
 
 function getEffectiveThreadProjectSeq(t, reg, scopeMapCache = null) {
@@ -895,15 +929,6 @@ function inferMaxDecisionSeq(decisionsMap) {
   return maxSeq;
 }
 
-function isFinalDecisionStatus(status) {
-  return status === 'resolved' || status === 'dismissed';
-}
-
-function getDecisionTimestamp(d) {
-  if (!d || typeof d !== 'object') return '';
-  return String(d.updatedAt || d.resolvedAt || d.createdAt || '');
-}
-
 const POLLUTED_PLUGIN_RE = /\.gemini[\\/]+config[\\/]+plugins[\\/]+(?:project-threads|apt)/i;
 
 function isPollutedCoordinatorEntry(key, coord) {
@@ -921,18 +946,6 @@ function isPollutedCoordinatorEntry(key, coord) {
 let registryReadCache = null; // { file, stamp, reg }
 let registryDiskReads = 0;
 let registryCacheHits = 0;
-
-function registryStatStamp(file) {
-  try {
-    const st = statSync(file, { bigint: true });
-    if (st && st.mtimeNs !== undefined) {
-      return `${st.mtimeNs}:${st.ctimeNs}:${st.size}:${st.ino}`;
-    }
-    return `${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.ino || 0}`;
-  } catch {
-    return '';
-  }
-}
 
 function cloneThreadRecordForCache(t) {
   if (!t || typeof t !== 'object') return t;
@@ -990,54 +1003,71 @@ function cloneRegistrySnapshot(reg) {
 }
 
 export function loadRegistry({ bypassCache = false } = {}) {
-  const file = REGISTRY_FILE();
-  const stamp = registryStatStamp(file);
-  if (!stamp) {
+  const stateDir = getStateDir();
+  const dbFile = getDbPath(stateDir);
+  const legacyRegFile = REGISTRY_FILE();
+  const legacyArchFile = join(stateDir, 'external-codex-archives.json');
+  if (!existsSync(dbFile) && !existsSync(legacyRegFile) && !existsSync(legacyArchFile)) {
+    closeStoreDb(stateDir, { checkpoint: '' });
     registryReadCache = null;
     return emptyRegistry();
   }
-  if (
-    !bypassCache &&
-    registryReadCache &&
-    registryReadCache.file === file &&
-    registryReadCache.stamp === stamp
-  ) {
-    registryCacheHits += 1;
-    return cloneRegistrySnapshot(registryReadCache.reg);
-  }
   try {
+    const db = openStoreDb(stateDir);
+    const stamp = getDbCacheStamp(db, stateDir);
+    if (
+      !bypassCache &&
+      registryReadCache &&
+      registryReadCache.file === dbFile &&
+      registryReadCache.stamp === stamp
+    ) {
+      registryCacheHits += 1;
+      return cloneRegistrySnapshot(registryReadCache.reg);
+    }
     registryDiskReads += 1;
-    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    const parsed = readRegistrySnapshotFromDb(db);
     const rawCoordinators = parsed.coordinators && typeof parsed.coordinators === 'object'
       ? parsed.coordinators
       : {};
     const coordinators = {};
     let healed = false;
+    const pollutedCoordinatorKeys = [];
+    const coordinatorMemoryPatches = [];
+    const codexThreadPatches = [];
     const appDataDir = getAppDataDir();
     for (const [k, v] of Object.entries(rawCoordinators)) {
       if (isPollutedCoordinatorEntry(k, v)) {
+        pollutedCoordinatorKeys.push(k);
         healed = true;
         continue;
       }
       if (v && typeof v === 'object' && v.memoryPath) {
-        const healedMem = remapLegacyStatePath(v.memoryPath, appDataDir, { requireExists: true });
-        if (healedMem && healedMem !== v.memoryPath) {
+        const origMem = v.memoryPath;
+        const healedMem = remapLegacyStatePath(origMem, appDataDir, { requireExists: true });
+        if (healedMem && healedMem !== origMem) {
           v.memoryPath = healedMem;
+          coordinatorMemoryPatches.push({ scopeKey: k, oldPath: origMem, newPath: healedMem });
           healed = true;
         }
       }
       coordinators[k] = v;
     }
     const threads = parsed.threads && typeof parsed.threads === 'object' ? parsed.threads : {};
-    for (const thread of Object.values(threads)) {
+    for (const [tidKey, thread] of Object.entries(threads)) {
       if (!thread || typeof thread !== 'object' || !thread.codex || typeof thread.codex !== 'object') continue;
+      const fields = [];
       for (const field of ['runDir', 'eventsFile']) {
         if (!thread.codex[field]) continue;
-        const healedCodexPath = remapLegacyStatePath(thread.codex[field], appDataDir, { requireExists: true });
-        if (healedCodexPath && healedCodexPath !== thread.codex[field]) {
+        const origPath = thread.codex[field];
+        const healedCodexPath = remapLegacyStatePath(origPath, appDataDir, { requireExists: true });
+        if (healedCodexPath && healedCodexPath !== origPath) {
           thread.codex[field] = healedCodexPath;
+          fields.push({ field, oldPath: origPath, newPath: healedCodexPath });
           healed = true;
         }
+      }
+      if (fields.length > 0) {
+        codexThreadPatches.push({ threadId: thread.threadId || tidKey, fields });
       }
     }
     const decisions =
@@ -1072,7 +1102,7 @@ export function loadRegistry({ bypassCache = false } = {}) {
     const tasks = {};
     for (const [tk, tv] of Object.entries(rawTasks)) {
       if (!tv || typeof tv !== 'object') continue;
-      const normTask = normalizeTaskRecord({ taskKey: tk, ...tv }, { pruneExpired: false });
+      const normTask = normalizeTaskRecord({ taskKey: tk, ...tv });
       if (normTask) tasks[tk] = normTask;
     }
     const reg = {
@@ -1091,16 +1121,22 @@ export function loadRegistry({ bypassCache = false } = {}) {
     };
     if (healed) {
       registryReadCache = null;
-      try {
-        saveRegistry(reg);
-      } catch {
-        // Ignore heal write race
+      if (registryWriteDepth === 0) {
+        try {
+          healRegistryPathsInDb(db, {
+            pollutedCoordinatorKeys,
+            coordinatorMemoryPatches,
+            codexThreadPatches,
+          });
+        } catch {
+          // Ignore heal write race
+        }
       }
-    } else {
-      const postStamp = registryStatStamp(file);
+    } else if (registryWriteDepth === 0) {
+      const postStamp = getDbCacheStamp(db, stateDir);
       if (postStamp && postStamp === stamp) {
         registryReadCache = {
-          file,
+          file: dbFile,
           stamp: postStamp,
           reg: cloneRegistrySnapshot(reg),
         };
@@ -1109,8 +1145,16 @@ export function loadRegistry({ bypassCache = false } = {}) {
       }
     }
     return reg;
-  } catch {
+  } catch (err) {
     registryReadCache = null;
+    if (
+      err?.message &&
+      (err.message.startsWith('Unsafe APT') ||
+        err.message.includes('node:sqlite') ||
+        err.message.includes('Unable to resolve canonical APT'))
+    ) {
+      throw err;
+    }
     return emptyRegistry();
   }
 }
@@ -1137,7 +1181,27 @@ function normalizeRetiredCoordinatorIds(list, activeConvId = '') {
 
 export function findRetiredCoordinatorOwner(reg, convId) {
   const cid = String(convId || '').trim();
-  if (!cid || !reg?.coordinators) return null;
+  if (!cid) return null;
+  if (!reg || reg.__isDbScopeContext) {
+    const db = reg?.__db || openStoreDb();
+    const activeMatch = queryCoordinatorByConversationId(db, cid);
+    if (activeMatch) return null;
+    const retiredList = queryRetiredCoordinator(db, cid);
+    if (!retiredList.length) return null;
+    const valid = retiredList
+      .map((entry) => entry.coordinator)
+      .filter(
+        (c) =>
+          c &&
+          c.conversationId &&
+          c.conversationId !== cid &&
+          Array.isArray(c.retiredCoordinatorIds) &&
+          c.retiredCoordinatorIds.includes(cid),
+      );
+    if (!valid.length) return null;
+    return valid[0];
+  }
+  if (!reg?.coordinators) return null;
   const isActiveSomewhere = Object.values(reg.coordinators).some(
     (c) => c && c.conversationId === cid,
   );
@@ -1162,11 +1226,10 @@ export function findRetiredCoordinatorOwner(reg, convId) {
 }
 
 export function assertNotRetiredCoordinator(reg, { coordinatorId = '', conversationId = '' } = {}) {
-  const activeReg = reg || loadRegistry();
   for (const rawId of [coordinatorId, conversationId]) {
     const cid = String(rawId || '').trim();
     if (!cid) continue;
-    const owner = findRetiredCoordinatorOwner(activeReg, cid);
+    const owner = findRetiredCoordinatorOwner(reg || null, cid);
     if (owner) {
       throw new Error(
         `Coordinator session "${cid}" has been retired for scope "${owner.key}". Active Coordinator is now "${owner.conversationId}" (conversation://${owner.conversationId}). Write operations from retired Coordinator sessions are rejected.`,
@@ -1175,529 +1238,141 @@ export function assertNotRetiredCoordinator(reg, { coordinatorId = '', conversat
   }
 }
 
-function mergeRetiredCoordinatorIds(listA, listB, activeConvId = '') {
-  return normalizeRetiredCoordinatorIds(
-    [...(Array.isArray(listA) ? listA : []), ...(Array.isArray(listB) ? listB : [])],
-    activeConvId,
-  );
-}
-
-function mergeRetiredNotifiedMap(mapA, mapB, activeConvId = '') {
-  const active = String(activeConvId || '').trim();
-  const out = {};
-  const entriesA = mapA && typeof mapA === 'object' && !Array.isArray(mapA) ? Object.entries(mapA) : [];
-  const entriesB = mapB && typeof mapB === 'object' && !Array.isArray(mapB) ? Object.entries(mapB) : [];
-  for (const [rawId, val] of [...entriesA, ...entriesB]) {
-    const id = String(rawId || '').trim();
-    if (!id || id === active || !val || typeof val !== 'object') continue;
-    const prev = out[id];
-    if (!prev) {
-      out[id] = { ...val };
-      continue;
-    }
-    const prevSeq = Number(prev.rebindSeq) || 0;
-    const nextSeq = Number(val.rebindSeq) || 0;
-    const prevAt = String(prev.notifiedAt || '');
-    const nextAt = String(val.notifiedAt || '');
-    if (
-      nextSeq > prevSeq ||
-      (nextSeq === prevSeq && nextAt > prevAt) ||
-      (nextSeq === prevSeq && nextAt === prevAt && (Number(val.lastStepCount) || 0) > (Number(prev.lastStepCount) || 0))
-    ) {
-      out[id] = { ...val };
-    }
-  }
-  return out;
-}
-
 export function saveRegistry(reg) {
-  withRegistryLock(() => {
-    const file = REGISTRY_FILE();
-    const saveNowMs = Date.now();
-    if (reg && typeof reg === 'object') {
-      if (!reg.coordinators || typeof reg.coordinators !== 'object') reg.coordinators = {};
-      if (!reg.threads || typeof reg.threads !== 'object') reg.threads = {};
-      reg.projectSeqs = normalizeProjectSeqsMap(reg.projectSeqs);
-      reg.taskSeqs = normalizeTaskSeqsMap(reg.taskSeqs);
-      if (!reg.tasks || typeof reg.tasks !== 'object' || Array.isArray(reg.tasks)) {
-        reg.tasks = {};
-      }
-      if (!reg.decisions || typeof reg.decisions !== 'object' || Array.isArray(reg.decisions)) {
-        reg.decisions = {};
-      }
-      if (
-        !reg.dismissedAutoDecisions ||
-        typeof reg.dismissedAutoDecisions !== 'object' ||
-        Array.isArray(reg.dismissedAutoDecisions)
-      ) {
-        reg.dismissedAutoDecisions = {};
-      }
-      if (
-        !reg.inFlightAutoDecisions ||
-        typeof reg.inFlightAutoDecisions !== 'object' ||
-        Array.isArray(reg.inFlightAutoDecisions)
-      ) {
-        reg.inFlightAutoDecisions = {};
-      }
-      if (
-        !reg.watchdogState ||
-        typeof reg.watchdogState !== 'object' ||
-        Array.isArray(reg.watchdogState)
-      ) {
-        reg.watchdogState = {};
-      }
-      reg.decisionSeq = Math.max(
-        Number(reg.decisionSeq) || 0,
-        inferMaxDecisionSeq(reg.decisions),
-      );
-    }
-    let mergedTasksFromDisk = false;
-    if (existsSync(file) && reg && typeof reg === 'object' && reg.threads) {
-      try {
-        const disk = JSON.parse(readFileSync(file, 'utf8'));
-        if (disk && typeof disk === 'object') {
-          if (Number(disk.seq) > Number(reg.seq || 0)) {
-            reg.seq = Number(disk.seq);
+  const stateDir = getStateDir();
+  const db = openStoreDb(stateDir);
+  registryWriteDepth += 1;
+  try {
+    runInWriteTransaction(db, (txDb) => {
+      const saveNowMs = Date.now();
+      if (reg && typeof reg === 'object') {
+        if (!reg.coordinators || typeof reg.coordinators !== 'object') reg.coordinators = {};
+        for (const [ck, coord] of Object.entries(reg.coordinators)) {
+          if (!coord || isPollutedCoordinatorEntry(ck, coord)) {
+            delete reg.coordinators[ck];
           }
-          const diskProjectSeqs = normalizeProjectSeqsMap(disk.projectSeqs);
-          for (const [pk, pSeq] of Object.entries(diskProjectSeqs)) {
-            if (!reg.projectSeqs[pk] || pSeq > reg.projectSeqs[pk]) {
-              reg.projectSeqs[pk] = pSeq;
-            }
-          }
-          reg.taskSeqs = mergeTaskSeqsMaps(reg.taskSeqs, disk.taskSeqs);
-          const diskDecSeq = Math.max(
-            Number(disk.decisionSeq) || 0,
-            inferMaxDecisionSeq(disk.decisions),
-          );
-          if (diskDecSeq > Number(reg.decisionSeq || 0)) {
-            reg.decisionSeq = diskDecSeq;
-          }
-          if (disk.coordinators && typeof disk.coordinators === 'object') {
-            for (const [ck, diskC] of Object.entries(disk.coordinators)) {
-              if (!diskC || isPollutedCoordinatorEntry(ck, diskC)) continue;
-              const memC = reg.coordinators[ck];
-              if (!memC) {
-                reg.coordinators[ck] = diskC;
-                continue;
-              }
-              const diskSeq = Number(diskC.rebindSeq) || 0;
-              const memSeq = Number(memC.rebindSeq) || 0;
-              const diskReboundAt = String(diskC.reboundAt || diskC.updatedAt || '');
-              const memReboundAt = String(memC.reboundAt || memC.updatedAt || '');
-              if (diskC.conversationId !== memC.conversationId) {
-                const diskWins =
-                  (Boolean(diskC.conversationId) && !memC.conversationId) ||
-                  diskSeq > memSeq ||
-                  (diskSeq === memSeq && diskReboundAt > memReboundAt);
-                if (diskWins) {
-                  const mergedRetired = mergeRetiredCoordinatorIds(
-                    diskC.retiredCoordinatorIds,
-                    memC.retiredCoordinatorIds,
-                    diskC.conversationId,
-                  );
-                  const mergedNotified = mergeRetiredNotifiedMap(
-                    diskC.retiredNotified,
-                    memC.retiredNotified,
-                    diskC.conversationId,
-                  );
-                  reg.coordinators[ck] = {
-                    ...diskC,
-                    ...(mergedRetired.length ? { retiredCoordinatorIds: mergedRetired } : {}),
-                    ...(Object.keys(mergedNotified).length ? { retiredNotified: mergedNotified } : {}),
-                  };
-                  continue;
-                }
-                const mergedRetired = mergeRetiredCoordinatorIds(
-                  diskC.retiredCoordinatorIds,
-                  memC.retiredCoordinatorIds,
-                  memC.conversationId,
-                );
-                if (mergedRetired.length) memC.retiredCoordinatorIds = mergedRetired;
-                continue;
-              }
-              const maxDirVer = Math.max(
-                Number(diskC.directiveVersion) || 0,
-                Number(memC.directiveVersion) || 0,
-              );
-              if (maxDirVer > 0) memC.directiveVersion = maxDirVer;
-              const maxSteps = Math.max(
-                Number(diskC.lastStepCount) || 0,
-                Number(memC.lastStepCount) || 0,
-              );
-              if (maxSteps > 0) memC.lastStepCount = maxSteps;
-              const maxRebindSeq = Math.max(diskSeq, memSeq);
-              if (maxRebindSeq > 0) memC.rebindSeq = maxRebindSeq;
-              const newerReboundAt =
-                String(diskC.reboundAt || '') > String(memC.reboundAt || '')
-                  ? String(diskC.reboundAt || '')
-                  : String(memC.reboundAt || '');
-              if (newerReboundAt) memC.reboundAt = newerReboundAt;
-              const mergedRetired = mergeRetiredCoordinatorIds(
-                diskC.retiredCoordinatorIds,
-                memC.retiredCoordinatorIds,
-                memC.conversationId,
-              );
-              if (mergedRetired.length) memC.retiredCoordinatorIds = mergedRetired;
-              const mergedNotified = mergeRetiredNotifiedMap(
-                diskC.retiredNotified,
-                memC.retiredNotified,
-                memC.conversationId,
-              );
-              if (Object.keys(mergedNotified).length) memC.retiredNotified = mergedNotified;
-              if (!memC.projectName && diskC.projectName && diskC.projectId === memC.projectId) {
-                memC.projectName = diskC.projectName;
-              }
-            }
-          }
-          if (disk.threads && typeof disk.threads === 'object') {
-            for (const [tid, diskT] of Object.entries(disk.threads)) {
-              if (!diskT) continue;
-              const memT = reg.threads[tid];
-              if (!memT) {
-                reg.threads[tid] = diskT;
-                continue;
-              }
-
-              const diskCoordSeq = Number(diskT.coordinatorRebindSeq) || 0;
-              const memCoordSeq = Number(memT.coordinatorRebindSeq) || 0;
-              const diskCoordAt = String(diskT.coordinatorReboundAt || '');
-              const memCoordAt = String(memT.coordinatorReboundAt || '');
-              const scopeCoord =
-                memT.workspaceKey && reg.coordinators?.[memT.workspaceKey]
-                  ? reg.coordinators[memT.workspaceKey]
-                  : null;
-              const memCoordRetiredOnScope = Boolean(
-                !memT.archived &&
-                  !diskT.archived &&
-                  scopeCoord?.conversationId &&
-                  diskT.coordinatorId === scopeCoord.conversationId &&
-                  memT.coordinatorId !== diskT.coordinatorId &&
-                  Array.isArray(scopeCoord.retiredCoordinatorIds) &&
-                  scopeCoord.retiredCoordinatorIds.includes(memT.coordinatorId),
-              );
-              if (
-                diskT.coordinatorId &&
-                (diskCoordSeq > memCoordSeq ||
-                  (diskCoordSeq === memCoordSeq && diskCoordAt > memCoordAt) ||
-                  memCoordRetiredOnScope)
-              ) {
-                memT.coordinatorId = diskT.coordinatorId;
-                if (diskCoordSeq > 0) memT.coordinatorRebindSeq = diskCoordSeq;
-                if (diskCoordAt) memT.coordinatorReboundAt = diskCoordAt;
-              }
-
-              const diskSynced = Number.isInteger(diskT.lastSyncedStepIndex)
-                ? diskT.lastSyncedStepIndex
-                : -1;
-              const memSynced = Number.isInteger(memT.lastSyncedStepIndex)
-                ? memT.lastSyncedStepIndex
-                : -1;
-              const maxSynced = Math.max(diskSynced, memSynced);
-              if (maxSynced >= 0) {
-                memT.lastSyncedStepIndex = maxSynced;
-              }
-
-              const diskAck = Number.isInteger(diskT.acknowledgedStepIndex)
-                ? diskT.acknowledgedStepIndex
-                : -2;
-              const memAck = Number.isInteger(memT.acknowledgedStepIndex)
-                ? memT.acknowledgedStepIndex
-                : -2;
-              const maxAck = Math.max(diskAck, memAck);
-              if (maxAck >= -1) {
-                memT.acknowledgedStepIndex = maxAck;
-              }
-
-              const diskBaseline = Number.isInteger(diskT.reboundBaselineStepIndex)
-                ? diskT.reboundBaselineStepIndex
-                : -1;
-              const memBaseline = Number.isInteger(memT.reboundBaselineStepIndex)
-                ? memT.reboundBaselineStepIndex
-                : -1;
-              const maxBaseline = Math.max(diskBaseline, memBaseline);
-              if (maxBaseline >= 0) {
-                memT.reboundBaselineStepIndex = maxBaseline;
-              }
-
-              for (const isoKey of [
-                'pushedToCoordinatorAt',
-                'notifiedCoordinatorAt',
-                'viewedAt',
-                'reboundBaselineAt',
-                'bgTasksKilledAt',
-                'cancelClearedAt',
-              ]) {
-                const a = String(diskT[isoKey] || '');
-                const b = String(memT[isoKey] || '');
-                const newer = a > b ? a : b;
-                if (newer) memT[isoKey] = newer;
-              }
-
-              const diskCanceledAt = String(diskT.canceledAt || '');
-              const memCanceledAt = String(memT.canceledAt || '');
-              const memClearedAt = String(memT.cancelClearedAt || '');
-              const memUpdatedAt = String(memT.updatedAt || '');
-              if (memCanceledAt && memClearedAt && memClearedAt >= memCanceledAt) {
-                delete memT.canceledAt;
-                delete memT.canceledStepIndex;
-              }
-              if (
-                diskCanceledAt &&
-                diskCanceledAt > String(memT.canceledAt || '') &&
-                (!memClearedAt || diskCanceledAt > memClearedAt) &&
-                (!memUpdatedAt || diskCanceledAt > memUpdatedAt)
-              ) {
-                memT.canceledAt = diskCanceledAt;
-                if (Number.isInteger(diskT.canceledStepIndex)) {
-                  memT.canceledStepIndex = Math.max(
-                    Number.isInteger(memT.canceledStepIndex) ? memT.canceledStepIndex : -1,
-                    diskT.canceledStepIndex,
-                  );
-                }
-                if (diskT.runState === 'RUN_STATE_IDLE' && memT.runState === 'RUN_STATE_RUNNING') {
-                  memT.runState = 'RUN_STATE_IDLE';
-                  memT.hasPendingBgTask = false;
-                  memT.activeTool = '';
-                  memT.activeToolObj = null;
-                  if (!memT.archived) {
-                    memT.bucket = 'idle';
-                    memT.waitingReason = '';
-                  }
-                }
-              }
-
-              if (!memT.pendingModelSwitch) {
-                const memDisplayNorm = sanitizeModelDisplayText(memT.modelDisplayName || '');
-                const diskDisplayNorm = sanitizeModelDisplayText(diskT.modelDisplayName || '');
-                const sameDisplayOrEmpty =
-                  !memDisplayNorm || memDisplayNorm === diskDisplayNorm;
-                if (!memDisplayNorm && !memT.modelAlias && diskDisplayNorm) {
-                  memT.modelDisplayName = diskDisplayNorm;
-                }
-                if (!memT.resolvedModel && !memT.modelAlias && diskT.resolvedModel && sameDisplayOrEmpty) {
-                  memT.resolvedModel = diskT.resolvedModel;
-                }
-                if (
-                  !memT.modelEnum &&
-                  !memT.modelAlias &&
-                  diskT.modelEnum &&
-                  (memT.resolvedModel || '') === (diskT.resolvedModel || '') &&
-                  sanitizeModelDisplayText(memT.modelDisplayName || '') === diskDisplayNorm
-                ) {
-                  memT.modelEnum = diskT.modelEnum;
-                }
-                if (!memT.modelAlias && !memT.resolvedModel && !memT.modelEnum && diskT.modelAlias) {
-                  memT.modelAlias = diskT.modelAlias;
-                }
-                if (
-                  !Number.isInteger(memT.modelSwitchBaselineGenCount) &&
-                  Number.isInteger(diskT.modelSwitchBaselineGenCount) &&
-                  sameDisplayOrEmpty
-                ) {
-                  memT.modelSwitchBaselineGenCount = diskT.modelSwitchBaselineGenCount;
-                }
-              }
-              if (!memT.usage && diskT.usage) {
-                memT.usage = diskT.usage;
-              }
-              if (!memT.duration && diskT.duration) {
-                memT.duration = diskT.duration;
-              }
-              const diskProjSeq = parsePositiveSeq(diskT.projectSeq);
-              const memProjSeq = parsePositiveSeq(memT.projectSeq);
-              if (!memProjSeq && diskProjSeq > 0) {
-                memT.projectSeq = diskProjSeq;
-              }
-              const finalProjSeq = parsePositiveSeq(memT.projectSeq);
-              if (!isUnifiedLocalThreadId(memT.localId) && isUnifiedLocalThreadId(diskT.localId)) {
-                memT.localId = diskT.localId;
-              } else if (!memT.localId && diskT.localId) {
-                memT.localId = diskT.localId;
-              } else if (
-                finalProjSeq > 0 &&
-                !memT.localId &&
-                INTERNAL_SCOPED_THREAD_ID_RE.test(String(memT.threadId || ''))
-              ) {
-                memT.localId = formatLocalThreadId(finalProjSeq);
-              }
-              if (!memT.displayId && diskT.displayId) {
-                memT.displayId = diskT.displayId;
-              }
-              if (getThreadEngineType(diskT) === 'codex' || getThreadEngineType(memT) === 'codex') {
-                memT.engine = 'codex';
-                const diskCodex = diskT.codex && typeof diskT.codex === 'object' ? diskT.codex : null;
-                const memCodex = memT.codex && typeof memT.codex === 'object' ? memT.codex : null;
-                if (diskCodex && !memCodex) {
-                  memT.codex = { ...diskCodex };
-                } else if (diskCodex && memCodex) {
-                  const diskTurn = Number(diskCodex.turnSeq) || 0;
-                  const memTurn = Number(memCodex.turnSeq) || 0;
-                  if (diskTurn > memTurn) {
-                    memT.codex = {
-                      ...memCodex,
-                      ...diskCodex,
-                      sessionId: diskCodex.sessionId || memCodex.sessionId || '',
-                    };
-                  } else {
-                    if (!memCodex.sessionId && diskCodex.sessionId) {
-                      memCodex.sessionId = diskCodex.sessionId;
-                    }
-                    if (!memCodex.exitedAt && diskCodex.exitedAt && diskTurn === memTurn) {
-                      memCodex.exitedAt = diskCodex.exitedAt;
-                      memCodex.exitedTurnSeq = diskCodex.exitedTurnSeq || diskTurn;
-                      if (diskCodex.exitCode !== undefined && diskCodex.exitCode !== null) {
-                        memCodex.exitCode = diskCodex.exitCode;
-                      }
-                      if (diskCodex.exitSignal) memCodex.exitSignal = diskCodex.exitSignal;
-                      if (diskCodex.lastError && !memCodex.lastError) memCodex.lastError = diskCodex.lastError;
-                      if (diskCodex.abnormalExit) memCodex.abnormalExit = true;
-                    }
-                  }
-                }
-              }
-              mergeThreadTaskLinkFields(memT, diskT);
-            }
-          }
-          if (disk.decisions && typeof disk.decisions === 'object' && !Array.isArray(disk.decisions)) {
-            const mergeAuditFields = (winner, loser) => {
-              const out = { ...winner };
-              for (const k of [
-                'dismissedBy',
-                'resolvedOptionId',
-                'resolvedOptionLabel',
-                'resolvedCustomMessage',
-              ]) {
-                if (!out[k] && loser[k]) out[k] = loser[k];
-              }
-              return out;
-            };
-            for (const [did, diskD] of Object.entries(disk.decisions)) {
-              if (!diskD || typeof diskD !== 'object') continue;
-              const memD = reg.decisions[did];
-              if (!memD) {
-                reg.decisions[did] = diskD;
-                continue;
-              }
-              const diskFinal = isFinalDecisionStatus(diskD.status);
-              const memFinal = isFinalDecisionStatus(memD.status);
-              const diskTs = getDecisionTimestamp(diskD);
-              const memTs = getDecisionTimestamp(memD);
-              if (diskFinal && !memFinal) {
-                reg.decisions[did] = diskD;
-              } else if (diskFinal === memFinal && diskTs > memTs) {
-                reg.decisions[did] = diskFinal && memFinal ? mergeAuditFields(diskD, memD) : diskD;
-              } else if (diskFinal && memFinal) {
-                reg.decisions[did] = mergeAuditFields(memD, diskD);
-              }
-            }
-          }
+        }
+        if (!reg.threads || typeof reg.threads !== 'object') reg.threads = {};
+        for (const t of Object.values(reg.threads)) {
+          if (!t || typeof t !== 'object') continue;
+          const projSeq = parsePositiveSeq(t.projectSeq);
           if (
-            disk.dismissedAutoDecisions &&
-            typeof disk.dismissedAutoDecisions === 'object' &&
-            !Array.isArray(disk.dismissedAutoDecisions)
+            projSeq > 0 &&
+            !t.localId &&
+            INTERNAL_SCOPED_THREAD_ID_RE.test(String(t.threadId || ''))
           ) {
-            for (const [ak, diskEntry] of Object.entries(disk.dismissedAutoDecisions)) {
-              if (!diskEntry || typeof diskEntry !== 'object') continue;
-              const memEntry = reg.dismissedAutoDecisions[ak];
-              if (!memEntry) {
-                reg.dismissedAutoDecisions[ak] = diskEntry;
-                continue;
-              }
-              const diskAt = String(diskEntry.dismissedAt || '');
-              const memAt = String(memEntry.dismissedAt || '');
-              const [winner, loser] =
-                diskAt > memAt ? [diskEntry, memEntry] : [memEntry, diskEntry];
-              const sameCommit =
-                String(winner.lastCommit || '') === String(loser.lastCommit || '');
-              const merged = { ...winner };
-              if (sameCommit) {
-                for (const k of [
-                  'dismissedBy',
-                  'resolvedOptionId',
-                  'resolvedOptionLabel',
-                  'resolution',
-                  'customMessage',
-                ]) {
-                  if (!merged[k] && loser[k]) merged[k] = loser[k];
-                }
-              }
-              reg.dismissedAutoDecisions[ak] = merged;
-            }
+            t.localId = formatLocalThreadId(projSeq);
           }
-          if (
-            disk.inFlightAutoDecisions &&
-            typeof disk.inFlightAutoDecisions === 'object' &&
-            !Array.isArray(disk.inFlightAutoDecisions)
-          ) {
-            for (const [fk, diskClaim] of Object.entries(disk.inFlightAutoDecisions)) {
-              if (!diskClaim || typeof diskClaim !== 'object') continue;
-              const diskUpdated = String(diskClaim.updatedAt || diskClaim.claimedAt || '');
-              const memClaim = reg.inFlightAutoDecisions[fk];
-              if (!memClaim) {
-                if (diskClaim.state === 'sending' && isDecisionClaimFresh(diskClaim.claimedAt)) {
-                  reg.inFlightAutoDecisions[fk] = diskClaim;
-                }
-                continue;
-              }
-              const memUpdated = String(memClaim.updatedAt || memClaim.claimedAt || '');
-              if (diskUpdated > memUpdated) {
-                reg.inFlightAutoDecisions[fk] = diskClaim;
-              }
-            }
+        }
+        reg.projectSeqs = normalizeProjectSeqsMap(reg.projectSeqs);
+        reg.taskSeqs = normalizeTaskSeqsMap(reg.taskSeqs);
+        if (!reg.tasks || typeof reg.tasks !== 'object' || Array.isArray(reg.tasks)) {
+          reg.tasks = {};
+        } else {
+          const normalizedTasks = {};
+          for (const [tk, tv] of Object.entries(reg.tasks)) {
+            if (!tv || typeof tv !== 'object') continue;
+            const normTask = normalizeTaskRecord({ taskKey: tk, ...tv });
+            if (normTask) normalizedTasks[tk] = normTask;
           }
-          // Prune stale in-flight auto decision markers to keep registry compact
-          for (const [fk, entry] of Object.entries(reg.inFlightAutoDecisions || {})) {
-            if (!entry || typeof entry !== 'object') {
-              delete reg.inFlightAutoDecisions[fk];
-              continue;
-            }
-            const refTs = entry.updatedAt || entry.claimedAt || '';
+          reg.tasks = normalizedTasks;
+        }
+        if (!reg.decisions || typeof reg.decisions !== 'object' || Array.isArray(reg.decisions)) {
+          reg.decisions = {};
+        }
+        if (
+          !reg.dismissedAutoDecisions ||
+          typeof reg.dismissedAutoDecisions !== 'object' ||
+          Array.isArray(reg.dismissedAutoDecisions)
+        ) {
+          reg.dismissedAutoDecisions = {};
+        }
+        if (
+          !reg.inFlightAutoDecisions ||
+          typeof reg.inFlightAutoDecisions !== 'object' ||
+          Array.isArray(reg.inFlightAutoDecisions)
+        ) {
+          reg.inFlightAutoDecisions = {};
+        } else {
+          for (const [fk, entry] of Object.entries(reg.inFlightAutoDecisions)) {
+            const refTs =
+              entry && typeof entry === 'object' ? entry.updatedAt || entry.claimedAt || '' : '';
             if (!isDecisionClaimFresh(refTs)) {
               delete reg.inFlightAutoDecisions[fk];
             }
           }
-          // Merge per-project watchdog state using updatedAt tombstones so cleared states never resurrect
-          reg.watchdogState = mergeWatchdogStateMaps(reg.watchdogState, disk.watchdogState);
-          reg.tasks = mergeTasksMaps(reg.tasks, disk.tasks, {
-            nowMs: saveNowMs,
-            coordinators: reg.coordinators,
-          });
-          mergedTasksFromDisk = true;
         }
-      } catch {
-        // Ignore transient parse errors during merge-safe save
+        if (
+          !reg.watchdogState ||
+          typeof reg.watchdogState !== 'object' ||
+          Array.isArray(reg.watchdogState)
+        ) {
+          reg.watchdogState = {};
+        }
+        reg.decisionSeq = Math.max(
+          Number(reg.decisionSeq) || 0,
+          inferMaxDecisionSeq(reg.decisions),
+        );
       }
-    }
-    if (!mergedTasksFromDisk && reg && typeof reg === 'object' && reg.tasks) {
-      reg.tasks = mergeTasksMaps(reg.tasks, {}, {
-        nowMs: saveNowMs,
-        coordinators: reg.coordinators,
+      registryReadCache = null;
+      writeRegistrySnapshotToDb(txDb, reg, {
+        nowIso: new Date(saveNowMs).toISOString(),
       });
-    }
-    if (reg && typeof reg === 'object' && reg.tasks && reg.threads) {
-      reconcileThreadTaskLinksInRegistry(reg, { nowMs: saveNowMs });
-    }
-    registryReadCache = null;
-    writeJsonFileAtomic(file, reg);
-    const writtenStamp = registryStatStamp(file);
-    if (writtenStamp) {
-      registryReadCache = {
-        file,
-        stamp: writtenStamp,
-        reg: cloneRegistrySnapshot(reg),
-      };
-    }
-  });
+    });
+  } finally {
+    registryWriteDepth -= 1;
+  }
+  if (registryWriteDepth === 0 && reg && typeof reg === 'object') {
+    refreshRegistryReadCacheAfterWrite(db, stateDir, reg);
+  }
 }
 
 function isInheritModel(raw) {
-  return String(raw || '').trim().toLowerCase() === 'inherit';
+  const s = String(raw || '').trim().toLowerCase();
+  return s === 'inherit' || s === '__inherit__';
 }
 
 function isOmittedOrDefaultModel(raw) {
   const s = String(raw || '').trim().toLowerCase();
-  return !s || s === 'default' || s === 'auto';
+  return !s || s === 'default' || s === 'auto' || s === '__follow_global__';
+}
+
+function isBareCodexEffortToken(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  return Boolean(s && CODEX_EFFORT_SET.has(s));
+}
+
+function isInvalidStoredAgyToken(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return false;
+  return isBareCodexEffortToken(s) || /^family:/i.test(s);
+}
+
+function isValidStoredLabelKey(rawKey) {
+  const kStr = String(rawKey || '').trim();
+  return Boolean(
+    kStr &&
+      kStr !== '__proto__' &&
+      kStr !== 'constructor' &&
+      kStr !== 'prototype' &&
+      !isInheritModel(kStr) &&
+      !isOmittedOrDefaultModel(kStr) &&
+      !isInvalidStoredAgyToken(kStr),
+  );
+}
+
+function mergeSanitizedModelLabels(baseLabels, rawLabels) {
+  const merged = { ...(baseLabels || {}) };
+  if (!rawLabels || typeof rawLabels !== 'object' || Array.isArray(rawLabels)) {
+    return merged;
+  }
+  for (const [mk, mv] of Object.entries(rawLabels)) {
+    const kStr = String(mk || '').trim();
+    if (!isValidStoredLabelKey(kStr)) continue;
+    const vStr = sanitizeModelDisplayText(mv);
+    if (vStr) merged[kStr] = vStr;
+  }
+  return merged;
 }
 
 function canonicalizeTierAlias(raw) {
@@ -1727,7 +1402,7 @@ function isHumanDisplayLabel(raw) {
 function normalizeStoredModelValue(raw, fallback = '') {
   const s = String(raw || '').trim();
   if (isInheritModel(s)) return 'inherit';
-  if (isOmittedOrDefaultModel(s)) return fallback;
+  if (isOmittedOrDefaultModel(s) || isInvalidStoredAgyToken(s)) return fallback;
   const tier = canonicalizeTierAlias(s);
   if (tier) return tier;
   return s;
@@ -1772,10 +1447,27 @@ function normalizeCodexEngineVal(raw, allowEmpty = false) {
   return allowEmpty ? '' : 'antigravity';
 }
 
+function normalizeStoredCodexModelSlug(rawModel) {
+  const s = String(rawModel || '').trim();
+  if (!s || !CODEX_MODEL_SLUG_RE.test(s)) return '';
+  if (
+    s === '__follow_global__' ||
+    s === '__inherit__' ||
+    isInheritModel(s) ||
+    isOmittedOrDefaultModel(s) ||
+    isTierAlias(s) ||
+    isBareCodexEffortToken(s) ||
+    /^MODEL_/i.test(s) ||
+    /^family:/i.test(s)
+  ) {
+    return '';
+  }
+  return s;
+}
+
 function normalizeCodexModeModelEntry(rawEntry, { isProjectOverride = false } = {}) {
   const entry = rawEntry && typeof rawEntry === 'object' && !Array.isArray(rawEntry) ? rawEntry : {};
-  const rawModel = String(entry.model || '').trim();
-  const model = rawModel && CODEX_MODEL_SLUG_RE.test(rawModel) ? rawModel : '';
+  const model = normalizeStoredCodexModelSlug(entry.model);
   const rawEffort = String(entry.reasoningEffort || '').trim().toLowerCase();
   const reasoningEffort = CODEX_EFFORT_SET.has(rawEffort) ? rawEffort : '';
   if (isProjectOverride) {
@@ -1789,8 +1481,7 @@ function normalizeCodexModeModelEntry(rawEntry, { isProjectOverride = false } = 
 
 function normalizeCodexSettingsConfig(raw, { isProjectOverride = false } = {}) {
   const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
-  const rawModel = String(src.defaultModel || '').trim();
-  const defaultModel = rawModel && CODEX_MODEL_SLUG_RE.test(rawModel) ? rawModel : '';
+  const defaultModel = normalizeStoredCodexModelSlug(src.defaultModel);
   const rawEffort = String(src.defaultReasoningEffort || '').trim().toLowerCase();
   const defaultReasoningEffort = CODEX_EFFORT_SET.has(rawEffort) ? rawEffort : '';
   const rawSandbox = String(src.worktreeSandboxMode || '').trim().toLowerCase();
@@ -2090,12 +1781,7 @@ function normalizeSettingsDoc(parsed) {
     }
   }
   if (parsed.labels && typeof parsed.labels === 'object') {
-    const cleanLabels = {};
-    for (const [mk, mv] of Object.entries(parsed.labels)) {
-      const kStr = String(mk || '').trim();
-      const vStr = sanitizeModelDisplayText(mv);
-      if (kStr && vStr) cleanLabels[kStr] = vStr;
-    }
+    const cleanLabels = mergeSanitizedModelLabels({}, parsed.labels);
     if (Object.keys(cleanLabels).length > 0) base.labels = cleanLabels;
   }
   const updateChannel = normalizeUpdateChannel(parsed.updateChannel);
@@ -2422,12 +2108,7 @@ export function saveSettings(patchOrFull = {}) {
   }
 
   if (input.labels && typeof input.labels === 'object') {
-    const mergedLabels = { ...(next.labels || {}) };
-    for (const [mk, mv] of Object.entries(input.labels)) {
-      const kStr = String(mk || '').trim();
-      const vStr = sanitizeModelDisplayText(mv);
-      if (kStr && vStr) mergedLabels[kStr] = vStr;
-    }
+    const mergedLabels = mergeSanitizedModelLabels(next.labels, input.labels);
     if (Object.keys(mergedLabels).length > 0) next.labels = mergedLabels;
   }
 
@@ -2446,40 +2127,115 @@ export function saveSettings(patchOrFull = {}) {
 }
 
 const INJECTED_RULE_UNTRACKED_RE =
-  /^\?\?\s+\.agents\/(?:rules\/(?:worker-thread-context\.md|project-memory\.md)|memory(?:\/.*)?)$/;
+  /^\?\??\s+\.agents\/(?:rules\/(?:worker-thread-context\.md|project-memory\.md)|(?:memory|tasks)(?:\/.*)?)$/;
 const WORKTREE_LOCK_ERR_RE =
   /EBUSY|EPERM|EACCES|Permission denied|Resource busy|Device or resource busy|being used by another process|failed to delete|unable to unlink|Directory not empty/i;
 
-function runGitResult(args, cwd, timeout = 12000) {
-  return new Promise((resolveOut) => {
-    execFile(
-      'git',
-      args,
-      { cwd, timeout, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
-      (err, stdout, stderr) => {
-        const rawOut = String(stdout || '');
-        const rawErr = String(stderr || '');
-        if (err) {
-          const code = typeof err.code === 'number' ? err.code : 1;
-          resolveOut({
-            ok: false,
-            code,
-            stdout: rawOut,
-            stderr: rawErr,
-            error: (rawErr || rawOut || err.message || 'git command failed').trim(),
-          });
-        } else {
-          resolveOut({
-            ok: true,
-            code: 0,
-            stdout: rawOut,
-            stderr: rawErr,
-            error: '',
-          });
-        }
-      },
-    );
+let resolvedGitExeCache = { pathEnv: null, exe: 'git' };
+let gitActiveCount = 0;
+let gitPeakConcurrency = 0;
+let worktreeGitSpawnCount = 0;
+let worktreeGitCacheHitCount = 0;
+const gitWaitQueue = [];
+
+export function resolveGitExecutable() {
+  if (process.platform !== 'win32') return 'git';
+  const rawPath = String(process.env.PATH || '');
+  if (resolvedGitExeCache.pathEnv === rawPath) {
+    return resolvedGitExeCache.exe;
+  }
+  let resolved = 'git';
+  for (const rawDir of rawPath.split(delimiter)) {
+    const dir = rawDir.trim().replace(/^"+|"+$/g, '');
+    if (!dir) continue;
+    const candidate = join(dir, 'git.exe');
+    if (!existsSync(candidate)) continue;
+    if (basename(dir).toLowerCase() === 'cmd') {
+      const mingwCandidate = join(dirname(dir), 'mingw64', 'bin', 'git.exe');
+      if (existsSync(mingwCandidate)) {
+        resolved = mingwCandidate;
+        break;
+      }
+    }
+    resolved = candidate;
+    break;
+  }
+  resolvedGitExeCache = { pathEnv: rawPath, exe: resolved };
+  return resolved;
+}
+
+function getGitMaxConcurrency() {
+  const raw = Number(process.env.APT_GIT_MAX_CONCURRENCY);
+  if (Number.isFinite(raw) && raw >= 1) {
+    return Math.max(1, Math.floor(raw));
+  }
+  return process.platform === 'win32' ? 3 : 6;
+}
+
+function acquireGitSlot() {
+  const maxConc = getGitMaxConcurrency();
+  if (gitActiveCount < maxConc) {
+    gitActiveCount += 1;
+    if (gitActiveCount > gitPeakConcurrency) {
+      gitPeakConcurrency = gitActiveCount;
+    }
+    return Promise.resolve();
+  }
+  return new Promise((resolveSlot) => {
+    gitWaitQueue.push(resolveSlot);
   });
+}
+
+function releaseGitSlot() {
+  gitActiveCount = Math.max(0, gitActiveCount - 1);
+  const maxConc = getGitMaxConcurrency();
+  while (gitWaitQueue.length > 0 && gitActiveCount < maxConc) {
+    const nextResolve = gitWaitQueue.shift();
+    gitActiveCount += 1;
+    if (gitActiveCount > gitPeakConcurrency) {
+      gitPeakConcurrency = gitActiveCount;
+    }
+    nextResolve();
+  }
+}
+
+async function runGitResult(args, cwd, timeout = 12000, { trackWorktreeGit = false } = {}) {
+  await acquireGitSlot();
+  try {
+    if (trackWorktreeGit) worktreeGitSpawnCount += 1;
+    const gitExe = resolveGitExecutable();
+    return await new Promise((resolveOut) => {
+      execFile(
+        gitExe,
+        args,
+        { cwd, timeout, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
+        (err, stdout, stderr) => {
+          const rawOut = String(stdout || '');
+          const rawErr = String(stderr || '');
+          if (err) {
+            const code = typeof err.code === 'number' ? err.code : 1;
+            resolveOut({
+              ok: false,
+              code,
+              stdout: rawOut,
+              stderr: rawErr,
+              error: (rawErr || rawOut || err.message || 'git command failed').trim(),
+            });
+          } else {
+            resolveOut({
+              ok: true,
+              code: 0,
+              stdout: rawOut,
+              stderr: rawErr,
+              error: '',
+            });
+          }
+        },
+      );
+    });
+  } finally {
+    releaseGitSlot();
+  }
 }
 
 async function runGit(args, cwd, timeout = 12000) {
@@ -2529,73 +2285,218 @@ const SYNC_CLAIM_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const CLAIMS_PRUNE_INTERVAL_MS = 10 * 60 * 1000;
 const CLAIM_STALE_MS = 30_000;
 const CLAIM_DEAD_PID_MIN_AGE_MS = 2000;
-const SYNC_CLAIM_FILE_RE = /^(.+)-(?:step-\d+|hash-[a-f0-9]+)\.claim$/i;
+const ARCHIVED_DIGEST_CACHE_MAX = 200;
 const lastClaimsPruneAtByDir = new Map();
+const archivedDigestCache = new Map();
 let claimsPrunedCount = 0;
 let claimsReaddirCount = 0;
 
-function isActiveInFlightClaimLock(filePath, nowMs = Date.now()) {
-  let st;
-  try {
-    st = statSync(filePath);
-  } catch {
-    return false;
+function computeArchivedDigestFromDescriptors(descriptors = []) {
+  if (!Array.isArray(descriptors) || descriptors.length === 0) return '0:empty';
+  const hash = createHash('sha1');
+  for (const d of descriptors) {
+    const wtExists = Boolean(d.wtPath && d.gitExistsFlag !== 0 && existsSync(d.wtPath));
+    hash.update(
+      [
+        d.threadId,
+        d.localId,
+        d.projectSeq,
+        d.updatedAt,
+        d.title,
+        d.lastSummary,
+        d.completionSummary,
+        d.taskSnippet,
+        d.branch,
+        d.wtPath,
+        d.gitExistsFlag,
+        wtExists ? 1 : 0,
+        d.lastCommit,
+        d.aheadCount,
+        d.dirtyCount,
+        d.merged,
+        d.mergeMethod,
+        d.pushedToCoordinatorAt,
+        d.notifiedCoordinatorAt,
+        d.engine,
+        d.modelDisplayName,
+        d.totalTokens,
+        d.totalMs,
+        d.frozenAt,
+        d.bucket,
+        d.taskId,
+        d.taskLocalId,
+      ].join('\x00'),
+    );
+    hash.update('\n');
   }
-  const ageMs = nowMs - st.mtimeMs;
-  if (!Number.isFinite(ageMs) || ageMs > CLAIM_STALE_MS) {
-    return false;
+  return `${descriptors.length}:${hash.digest('hex').slice(0, 16)}`;
+}
+
+function getScopeArchivedSummaryFromDb(db, stateDir, scopeKey = '') {
+  const { dbKey, dv, ae, oe } = getDbArchivedCacheStamp(db, stateDir);
+  const cleanScope = String(scopeKey || '').trim();
+  const cacheKey = `${dbKey}|oe:${oe}\x00${cleanScope || '*'}`;
+  const cached = storeLruGet(archivedDigestCache, cacheKey);
+  if (cached && cached.ae === ae && cached.dv === dv) {
+    return {
+      archivedCount: cached.count,
+      archivedDigest:
+        cached.count === 0 ? '0:empty' : computeArchivedDigestFromDescriptors(cached.descriptors),
+    };
   }
-  let raw = '';
-  try {
-    raw = readFileSync(filePath, 'utf8');
-  } catch {
-    return false;
+
+  const fp = queryScopeArchivedFingerprintInDb(db, cleanScope);
+  if (cached && cached.ae === ae && cached.fingerprint === fp.fingerprint) {
+    cached.dv = dv;
+    return {
+      archivedCount: cached.count,
+      archivedDigest:
+        cached.count === 0 ? '0:empty' : computeArchivedDigestFromDescriptors(cached.descriptors),
+    };
   }
-  try {
-    const parsed = JSON.parse(raw);
-    const ownerPid = Number(parsed?.pid);
-    if (Number.isInteger(ownerPid) && ownerPid > 0) {
-      if (ownerPid === process.pid) {
-        return false;
+
+  if (fp.count === 0) {
+    storeLruSet(
+      archivedDigestCache,
+      cacheKey,
+      { ae, dv, fingerprint: fp.fingerprint, count: 0, descriptors: [] },
+      ARCHIVED_DIGEST_CACHE_MAX,
+    );
+    return { archivedCount: 0, archivedDigest: '0:empty' };
+  }
+
+  const rows = queryArchivedDigestRowsByScope(db, cleanScope);
+  let fallbackSeqMap = null;
+  const descriptors = [];
+  for (const r of rows) {
+    let projectSeq = parsePositiveSeq(r.project_seq);
+    let localId = String(r.local_id || '');
+    if (projectSeq <= 0 && r.workspace_key) {
+      if (!fallbackSeqMap) {
+        const slots = queryThreadProjectSeqSlotsInScope(db, r.workspace_key);
+        fallbackSeqMap = computeScopeProjectSeqMapFromSlots(slots).seqByThreadId;
       }
-      return isProcessAlive(ownerPid);
+      const computedSeq = fallbackSeqMap.get(r.thread_id) || 0;
+      if (computedSeq > 0) projectSeq = computedSeq;
     }
-    return true;
-  } catch {
-    return true;
+    const displayId = getThreadDisplayId({
+      threadId: r.thread_id,
+      localId,
+      displayId: localId,
+      projectSeq,
+    });
+    const effectiveLocalId =
+      projectSeq > 0 && !parsePositiveSeq(r.project_seq)
+        ? displayId || formatLocalThreadId(projectSeq)
+        : displayId || localId;
+
+    let gitObj = null;
+    if (r.git_json) {
+      try {
+        gitObj = JSON.parse(r.git_json);
+      } catch {
+        gitObj = null;
+      }
+    }
+    let usageObj = null;
+    if (r.usage_json) {
+      try {
+        usageObj = JSON.parse(r.usage_json);
+      } catch {
+        usageObj = null;
+      }
+    }
+    let durationObj = null;
+    if (r.duration_json) {
+      try {
+        durationObj = JSON.parse(r.duration_json);
+      } catch {
+        durationObj = null;
+      }
+    }
+
+    const rawTaskId = String(r._linked_task_key || '').trim();
+    const sameTaskScope = Boolean(
+      !rawTaskId ||
+        !r.workspace_key ||
+        !r._linked_task_workspace_key ||
+        isSameScopeKey(r.workspace_key, r._linked_task_workspace_key),
+    );
+    const taskId = sameTaskScope ? rawTaskId : '';
+    let taskLocalId = '';
+    if (taskId) {
+      taskLocalId =
+        getTaskDisplayId({
+          taskKey: taskId,
+          localId: r._linked_task_local_id || '',
+          id: r._linked_task_local_id || '',
+          projectSeq: Number(r._linked_task_project_seq) || 0,
+        }) || '';
+    }
+
+    const cleanDisplayModel = r.model_display_name
+      ? sanitizeModelDisplayText(r.model_display_name)
+      : '';
+    const engine = r.engine === 'codex' ? 'codex' : 'antigravity';
+
+    descriptors.push({
+      threadId: r.thread_id || '',
+      localId: effectiveLocalId || '',
+      projectSeq: projectSeq || 0,
+      updatedAt: r.updated_at || '',
+      title: r.title || '',
+      lastSummary: r.last_summary || '',
+      completionSummary: r.completion_summary || '',
+      taskSnippet: r.task_snippet || '',
+      branch: r.branch || '',
+      wtPath: String(r.worktree_path || '').trim(),
+      gitExistsFlag: gitObj?.exists !== false ? 1 : 0,
+      lastCommit: gitObj?.lastCommit || '',
+      aheadCount: gitObj?.aheadCount || 0,
+      dirtyCount: gitObj?.dirtyCount || 0,
+      merged: Boolean(gitObj?.merged),
+      mergeMethod: gitObj?.mergeMethod || '',
+      pushedToCoordinatorAt: r.pushed_to_coordinator_at || '',
+      notifiedCoordinatorAt: r.notified_coordinator_at || '',
+      engine,
+      modelDisplayName: cleanDisplayModel || '',
+      totalTokens: usageObj?.totalTokens || 0,
+      totalMs: durationObj?.totalMs ?? '',
+      frozenAt: durationObj?.frozenAt || '',
+      bucket: r.bucket || '',
+      taskId,
+      taskLocalId,
+    });
   }
+
+  storeLruSet(
+    archivedDigestCache,
+    cacheKey,
+    { ae, dv, fingerprint: fp.fingerprint, count: descriptors.length, descriptors },
+    ARCHIVED_DIGEST_CACHE_MAX,
+  );
+  return {
+    archivedCount: descriptors.length,
+    archivedDigest: computeArchivedDigestFromDescriptors(descriptors),
+  };
 }
 
 function pruneSyncClaimsForThread(threadId, nowMs = Date.now()) {
   const tid = String(threadId || '').trim();
   if (!tid) return 0;
-  const claimsDir = join(getStateDir(), 'sync-claims');
-  if (!existsSync(claimsDir)) return 0;
-  const effectiveNow = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
-  let removed = 0;
   try {
-    claimsReaddirCount += 1;
-    const entries = readdirSync(claimsDir);
-    for (const name of entries) {
-      if (!name.startsWith(`${tid}-`) || !name.endsWith('.claim')) continue;
-      const m = SYNC_CLAIM_FILE_RE.exec(name);
-      if (!m || m[1] !== tid) continue;
-      const filePath = join(claimsDir, name);
-      if (isActiveInFlightClaimLock(filePath, effectiveNow)) {
-        continue;
-      }
-      try {
-        unlinkSync(filePath);
-        removed += 1;
-        claimsPrunedCount += 1;
-      } catch {
-        // Ignore concurrent unlink
-      }
-    }
-  } catch {
+    const db = openStoreDb();
+    const res = pruneSyncClaimsInDb(db, {
+      threadId: tid,
+      nowMs,
+      isPidAliveFn: isProcessAlive,
+    });
+    const removed = Number(res?.pruned || 0);
+    if (removed > 0) claimsPrunedCount += removed;
     return removed;
+  } catch {
+    return 0;
   }
-  return removed;
 }
 
 export function pruneSyncClaims({
@@ -2604,68 +2505,34 @@ export function pruneSyncClaims({
   nowMs = Date.now(),
   force = false,
 } = {}) {
-  const claimsDir = join(getStateDir(), 'sync-claims');
-  if (!existsSync(claimsDir)) {
-    return { pruned: 0, scanned: 0, skipped: true };
-  }
+  const stateDir = getStateDir();
   const effectiveNow = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
   const effectiveMaxAgeMs =
     Number.isFinite(Number(maxAgeMs)) && Number(maxAgeMs) > 0
       ? Number(maxAgeMs)
       : SYNC_CLAIM_RETENTION_MS;
   if (!force) {
-    const lastAt = lastClaimsPruneAtByDir.get(claimsDir) || 0;
+    const lastAt = lastClaimsPruneAtByDir.get(stateDir) || 0;
     if (lastAt > 0 && effectiveNow - lastAt < CLAIMS_PRUNE_INTERVAL_MS) {
       return { pruned: 0, scanned: 0, skipped: true };
     }
   }
-  lastClaimsPruneAtByDir.set(claimsDir, effectiveNow);
+  lastClaimsPruneAtByDir.set(stateDir, effectiveNow);
 
-  const activeReg = reg || loadRegistry();
-  const threadsMap = activeReg?.threads || {};
-  let entries = [];
   try {
-    claimsReaddirCount += 1;
-    entries = readdirSync(claimsDir);
+    const db = openStoreDb(stateDir);
+    const res = pruneSyncClaimsInDb(db, {
+      nowMs: effectiveNow,
+      maxAgeMs: effectiveMaxAgeMs,
+      isPidAliveFn: isProcessAlive,
+    });
+    const pruned = Number(res?.pruned || 0);
+    const scanned = Number(res?.scanned || 0);
+    if (pruned > 0) claimsPrunedCount += pruned;
+    return { pruned, scanned, skipped: false };
   } catch {
     return { pruned: 0, scanned: 0, skipped: true };
   }
-
-  let pruned = 0;
-  let scanned = 0;
-  for (const name of entries) {
-    if (!name.endsWith('.claim')) continue;
-    const m = SYNC_CLAIM_FILE_RE.exec(name);
-    if (!m) continue;
-    scanned += 1;
-    const ownerTid = m[1];
-    const ownerThread = threadsMap[ownerTid] || null;
-    const filePath = join(claimsDir, name);
-    let ageMs = 0;
-    try {
-      const st = statSync(filePath);
-      ageMs = effectiveNow - st.mtimeMs;
-    } catch {
-      continue;
-    }
-    const isArchivedOwner = Boolean(ownerThread && ownerThread.archived === true);
-    const isExpired = Number.isFinite(ageMs) && ageMs > effectiveMaxAgeMs;
-    if (!isArchivedOwner && !isExpired) {
-      continue;
-    }
-    if (isActiveInFlightClaimLock(filePath, effectiveNow)) {
-      continue;
-    }
-    try {
-      unlinkSync(filePath);
-      pruned += 1;
-      claimsPrunedCount += 1;
-    } catch {
-      // Ignore concurrent unlink
-    }
-  }
-
-  return { pruned, scanned, skipped: false };
 }
 
 export function resetRepoInfoCache() {
@@ -2673,48 +2540,55 @@ export function resetRepoInfoCache() {
   repoInfoGitSpawnCount = 0;
 }
 
-const WORKTREE_GIT_POLL_CACHE_MAX = 64;
-const worktreeGitPollCache = new Map(); // cacheKey -> { at, stamp, info }
-const worktreeGitInFlight = new Map(); // cacheKey -> Promise<info>
-
 export function resetStorePerfCaches() {
   repoInfoCache.clear();
   threadModelCache.clear();
   convMetaCache.clear();
   lastClaimsPruneAtByDir.clear();
-  worktreeGitPollCache.clear();
-  worktreeGitInFlight.clear();
+  archivedDigestCache.clear();
+  baseBranchRefCache.clear();
+  packedRefsCache.clear();
+  worktreeGitCache.clear();
+  lastCommitByShaCache.clear();
+  aheadMergedCache.clear();
+  worktreeGitGlobalInvEpoch += 1;
+  worktreeGitInvEpoch.clear();
+  resolvedGitExeCache = { pathEnv: null, exe: 'git' };
   registryReadCache = null;
   repoInfoGitSpawnCount = 0;
+  worktreeGitSpawnCount = 0;
+  worktreeGitCacheHitCount = 0;
+  gitPeakConcurrency = 0;
   registryDiskReads = 0;
   registryCacheHits = 0;
   claimsPrunedCount = 0;
   claimsReaddirCount = 0;
+  resetDbPerfStats();
+  try {
+    closeStoreDb();
+  } catch {
+    // Ignore close errors during test cache resets
+  }
 }
 
 export function getStorePerfCounters() {
+  const dbStats = getDbPerfStats();
   return {
     repoInfoGitSpawns: repoInfoGitSpawnCount,
+    worktreeGitSpawns: worktreeGitSpawnCount,
+    worktreeGitCacheHits: worktreeGitCacheHitCount,
+    maxConcurrentGitSpawns: gitPeakConcurrency,
     repoInfoCacheSize: repoInfoCache.size,
     threadModelCacheSize: threadModelCache.size,
     registryDiskReads,
     registryCacheHits,
+    dbQueries: dbStats.queries,
+    dbWriteTxns: dbStats.writeTxns,
+    dbFullSnapshotReads: dbStats.fullSnapshotReads,
+    dbFullSnapshotWrites: dbStats.fullSnapshotWrites,
     claimsPrunedCount,
     claimsReaddirCount,
   };
-}
-
-async function mapWithConcurrency(items, limit, worker) {
-  if (!items.length) return;
-  const cap = Math.max(1, Math.min(limit, items.length));
-  let cursor = 0;
-  const runners = Array.from({ length: cap }, async () => {
-    while (cursor < items.length) {
-      const idx = cursor++;
-      await worker(items[idx], idx);
-    }
-  });
-  await Promise.all(runners);
 }
 
 async function resolveNonTierModelDisplay(
@@ -2850,10 +2724,126 @@ function resolveConcreteCatalogModelForTier(tierAlias, catalogModels = []) {
   return null;
 }
 
+function loadScopeContextFromDb(
+  scopeKey = '',
+  {
+    db = null,
+    includeActiveThreads = true,
+    includeArchivedLinkedThreads = false,
+    includeTasks = true,
+    includeArchivedTasks = false,
+    includePendingDecisions = false,
+    includeAllDecisions = false,
+    includeDismissedAuto = false,
+    includeWatchdog = false,
+    includeInFlightAuto = false,
+    includeTaskPrompt = false,
+    includeAllCoordinators = false,
+  } = {},
+) {
+  const activeDb = db || openStoreDb();
+  const cleanScope = String(scopeKey || '').trim();
+  const coordinators = {};
+  if (includeAllCoordinators) {
+    Object.assign(coordinators, queryAllCoordinators(activeDb));
+  } else if (cleanScope) {
+    const c = queryCoordinatorByScope(activeDb, cleanScope);
+    if (c) coordinators[c.key] = c;
+  }
+
+  const threads = {};
+  if (includeActiveThreads && cleanScope) {
+    for (const t of queryActiveThreadsByScope(activeDb, cleanScope, { includeTaskPrompt })) {
+      threads[t.threadId] = t;
+    }
+  }
+  if (includeArchivedLinkedThreads && cleanScope) {
+    for (const t of queryArchivedLinkedThreadsForActiveTasks(activeDb, cleanScope)) {
+      if (!threads[t.threadId]) threads[t.threadId] = t;
+    }
+  }
+
+  const tasks = {};
+  let archivedTasksCount = 0;
+  if (includeTasks && cleanScope) {
+    for (const tk of queryTasksByScope(activeDb, cleanScope, { includeArchived: includeArchivedTasks })) {
+      tasks[tk.taskKey] = tk;
+    }
+    archivedTasksCount = includeArchivedTasks
+      ? Object.values(tasks).filter((x) => x.status === 'archived').length
+      : queryArchivedTasksCountByScope(activeDb, cleanScope);
+  }
+
+  const decisions = {};
+  if ((includeAllDecisions || includePendingDecisions) && cleanScope) {
+    const list = includeAllDecisions
+      ? queryDecisionsByScope(activeDb, cleanScope)
+      : queryPendingDecisionsByScope(activeDb, cleanScope);
+    for (const d of list) decisions[d.id] = d;
+  }
+
+  const dismissedAutoDecisions =
+    includeDismissedAuto && cleanScope ? queryDismissedAutoDecisionsByScope(activeDb, cleanScope) : {};
+
+  const watchdogState = {};
+  if (includeWatchdog && cleanScope) {
+    const wd = queryWatchdogStateByScope(activeDb, cleanScope);
+    if (wd) watchdogState[wd.scopeKey] = wd;
+  }
+
+  const inFlightAutoDecisions = includeInFlightAuto ? queryInFlightAutoDecisions(activeDb) : {};
+
+  return {
+    version: 1,
+    coordinators,
+    threads,
+    tasks,
+    decisions,
+    dismissedAutoDecisions,
+    inFlightAutoDecisions,
+    watchdogState,
+    __isDbScopeContext: true,
+    __db: activeDb,
+    __scopeKey: cleanScope,
+    __archivedTasksCount: archivedTasksCount,
+  };
+}
+
 function lookupCoordinatorForScope(
   reg,
   { scopeKey = '', workspacePath = '', projectId = '', conversationId = '' } = {},
 ) {
+  if (!reg || reg.__isDbScopeContext) {
+    const db = reg?.__db || openStoreDb();
+    if (scopeKey) {
+      const direct = queryCoordinatorByScope(db, scopeKey);
+      if (direct) return direct;
+    }
+    const candidates = [scopeKey, workspacePath].filter(Boolean);
+    const fsCands = candidates.filter((c) => isFilesystemPathKey(c)).map((c) => normalizeKey(c));
+    if (fsCands.length > 0) {
+      for (const normCand of fsCands) {
+        const byNorm = queryCoordinatorByScope(db, normCand);
+        if (byNorm) return byNorm;
+      }
+      const allCoords = queryAllCoordinators(db);
+      for (const normCand of fsCands) {
+        for (const [ck, c] of Object.entries(allCoords)) {
+          if (isFilesystemPathKey(ck) && normalizeKey(ck) === normCand) return c;
+        }
+      }
+    }
+    if (projectId) {
+      const byProj = queryCoordinatorByProjectId(db, projectId);
+      if (byProj?.coordinator) return byProj.coordinator;
+    }
+    if (conversationId) {
+      const byConv = queryCoordinatorByConversationId(db, conversationId);
+      if (byConv?.coordinator) return byConv.coordinator;
+    }
+    return null;
+  }
+
   const coords = reg?.coordinators && typeof reg.coordinators === 'object' ? reg.coordinators : {};
   if (scopeKey && coords[scopeKey]) return coords[scopeKey];
   const candidates = [scopeKey, workspacePath].filter(Boolean);
@@ -2883,10 +2873,56 @@ function resolveTargetCoordinatorId({
   projectId = '',
   reg = null,
 } = {}) {
-  const activeReg = reg || loadRegistry();
-  const threads = Object.values(activeReg.threads || {});
   const explicitCoordId = String(coordinatorId || '').trim();
   const explicitConvId = String(conversationId || '').trim();
+  if (!reg || reg.__isDbScopeContext) {
+    const db = reg?.__db || openStoreDb();
+    const isWorkerConv = (id) => Boolean(id && queryThreadByConversationId(db, id, { includeTaskPrompt: false }));
+    const coordRecord = lookupCoordinatorForScope(reg || { __isDbScopeContext: true, __db: db }, {
+      scopeKey,
+      workspacePath,
+      projectId,
+      conversationId: explicitCoordId || explicitConvId,
+    });
+    const retiredExplicitOwner = explicitCoordId
+      ? findRetiredCoordinatorOwner({ __isDbScopeContext: true, __db: db }, explicitCoordId)
+      : null;
+    const isRetiredExplicitCoord = Boolean(
+      retiredExplicitOwner ||
+        (explicitCoordId &&
+          coordRecord?.conversationId &&
+          coordRecord.conversationId !== explicitCoordId &&
+          Array.isArray(coordRecord.retiredCoordinatorIds) &&
+          coordRecord.retiredCoordinatorIds.includes(explicitCoordId)),
+    );
+    if (explicitCoordId && !isWorkerConv(explicitCoordId) && !isRetiredExplicitCoord) {
+      return explicitCoordId;
+    }
+    if (coordRecord?.conversationId) {
+      return String(coordRecord.conversationId).trim();
+    }
+    if (retiredExplicitOwner?.conversationId) {
+      return String(retiredExplicitOwner.conversationId).trim();
+    }
+    if (explicitConvId) {
+      const workerMatch = queryThreadByConversationId(db, explicitConvId, { includeTaskPrompt: false });
+      if (workerMatch) {
+        const wCoord = workerMatch.workspaceKey
+          ? queryCoordinatorByScope(db, workerMatch.workspaceKey)
+          : null;
+        return String(wCoord?.conversationId || workerMatch.coordinatorId || '').trim();
+      }
+      const retiredOwner = findRetiredCoordinatorOwner({ __isDbScopeContext: true, __db: db }, explicitConvId);
+      if (retiredOwner?.conversationId) {
+        return String(retiredOwner.conversationId).trim();
+      }
+      return explicitConvId;
+    }
+    return '';
+  }
+
+  const activeReg = reg;
+  const threads = Object.values(activeReg.threads || {});
 
   const isWorkerConv = (id) => Boolean(id && threads.some((t) => t?.conversationId === id));
   const coordRecord = lookupCoordinatorForScope(activeReg, {
@@ -2952,7 +2988,7 @@ export async function resolveInheritedCoordinatorModel({
   allowCachedOnly = false,
   lsTimeoutMs = 2500,
 } = {}) {
-  const activeReg = reg || loadRegistry();
+  const activeReg = reg || { __isDbScopeContext: true, __db: openStoreDb() };
   let effectiveScopeKey = String(workspaceKey || '').trim();
   let effectiveWorkspacePath = String(workspacePath || '').trim();
   let effectiveProjectId = String(projectId || '').trim();
@@ -3171,7 +3207,7 @@ function resolveModelEntryFromCatalog(
   coordInfo = null,
 ) {
   const raw = String(rawInput || '').trim();
-  if (isOmittedOrDefaultModel(raw)) {
+  if (isOmittedOrDefaultModel(raw) || isInvalidStoredAgyToken(raw)) {
     return {
       raw: '',
       canonical: '',
@@ -3260,7 +3296,7 @@ function resolveModelEntryFromCatalog(
 export function canonicalizeModelForSettings(rawInput, catalogModels = []) {
   const s = String(rawInput || '').trim();
   if (isInheritModel(s)) return { value: 'inherit', label: formatModelDisplay('inherit') };
-  if (isOmittedOrDefaultModel(s)) return { value: '', label: '' };
+  if (isOmittedOrDefaultModel(s) || isInvalidStoredAgyToken(s)) return { value: '', label: '' };
   const tier = canonicalizeTierAlias(s);
   if (tier) return { value: tier, label: formatModelDisplay(tier) };
   const matched = matchSelectableModelInList(s, catalogModels);
@@ -3312,7 +3348,73 @@ function inferScopeKeyFromRegistry(
   { workspacePath = '', conversationId = '', coordinatorId = '', projectId = '' } = {},
   reg = null,
 ) {
-  const activeReg = reg || loadRegistry();
+  if (!reg || reg.__isDbScopeContext) {
+    const db = reg?.__db || openStoreDb();
+    const convId = String(conversationId || coordinatorId || '').trim();
+    if (convId) {
+      const thrHit = queryThreadByConversationId(db, convId, { includeTaskPrompt: false });
+      if (thrHit?.workspaceKey) return String(thrHit.workspaceKey);
+      const coordHit = queryCoordinatorByConversationId(db, convId);
+      if (coordHit?.coordinator?.key) return String(coordHit.coordinator.key);
+      const retiredHit = findRetiredCoordinatorOwner({ __isDbScopeContext: true, __db: db }, convId);
+      if (retiredHit?.key) return String(retiredHit.key);
+    }
+
+    const cleanWs = uriToPath(workspacePath);
+    if (cleanWs) {
+      const normWs = normalizeKey(cleanWs);
+      const pathRows = queryAllThreadPathDescriptors(db);
+      const wtHit = pathRows.find(
+        (t) =>
+          t?.worktree_path &&
+          t?.workspace_key &&
+          isNormalizedPathEqualOrDescendant(normWs, normalizeKey(t.worktree_path)),
+      );
+      if (wtHit?.workspace_key) return String(wtHit.workspace_key);
+
+      const directCoord = queryCoordinatorByScope(db, normWs);
+      if (directCoord?.key) return String(directCoord.key);
+
+      const allCoords = queryAllCoordinators(db);
+      for (const [ck, c] of Object.entries(allCoords)) {
+        if (isFilesystemPathKey(ck) && normalizeKey(ck) === normWs) return ck;
+        const roots = [c?.repoRoot, c?.workspacePath].filter(Boolean);
+        if (roots.some((r) => normalizeKey(r) === normWs)) return ck;
+      }
+
+      let bestAncestorKey = '';
+      let bestAncestorLen = 0;
+      for (const [ck, c] of Object.entries(allCoords)) {
+        const roots = [
+          ...(isFilesystemPathKey(ck) ? [ck] : []),
+          c?.repoRoot,
+          c?.workspacePath,
+        ].filter(Boolean);
+        for (const r of roots) {
+          const normRoot = normalizeKey(r);
+          if (
+            isNormalizedPathEqualOrDescendant(normWs, normRoot) &&
+            normRoot.length > bestAncestorLen
+          ) {
+            bestAncestorLen = normRoot.length;
+            bestAncestorKey = ck;
+          }
+        }
+      }
+      if (bestAncestorKey) return bestAncestorKey;
+    }
+
+    const cleanProj =
+      projectId && projectId !== 'outside-of-project' ? String(projectId).trim() : '';
+    if (cleanProj) {
+      const projCoord = queryCoordinatorByProjectId(db, cleanProj);
+      if (projCoord?.coordinator?.key) return String(projCoord.coordinator.key);
+      return `project:${cleanProj}`;
+    }
+    return '';
+  }
+
+  const activeReg = reg;
   const coords = activeReg?.coordinators && typeof activeReg.coordinators === 'object' ? activeReg.coordinators : {};
   const threads = activeReg?.threads && typeof activeReg.threads === 'object' ? activeReg.threads : {};
 
@@ -3389,9 +3491,13 @@ export function buildFallbackEffectiveSettings(
   { scopeKey = '', workspacePath = '', reg = null, catalogModels = [] } = {},
 ) {
   const settings = normalizeSettingsDoc(settingsInput || loadSettings());
-  const activeReg = reg || loadRegistry();
   const cleanScopeKey = String(scopeKey || '').trim();
-  const coord = cleanScopeKey ? activeReg.coordinators?.[cleanScopeKey] || null : null;
+  const coord = cleanScopeKey
+    ? lookupCoordinatorForScope(reg || { __isDbScopeContext: true, __db: openStoreDb() }, {
+        scopeKey: cleanScopeKey,
+        workspacePath,
+      })
+    : null;
   const scopeKind = !cleanScopeKey
     ? 'unscoped'
     : cleanScopeKey.startsWith('project:')
@@ -3495,7 +3601,7 @@ export async function getEffectiveSettings({
   skipScopeResolve = false,
 } = {}) {
   const settings = loadSettings();
-  const reg = loadRegistry();
+  const dbCtx = { __isDbScopeContext: true, __db: openStoreDb(), coordinators: {} };
   let scopeKey = String(workspaceKey || '').trim();
   let scopeKind = '';
   let scopeLabel = '';
@@ -3514,7 +3620,7 @@ export async function getEffectiveSettings({
       conversationId: conversationId || coordinatorId,
       coordinatorId,
       projectId: scopeProjId,
-      reg,
+      reg: dbCtx,
     });
     scopeKey = scope.scopeKey || '';
     scopeKind = scope.scopeKind || '';
@@ -3523,7 +3629,7 @@ export async function getEffectiveSettings({
     scopeProjId = scopeProjId || scope.projectId || '';
     scopeBaseDir = scope.baseDir || '';
   } else if (scopeKey) {
-    const coord = reg.coordinators?.[scopeKey] || null;
+    const coord = queryCoordinatorByScope(dbCtx.__db, scopeKey);
     if (!scopeProjId && coord?.projectId && coord.projectId !== 'outside-of-project') {
       scopeProjId = coord.projectId;
     }
@@ -3569,7 +3675,7 @@ export async function getEffectiveSettings({
     workspacePath: workspacePath || scopeBaseDir,
     workspaceKey: scopeKey,
     projectId: scopeProjId,
-    reg,
+    reg: dbCtx,
     catalogModels,
     settingsLabels: settings.labels,
     allowCachedOnly: fast && !forceRefresh,
@@ -3699,7 +3805,11 @@ export async function saveSettingsWithFastResponse(
     projectId: data.projectId || '',
   };
   const explicitKey = String(data.workspaceKey || '').trim();
-  const reg = loadRegistry();
+  const reg = {
+    __isDbScopeContext: true,
+    __db: openStoreDb(),
+    coordinators: {},
+  };
 
   let scopeKey = explicitKey;
   if (!scopeKey) {
@@ -3765,7 +3875,8 @@ export async function saveSettingsWithFastResponse(
         kStr === 'constructor' ||
         kStr === 'prototype' ||
         isInheritModel(kStr) ||
-        isOmittedOrDefaultModel(kStr)
+        isOmittedOrDefaultModel(kStr) ||
+        isInvalidStoredAgyToken(kStr)
       ) {
         continue;
       }
@@ -4572,6 +4683,18 @@ function buildEmptyConversationMeta(notFound = false) {
   };
 }
 
+function isConversationNotFoundError(err) {
+  const errMsg = String(err?.message || '');
+  return (
+    /\b(?:HTTP\s+404|404|not[\s_-]?found|does\s+not\s+exist|no\s+such\s+conversation)\b/i.test(
+      errMsg,
+    ) ||
+    err?.code === 'NOT_FOUND' ||
+    err?.statusCode === 404 ||
+    err?.status === 404
+  );
+}
+
 export async function getConversationMetaCached(
   conversationId,
   { timeoutMs = CONV_META_TIMEOUT_MS } = {},
@@ -4623,14 +4746,7 @@ export async function getConversationMetaCached(
     }
     return resolvedMeta;
   } catch (err) {
-    const errMsg = String(err?.message || '');
-    const notFound =
-      /\b(?:HTTP\s+404|404|not[\s_-]?found|does\s+not\s+exist|no\s+such\s+conversation)\b/i.test(
-        errMsg,
-      ) ||
-      err?.code === 'NOT_FOUND' ||
-      err?.statusCode === 404;
-    return buildEmptyConversationMeta(notFound);
+    return buildEmptyConversationMeta(isConversationNotFoundError(err));
   }
 }
 
@@ -4921,7 +5037,9 @@ export async function resolveProjectScope({
   projectId = '',
   reg = null,
 } = {}) {
-  const activeReg = reg || loadRegistry();
+  const isDbCtx = !reg || Boolean(reg.__isDbScopeContext);
+  const db = isDbCtx ? reg?.__db || openStoreDb() : null;
+  const activeReg = reg || { __isDbScopeContext: true, __db: db, coordinators: {} };
   const cleanConvArg = String(conversationId || '').trim();
   const cleanCoordArg = String(coordinatorId || '').trim();
   const convId = cleanConvArg || cleanCoordArg;
@@ -4935,16 +5053,16 @@ export async function resolveProjectScope({
   let syncMatch = null;
   if (!hasExplicitWs) {
     for (const candConvId of convCandidates) {
-      const matchedThread = Object.values(activeReg.threads).find(
-        (t) => t.conversationId === candConvId,
-      );
+      const matchedThread = isDbCtx
+        ? queryThreadByConversationId(db, candConvId, { includeTaskPrompt: false })
+        : Object.values(activeReg.threads).find((t) => t.conversationId === candConvId);
       if (matchedThread && matchedThread.workspaceKey) {
         syncMatch = { kind: 'thread', rec: matchedThread };
         break;
       }
-      const matchedCoord = Object.values(activeReg.coordinators).find(
-        (c) => c.conversationId === candConvId,
-      );
+      const matchedCoord = isDbCtx
+        ? queryCoordinatorByConversationId(db, candConvId)?.coordinator || null
+        : Object.values(activeReg.coordinators).find((c) => c.conversationId === candConvId);
       if (matchedCoord && matchedCoord.key) {
         syncMatch = { kind: 'coord', rec: matchedCoord };
         break;
@@ -5007,12 +5125,20 @@ export async function resolveProjectScope({
         scopeKey = normalizeScopeKeyForMatch(inferredKey);
         const inferredCoord = lookupCoordinatorForScope(activeReg, { scopeKey });
         const inferredThread = !inferredCoord
-          ? Object.values(activeReg.threads || {}).find(
-              (t) =>
-                t?.workspaceKey &&
-                isSameScopeKey(t.workspaceKey, scopeKey) &&
-                (t.repoRoot || t.workspacePath),
-            )
+          ? isDbCtx
+            ? queryActiveThreadsByScope(db, scopeKey, { includeTaskPrompt: false }).find(
+                (t) => t?.repoRoot || t?.workspacePath,
+              ) ||
+              queryArchivedThreadsPage(db, scopeKey, { limit: 1, includeTaskPrompt: false }).find(
+                (t) => t?.repoRoot || t?.workspacePath,
+              ) ||
+              null
+            : Object.values(activeReg.threads || {}).find(
+                (t) =>
+                  t?.workspaceKey &&
+                  isSameScopeKey(t.workspaceKey, scopeKey) &&
+                  (t.repoRoot || t.workspacePath),
+              )
           : null;
         const fallbackDir =
           inferredCoord?.repoRoot ||
@@ -5034,9 +5160,10 @@ export async function resolveProjectScope({
     }
     if (baseDir) {
       if (!scopeKey) scopeKey = normalizeKey(baseDir);
-      const existingCoord =
-        activeReg.coordinators[scopeKey] ||
-        lookupCoordinatorForScope(activeReg, { scopeKey, workspacePath: baseDir });
+      const existingCoord = lookupCoordinatorForScope(activeReg, {
+        scopeKey,
+        workspacePath: baseDir,
+      });
       const coordProjId =
         existingCoord?.projectId && existingCoord.projectId !== 'outside-of-project'
           ? String(existingCoord.projectId).trim()
@@ -5096,7 +5223,7 @@ export async function resolveProjectScope({
         : '') ||
       '';
     const resolvedEnvId = effectiveEnvId || matchedThread.environmentId || '';
-    const coord = activeReg.coordinators[scopeKey];
+    const coord = lookupCoordinatorForScope(activeReg, { scopeKey });
     const resolvedProjName = resolvedProjId
       ? resolvedProjId === preResolvedProjId
         ? preResolvedProjName
@@ -5171,9 +5298,9 @@ export async function resolveProjectScope({
 
   // d) effectiveProjId is non-empty
   if (effectiveProjId) {
-    const projCoord = Object.values(activeReg.coordinators).find(
-      (c) => c.projectId === effectiveProjId,
-    );
+    const projCoord = isDbCtx
+      ? queryCoordinatorByProjectId(db, effectiveProjId)?.coordinator || null
+      : Object.values(activeReg.coordinators).find((c) => c.projectId === effectiveProjId);
     const rawBase = projCoord?.key ? projCoord.repoRoot || projCoord.workspacePath || '' : '';
     const [resolvedProjName, info] = await Promise.all([
       effectiveProjId === preResolvedProjId
@@ -5289,7 +5416,7 @@ async function appendWorktreeExclude(worktreePath, patterns) {
   }
 }
 
-function syncRulesIntoWorktree({ repoRoot, scopeKey = '', worktreePath, thread }) {
+function syncRulesIntoWorktree({ repoRoot, scopeKey = '', worktreePath, thread, taskContext = null }) {
   if (!worktreePath || !existsSync(worktreePath)) return;
   const rulesDir = join(worktreePath, '.agents', 'rules');
   mkdirSync(rulesDir, { recursive: true });
@@ -5299,6 +5426,47 @@ function syncRulesIntoWorktree({ repoRoot, scopeKey = '', worktreePath, thread }
     scopeKey: scopeKey || thread?.workspaceKey || '',
     worktreePath,
   });
+
+  if (repoRoot && existsSync(repoRoot)) {
+    let taskLocalId = taskContext ? getTaskDisplayId(taskContext) : '';
+    let taskBriefPath = taskContext?.briefPath ? normalizeTaskBriefPath(taskContext.briefPath) : '';
+    if ((!taskLocalId || !taskBriefPath) && thread?.taskId) {
+      try {
+        const taskRow = queryTasksByKeys(openStoreDb(), [thread.taskId])[thread.taskId] || null;
+        if (taskRow) {
+          if (!taskLocalId) taskLocalId = getTaskDisplayId(taskRow);
+          if (!taskBriefPath && taskRow.briefPath) {
+            taskBriefPath = normalizeTaskBriefPath(taskRow.briefPath);
+          }
+        }
+      } catch {
+        // Non-fatal fallback
+      }
+    }
+    const dossierCandidates = [];
+    if (taskBriefPath && taskBriefPath.startsWith('.agents/tasks/')) {
+      dossierCandidates.push(taskBriefPath);
+    }
+    if (taskLocalId && /^[a-zA-Z0-9._-]+$/.test(taskLocalId)) {
+      const defaultDossierRel = `.agents/tasks/${taskLocalId}.md`;
+      if (!dossierCandidates.includes(defaultDossierRel)) {
+        dossierCandidates.push(defaultDossierRel);
+      }
+    }
+    for (const dossierRel of dossierCandidates) {
+      try {
+        const srcDossier = resolveSafeWorkspaceFilePath(repoRoot, dossierRel, { maxBytes: 0 });
+        if (srcDossier.exists) {
+          const dstDossier = resolveSafeWorkspaceFilePath(worktreePath, dossierRel, { maxBytes: 0 });
+          mkdirSync(dirname(dstDossier.absPath), { recursive: true });
+          copyFileSync(srcDossier.absPath, dstDossier.absPath);
+          break;
+        }
+      } catch {
+        // Non-fatal if dossier copy fails safety check
+      }
+    }
+  }
 
   if (thread) {
     const displayId = getThreadDisplayId(thread);
@@ -5428,11 +5596,176 @@ function resolveThreadCoordDefaultBranch(t, reg) {
   return def && def !== 'HEAD' ? def : '';
 }
 
+const BASE_BRANCH_REF_TTL_MS = 15_000;
+const BASE_BRANCH_CACHE_MAX = 128;
+const PACKED_REFS_CACHE_MAX = 64;
+const WORKTREE_GIT_CACHE_MAX = 256;
+const WORKTREE_GIT_LRU_MAX = 512;
+const GIT_SHA_HEX_RE = /^[0-9a-f]{40,64}$/i;
+
+const baseBranchRefCache = new Map(); // normRepoKey -> Map<candSig, { ref, sha, expiresAt }>
+const packedRefsCache = new Map(); // commonGitDir -> { stamp, refsMap }
+const worktreeGitCache = new Map(); // cacheKey -> { checkedAt, repoCwd, value }
+const worktreeGitInFlight = new Map(); // flightKey -> { promise, globalEpoch, pathEpoch }
+const worktreeGitInvEpoch = new Map(); // normPath -> number
+let worktreeGitGlobalInvEpoch = 0;
+const lastCommitByShaCache = new Map(); // wtHeadSha -> lastCommit
+const aheadMergedCache = new Map(); // `${repoKey}|${baseSha}|${wtHeadSha}` -> { aheadCount, merged, mergeMethod }
+
+export function invalidateWorktreeGitCache(worktreePath = '') {
+  const clean = String(worktreePath || '').trim();
+  if (!clean) {
+    worktreeGitGlobalInvEpoch += 1;
+    worktreeGitCache.clear();
+    baseBranchRefCache.clear();
+    packedRefsCache.clear();
+    return;
+  }
+  const normTarget = normalizeKey(clean);
+  worktreeGitInvEpoch.set(normTarget, (worktreeGitInvEpoch.get(normTarget) || 0) + 1);
+  baseBranchRefCache.delete(normTarget);
+  for (const [k, entry] of worktreeGitCache.entries()) {
+    const wtPart = k.split('\x00')[0];
+    if (wtPart === normTarget || (entry?.repoCwd && normalizeKey(entry.repoCwd) === normTarget)) {
+      worktreeGitCache.delete(k);
+    }
+  }
+}
+
+function resolveGitDirsPureFs(gitCwd) {
+  const pure = resolveGitRepoRootPureFs(gitCwd);
+  if (!pure?.repoRoot || !pure?.mainRepoRoot) return null;
+  const mainDotGit = join(pure.mainRepoRoot, '.git');
+  try {
+    const mainLst = lstatSync(mainDotGit);
+    if (mainLst.isSymbolicLink() || !mainLst.isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  let worktreeGitDir = mainDotGit;
+  if (normalizeKey(pure.repoRoot) !== normalizeKey(pure.mainRepoRoot)) {
+    const wtDotGit = join(pure.repoRoot, '.git');
+    try {
+      const wtLst = lstatSync(wtDotGit);
+      if (wtLst.isFile() && wtLst.size <= 4096) {
+        const content = readFileSync(wtDotGit, 'utf8');
+        const m = /^gitdir:\s*(.+)$/m.exec(content);
+        if (m) {
+          const rawDir = m[1].trim();
+          worktreeGitDir = isAbsolute(rawDir) ? resolve(rawDir) : resolve(pure.repoRoot, rawDir);
+        }
+      }
+    } catch {
+      worktreeGitDir = mainDotGit;
+    }
+  }
+  return {
+    repoRoot: pure.repoRoot,
+    mainRepoRoot: pure.mainRepoRoot,
+    commonGitDir: mainDotGit,
+    worktreeGitDir,
+  };
+}
+
+function readPackedRefSha(commonGitDir, fullRef) {
+  const packedPath = join(commonGitDir, 'packed-refs');
+  const stamp = safeFileStamp(packedPath);
+  if (stamp === '-') return '';
+  let entry = storeLruGet(packedRefsCache, commonGitDir);
+  if (!entry || entry.stamp !== stamp) {
+    const refsMap = new Map();
+    try {
+      const raw = readFileSync(packedPath, 'utf8');
+      for (const line of raw.split(/\r?\n/)) {
+        if (!line || line.startsWith('#') || line.startsWith('^')) continue;
+        const spaceIdx = line.indexOf(' ');
+        if (spaceIdx <= 0) continue;
+        const sha = line.slice(0, spaceIdx).trim();
+        const refName = line.slice(spaceIdx + 1).trim();
+        if (GIT_SHA_HEX_RE.test(sha) && refName) {
+          refsMap.set(refName, sha.toLowerCase());
+        }
+      }
+    } catch {
+      // Non-fatal packed-refs read error
+    }
+    entry = { stamp, refsMap };
+    storeLruSet(packedRefsCache, commonGitDir, entry, PACKED_REFS_CACHE_MAX);
+  }
+  return entry.refsMap.get(fullRef) || '';
+}
+
+function resolveFullRefPureFs(commonGitDir, fullRef, depth = 0) {
+  if (depth > 4 || !fullRef || !fullRef.startsWith('refs/')) return '';
+  const segs = fullRef.split('/');
+  if (segs.some((s) => !s || s === '.' || s === '..')) return '';
+  const loosePath = join(commonGitDir, ...segs);
+  try {
+    const lst = lstatSync(loosePath);
+    if (!lst.isSymbolicLink() && lst.isFile() && lst.size <= 512) {
+      const val = readFileSync(loosePath, 'utf8').trim();
+      if (GIT_SHA_HEX_RE.test(val)) return val.toLowerCase();
+      if (val.startsWith('ref: ')) {
+        return resolveFullRefPureFs(commonGitDir, val.slice(5).trim(), depth + 1);
+      }
+    }
+  } catch {
+    // Missing loose ref; check packed-refs below
+  }
+  return readPackedRefSha(commonGitDir, fullRef);
+}
+
+function resolveCandidateShaPureFs(gitDirs, candidateRef) {
+  if (!gitDirs || !candidateRef) return '';
+  if (candidateRef === 'HEAD') {
+    const headPath = join(gitDirs.worktreeGitDir, 'HEAD');
+    try {
+      const lst = lstatSync(headPath);
+      if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 512) return '';
+      const headVal = readFileSync(headPath, 'utf8').trim();
+      if (GIT_SHA_HEX_RE.test(headVal)) return headVal.toLowerCase();
+      if (headVal.startsWith('ref: ')) {
+        const targetRef = headVal.slice(5).trim();
+        return resolveFullRefPureFs(gitDirs.commonGitDir, targetRef);
+      }
+    } catch {
+      return '';
+    }
+    return '';
+  }
+  if (candidateRef.includes('..') || /[\x00-\x1f\x7f~^:?*\[\\ @{}]/.test(candidateRef)) {
+    return '';
+  }
+  // Resolve branches and remote-tracking refs directly on FS; leave refs/tags/* to git rev-parse ^{commit}
+  // so annotated tag object SHAs are never mistaken for commit SHAs.
+  if (candidateRef.startsWith('refs/heads/') || candidateRef.startsWith('refs/remotes/')) {
+    return resolveFullRefPureFs(gitDirs.commonGitDir, candidateRef);
+  }
+  if (candidateRef.startsWith('refs/')) {
+    return '';
+  }
+  const localBranchSha = resolveFullRefPureFs(gitDirs.commonGitDir, `refs/heads/${candidateRef}`);
+  if (localBranchSha) return localBranchSha;
+  if (
+    candidateRef.includes('/') &&
+    !resolveFullRefPureFs(gitDirs.commonGitDir, `refs/tags/${candidateRef}`)
+  ) {
+    return resolveFullRefPureFs(gitDirs.commonGitDir, `refs/remotes/${candidateRef}`);
+  }
+  return '';
+}
+
 async function resolveBaseBranchRef(
   gitCwd,
-  { preferredRef = '', defaultBranch = '', excludeBranch = '' } = {},
+  {
+    preferredRef = '',
+    defaultBranch = '',
+    excludeBranch = '',
+    force = false,
+    trackWorktreeGit = false,
+  } = {},
 ) {
-  if (!gitCwd || !existsSync(gitCwd)) return '';
+  if (!gitCwd || !existsSync(gitCwd)) return { ref: '', sha: '' };
   const candidates = [];
   const pushCandidate = (ref, allowIfExcluded = false) => {
     const clean = String(ref || '').trim();
@@ -5451,31 +5784,63 @@ async function resolveBaseBranchRef(
   pushCandidate('master', false);
   pushCandidate('HEAD', true);
 
-  if (candidates.length === 0) return '';
-  // Fast check on highest-priority candidate first (usually matches in 1 git call)
-  const firstRes = await runGitResult(
-    ['rev-parse', '--verify', '--quiet', `${candidates[0]}^{commit}`],
-    gitCwd,
-    5000,
-  );
-  if (firstRes.ok) return candidates[0];
-  if (candidates.length === 1) return '';
+  if (candidates.length === 0) return { ref: '', sha: '' };
 
-  // Probe remaining fallback candidates in parallel while preserving deterministic priority order
-  const rest = candidates.slice(1);
-  const restResults = await Promise.all(
-    rest.map((ref) =>
-      runGitResult(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], gitCwd, 5000),
-    ),
-  );
-  for (let i = 0; i < rest.length; i++) {
-    if (restResults[i]?.ok) return rest[i];
+  const repoCacheKey = normalizeKey(gitCwd);
+  const candSig = candidates.join('\x00');
+  const nowMs = Date.now();
+  if (!force) {
+    const repoMap = storeLruGet(baseBranchRefCache, repoCacheKey);
+    const cached = repoMap?.get(candSig);
+    if (cached && cached.expiresAt > nowMs) {
+      return { ref: cached.ref, sha: cached.sha };
+    }
   }
-  return '';
+
+  let resolved = null;
+  const gitDirs = resolveGitDirsPureFs(gitCwd);
+  for (const cand of candidates) {
+    if (gitDirs) {
+      const pureSha = resolveCandidateShaPureFs(gitDirs, cand);
+      if (pureSha) {
+        resolved = { ref: cand, sha: pureSha };
+        break;
+      }
+    }
+    // Preserve strict priority order: immediately verify non-branch candidates (tags, commit SHAs, etc.)
+    // via git rev-parse ^{commit} before falling through to lower-priority candidates.
+    const verifyRes = await runGitResult(
+      ['rev-parse', '--verify', '--quiet', `${cand}^{commit}`],
+      gitCwd,
+      5000,
+      { trackWorktreeGit },
+    );
+    if (verifyRes.ok && verifyRes.stdout.trim()) {
+      resolved = { ref: cand, sha: verifyRes.stdout.trim().toLowerCase() };
+      break;
+    }
+  }
+
+  const finalVal = resolved || { ref: '', sha: '' };
+  if (finalVal.ref) {
+    let repoMap = storeLruGet(baseBranchRefCache, repoCacheKey);
+    if (!repoMap) {
+      repoMap = new Map();
+      storeLruSet(baseBranchRefCache, repoCacheKey, repoMap, BASE_BRANCH_CACHE_MAX);
+    }
+    repoMap.set(candSig, {
+      ref: finalVal.ref,
+      sha: finalVal.sha,
+      expiresAt: Date.now() + BASE_BRANCH_REF_TTL_MS,
+    });
+  }
+  return finalVal;
 }
 
-async function checkCherryPickMerged(repoRoot, baseRef, targetRef) {
-  const cherryRes = await runGitResult(['cherry', baseRef, targetRef], repoRoot, 8000);
+async function checkCherryPickMerged(repoRoot, baseRef, targetRef, { trackWorktreeGit = false } = {}) {
+  const cherryRes = await runGitResult(['cherry', baseRef, targetRef], repoRoot, 8000, {
+    trackWorktreeGit,
+  });
   if (!cherryRes.ok) {
     return { ok: false, cherryMerged: false, error: cherryRes.error || '' };
   }
@@ -5487,79 +5852,177 @@ async function checkCherryPickMerged(repoRoot, baseRef, targetRef) {
   return { ok: true, cherryMerged, error: '' };
 }
 
-function statStampSafe(p) {
-  if (!p) return '';
-  try {
-    const st = statSync(p);
-    return `${Math.trunc(st.mtimeMs)}:${st.size}`;
-  } catch {
-    return '';
+function parsePorcelainV2Status(stdout) {
+  let wtHeadSha = '';
+  let branch = '';
+  const dirtyLines = [];
+  for (const line of String(stdout || '').split(/\r?\n/)) {
+    if (!line) continue;
+    if (line.startsWith('# branch.oid ')) {
+      const oid = line.slice('# branch.oid '.length).trim();
+      wtHeadSha = oid === '(initial)' ? '' : oid.toLowerCase();
+    } else if (line.startsWith('# branch.head ')) {
+      const head = line.slice('# branch.head '.length).trim();
+      branch = head === '(detached)' ? 'HEAD' : head;
+    } else if (line.startsWith('# ')) {
+      continue;
+    } else if (line.trim() && !INJECTED_RULE_UNTRACKED_RE.test(line)) {
+      dirtyLines.push(line);
+    }
   }
+  return { wtHeadSha, branch, dirtyCount: dirtyLines.length };
 }
 
-function readGitHeadRefStamp(gitDir, commonDir) {
-  if (!gitDir) return '';
-  const headPath = join(gitDir, 'HEAD');
-  const headStamp = statStampSafe(headPath);
-  if (!headStamp) return '';
+async function inspectWorktreeGitImpl({
+  worktreePath,
+  preferredRef,
+  defaultBranch,
+  initialRepoCwd,
+  force,
+  maxAgeMs,
+}) {
   try {
-    const headText = readFileSync(headPath, 'utf8').trim();
-    if (headText.startsWith('ref:')) {
-      const refRel = headText.slice(4).trim();
-      const refPath = join(commonDir || gitDir, refRel);
-      return `${headStamp}|${refRel}:${statStampSafe(refPath)}`;
-    }
-    return `${headStamp}|${headText.slice(0, 16)}`;
-  } catch {
-    return headStamp;
-  }
-}
-
-function readWorktreeGitFastStamp(worktreePath, repoCwd = '') {
-  try {
-    const dotGit = join(worktreePath, '.git');
-    const dotSt = statSync(dotGit);
-    let gitDir = dotGit;
-    if (dotSt.isFile()) {
-      const raw = readFileSync(dotGit, 'utf8').trim();
-      const m = raw.match(/^gitdir:\s*(.+)$/i);
-      if (m?.[1]) gitDir = resolve(worktreePath, m[1].trim());
-    }
-    let commonDir = '';
-    const commonFile = join(gitDir, 'commondir');
-    if (existsSync(commonFile)) {
-      try {
-        const rel = readFileSync(commonFile, 'utf8').trim();
-        if (rel) commonDir = resolve(gitDir, rel);
-      } catch {
-        commonDir = '';
+    let repoCwd = initialRepoCwd;
+    if (!repoCwd) {
+      const pure = resolveGitRepoRootPureFs(worktreePath);
+      if (pure?.mainRepoRoot) {
+        repoCwd = pure.mainRepoRoot;
       }
     }
-    if (!commonDir && repoCwd) {
-      const candidate = join(repoCwd, '.git');
-      if (existsSync(candidate)) commonDir = candidate;
-    }
-    if (!commonDir) commonDir = gitDir;
-    return [
-      readGitHeadRefStamp(gitDir, commonDir),
-      statStampSafe(join(gitDir, 'index')),
-      commonDir !== gitDir ? readGitHeadRefStamp(commonDir, commonDir) : '',
-      statStampSafe(join(commonDir, 'packed-refs')),
-    ].join('#');
-  } catch {
-    return '';
-  }
-}
 
-function setWorktreeGitPollCache(cacheKey, entry) {
-  if (worktreeGitPollCache.has(cacheKey)) {
-    worktreeGitPollCache.delete(cacheKey);
-  }
-  worktreeGitPollCache.set(cacheKey, entry);
-  while (worktreeGitPollCache.size > WORKTREE_GIT_POLL_CACHE_MAX) {
-    const oldestKey = worktreeGitPollCache.keys().next().value;
-    if (oldestKey === undefined) break;
-    worktreeGitPollCache.delete(oldestKey);
+    const [statusRes, commonRes] = await Promise.all([
+      runGitResult(
+        ['--no-optional-locks', 'status', '--porcelain=v2', '--branch', '-uall'],
+        worktreePath,
+        5000,
+        { trackWorktreeGit: true },
+      ),
+      repoCwd
+        ? Promise.resolve(null)
+        : runGitResult(['rev-parse', '--git-common-dir'], worktreePath, 5000, {
+            trackWorktreeGit: true,
+          }),
+    ]);
+
+    const { wtHeadSha, branch, dirtyCount } = statusRes.ok
+      ? parsePorcelainV2Status(statusRes.stdout)
+      : { wtHeadSha: '', branch: '', dirtyCount: 0 };
+
+    if (!repoCwd && commonRes?.ok && commonRes.stdout.trim()) {
+      const commonPath = resolve(worktreePath, commonRes.stdout.trim());
+      if (basename(commonPath).toLowerCase() === '.git') {
+        repoCwd = normalize(dirname(commonPath));
+      }
+    }
+    const baseGitCwd = repoCwd || worktreePath;
+
+    // Resolve lastCommit (LRU by wtHeadSha) and baseRef (pure FS + 15s cache, bypassed when maxAgeMs<=0 or force)
+    const cachedCommit = wtHeadSha ? storeLruGet(lastCommitByShaCache, wtHeadSha) : undefined;
+    const [lastCommit, baseInfo] = await Promise.all([
+      !wtHeadSha
+        ? Promise.resolve('')
+        : cachedCommit !== undefined
+          ? Promise.resolve(cachedCommit)
+          : runGitResult(['log', '-1', '--pretty=format:%h %s', wtHeadSha], worktreePath, 5000, {
+              trackWorktreeGit: true,
+            }).then((logRes) => {
+              const text = logRes.ok ? logRes.stdout.trim() : '';
+              if (logRes.ok) {
+                storeLruSet(lastCommitByShaCache, wtHeadSha, text, WORKTREE_GIT_LRU_MAX);
+              }
+              return text;
+            }),
+      resolveBaseBranchRef(baseGitCwd, {
+        preferredRef,
+        defaultBranch,
+        excludeBranch: branch && branch !== 'HEAD' ? branch : '',
+        force: force || maxAgeMs <= 0,
+        trackWorktreeGit: true,
+      }),
+    ]);
+
+    const countRef = baseInfo?.ref || '';
+    const baseSha = baseInfo?.sha || '';
+
+    let aheadCount = 0;
+    let merged = true;
+    let mergeMethod = '';
+
+    if (countRef && wtHeadSha) {
+      if (baseSha && baseSha === wtHeadSha) {
+        aheadCount = 0;
+        merged = true;
+        mergeMethod = '';
+      } else {
+        const pairKey = baseSha ? `${normalizeKey(baseGitCwd)}|${baseSha}|${wtHeadSha}` : '';
+        const cachedPair = pairKey ? storeLruGet(aheadMergedCache, pairKey) : undefined;
+        if (cachedPair) {
+          aheadCount = cachedPair.aheadCount;
+          merged = cachedPair.merged;
+          mergeMethod = cachedPair.mergeMethod;
+        } else {
+          const cntRes = await runGitResult(
+            ['rev-list', '--count', `${countRef}..${wtHeadSha}`],
+            baseGitCwd,
+            5000,
+            { trackWorktreeGit: true },
+          );
+          aheadCount = cntRes.ok ? Number(cntRes.stdout.trim()) || 0 : 0;
+          let pairCacheable = cntRes.ok;
+          if (aheadCount > 0) {
+            const targetRef = branch && branch !== 'HEAD' ? `refs/heads/${branch}` : wtHeadSha;
+            const cherryCheck = await checkCherryPickMerged(baseGitCwd, countRef, targetRef, {
+              trackWorktreeGit: true,
+            });
+            if (cherryCheck.ok && cherryCheck.cherryMerged) {
+              merged = true;
+              mergeMethod = 'cherry-pick';
+            } else {
+              merged = false;
+              if (!cherryCheck.ok) pairCacheable = false;
+            }
+          } else {
+            merged = true;
+          }
+          if (pairKey && pairCacheable) {
+            storeLruSet(
+              aheadMergedCache,
+              pairKey,
+              { aheadCount, merged, mergeMethod },
+              WORKTREE_GIT_LRU_MAX,
+            );
+          }
+        }
+      }
+    } else if (!countRef) {
+      merged = false;
+    }
+
+    return {
+      repoCwd: baseGitCwd,
+      result: {
+        exists: true,
+        branch,
+        dirtyCount,
+        aheadCount,
+        merged,
+        mergeMethod,
+        lastCommit,
+      },
+    };
+  } catch {
+    return {
+      repoCwd: initialRepoCwd || '',
+      result: {
+        exists: false,
+        branch: '',
+        dirtyCount: 0,
+        aheadCount: 0,
+        merged: false,
+        mergeMethod: '',
+        lastCommit: '',
+      },
+    };
   }
 }
 
@@ -5573,168 +6036,82 @@ export async function inspectWorktreeGit(worktreePath, baseRefOrOpts = '', extra
   const defaultBranch = String(opts.defaultBranch || '').trim();
   const passedRepoRoot = String(opts.repoRoot || '').trim();
   const initialRepoCwd = passedRepoRoot && existsSync(passedRepoRoot) ? passedRepoRoot : '';
-  const cacheTtlMs =
-    Number.isFinite(Number(opts.cacheTtlMs)) && Number(opts.cacheTtlMs) > 0
-      ? Math.floor(Number(opts.cacheTtlMs))
-      : 0;
-  const staleWhileRevalidate = Boolean(opts.staleWhileRevalidate && cacheTtlMs > 0);
-  const fallbackGit =
-    opts.fallbackGit && typeof opts.fallbackGit === 'object' && opts.fallbackGit.exists
-      ? opts.fallbackGit
-      : null;
-  const cacheKey = JSON.stringify([
-    normalizeKey(worktreePath),
+  const maxAgeMs = Math.max(0, Number(opts.maxAgeMs) || 0);
+  const force = Boolean(opts.force);
+
+  const normWtPath = normalizeKey(worktreePath);
+  const normPassedRepo = initialRepoCwd ? normalizeKey(initialRepoCwd) : '';
+  const cacheKey = `${normWtPath}\x00${preferredRef}\x00${defaultBranch}\x00${normPassedRepo}`;
+
+  if (force) {
+    worktreeGitInvEpoch.set(normWtPath, (worktreeGitInvEpoch.get(normWtPath) || 0) + 1);
+  } else if (maxAgeMs > 0) {
+    const cached = storeLruGet(worktreeGitCache, cacheKey);
+    if (cached && Date.now() - cached.checkedAt < maxAgeMs) {
+      worktreeGitCacheHitCount += 1;
+      return { ...cached.value };
+    }
+  }
+
+  const curGlobalEpoch = worktreeGitGlobalInvEpoch;
+  const curPathEpoch = worktreeGitInvEpoch.get(normWtPath) || 0;
+
+  if (!force) {
+    const inFlight = worktreeGitInFlight.get(cacheKey);
+    if (
+      inFlight &&
+      inFlight.globalEpoch === curGlobalEpoch &&
+      inFlight.pathEpoch === curPathEpoch
+    ) {
+      return inFlight.promise.then((out) => (out ? { ...out } : out));
+    }
+  }
+
+  let flightEntry = null;
+  const promise = inspectWorktreeGitImpl({
+    worktreePath,
     preferredRef,
     defaultBranch,
-    initialRepoCwd ? normalizeKey(initialRepoCwd) : '',
-  ]);
-
-  const cached = cacheTtlMs > 0 ? worktreeGitPollCache.get(cacheKey) : null;
-  if (cached && Date.now() - cached.at < cacheTtlMs) {
-    const curStamp = readWorktreeGitFastStamp(worktreePath, initialRepoCwd);
-    if (curStamp && curStamp === cached.stamp) {
-      return { ...cached.info };
-    }
-  }
-
-  const existingFlight = worktreeGitInFlight.get(cacheKey);
-  if (existingFlight) {
-    if (staleWhileRevalidate && (cached?.info || fallbackGit)) {
-      return { ...(cached?.info || fallbackGit) };
-    }
-    const shared = await existingFlight;
-    return shared ? { ...shared } : shared;
-  }
-
-  const flight = (async () => {
-    try {
-      const revArgs = initialRepoCwd
-        ? ['rev-parse', '--abbrev-ref', 'HEAD']
-        : ['rev-parse', '--abbrev-ref', 'HEAD', '--git-common-dir'];
-      const [porcelainRes, logRes, revRes] = await Promise.all([
-        runGitResult(['--no-optional-locks', 'status', '--porcelain', '-uall'], worktreePath, 5000),
-        runGitResult(['log', '-1', '--pretty=format:%H%x1f%h %s'], worktreePath, 5000),
-        runGitResult(revArgs, worktreePath, 5000),
-      ]);
-
-      const porcelain = porcelainRes.ok ? porcelainRes.stdout : '';
-      const dirtyLines = porcelain
-        ? porcelain
-            .split(/\r?\n/)
-            .filter((l) => l.trim() && !INJECTED_RULE_UNTRACKED_RE.test(l))
-        : [];
-      let wtHeadSha = '';
-      let lastCommit = '';
-      if (logRes.ok && logRes.stdout) {
-        const sepIdx = logRes.stdout.indexOf('\x1f');
-        if (sepIdx >= 0) {
-          wtHeadSha = logRes.stdout.slice(0, sepIdx).trim();
-          lastCommit = logRes.stdout.slice(sepIdx + 1).trim();
-        } else {
-          lastCommit = logRes.stdout.trim();
-        }
-      }
-      let branch = '';
-      let commonDirOut = '';
-      if (revRes.ok && revRes.stdout) {
-        const revLines = revRes.stdout.trim().split(/\r?\n/);
-        branch = (revLines[0] || '').trim();
-        if (!initialRepoCwd && revLines.length >= 2) {
-          commonDirOut = (revLines[1] || '').trim();
-        }
-      } else if (!initialRepoCwd) {
-        const fallbackCommon = await runGitResult(['rev-parse', '--git-common-dir'], worktreePath, 5000);
-        if (fallbackCommon.ok) commonDirOut = fallbackCommon.stdout.trim();
-      }
-
-      let repoCwd = initialRepoCwd;
-      if (!repoCwd && commonDirOut) {
-        const commonPath = resolve(worktreePath, commonDirOut);
-        if (basename(commonPath).toLowerCase() === '.git') {
-          repoCwd = normalize(dirname(commonPath));
-        }
-      }
-      const baseGitCwd = repoCwd || worktreePath;
-
-      let aheadCount = 0;
-      let merged = true;
-      let mergeMethod = '';
-      const countRef = await resolveBaseBranchRef(baseGitCwd, {
-        preferredRef,
-        defaultBranch,
-        excludeBranch: branch && branch !== 'HEAD' ? branch : '',
-      });
-
-      if (countRef && wtHeadSha) {
-        const cntRes = await runGitResult(
-          ['rev-list', '--count', `${countRef}..${wtHeadSha}`],
-          baseGitCwd,
-          5000,
+    initialRepoCwd,
+    force,
+    maxAgeMs,
+  })
+    .then(({ repoCwd, result }) => {
+      if (
+        result?.exists &&
+        worktreeGitGlobalInvEpoch === curGlobalEpoch &&
+        (worktreeGitInvEpoch.get(normWtPath) || 0) === curPathEpoch
+      ) {
+        storeLruSet(
+          worktreeGitCache,
+          cacheKey,
+          { checkedAt: Date.now(), repoCwd, value: { ...result } },
+          WORKTREE_GIT_CACHE_MAX,
         );
-        aheadCount = cntRes.ok ? Number(cntRes.stdout.trim()) || 0 : 0;
-        if (aheadCount > 0) {
-          const targetRef = branch && branch !== 'HEAD' ? `refs/heads/${branch}` : wtHeadSha;
-          const cherryCheck = await checkCherryPickMerged(baseGitCwd, countRef, targetRef);
-          if (cherryCheck.ok && cherryCheck.cherryMerged) {
-            merged = true;
-            mergeMethod = 'cherry-pick';
-          } else {
-            merged = false;
-          }
-        } else {
-          merged = true;
-        }
-      } else if (!countRef) {
-        merged = false;
       }
+      return result;
+    })
+    .finally(() => {
+      if (worktreeGitInFlight.get(cacheKey) === flightEntry) {
+        worktreeGitInFlight.delete(cacheKey);
+      }
+    });
 
-      const info = {
-        exists: true,
-        branch,
-        dirtyCount: dirtyLines.length,
-        aheadCount,
-        merged,
-        mergeMethod,
-        lastCommit,
-      };
-      const stamp = readWorktreeGitFastStamp(worktreePath, repoCwd || initialRepoCwd);
-      if (stamp) {
-        setWorktreeGitPollCache(cacheKey, { at: Date.now(), stamp, info });
-      }
-      return info;
-    } catch {
-      return {
-        exists: false,
-        branch: '',
-        dirtyCount: 0,
-        aheadCount: 0,
-        merged: false,
-        mergeMethod: '',
-        lastCommit: '',
-      };
-    }
-  })().finally(() => {
-    if (worktreeGitInFlight.get(cacheKey) === flight) {
-      worktreeGitInFlight.delete(cacheKey);
-    }
-  });
-  flight.catch(() => {});
-  worktreeGitInFlight.set(cacheKey, flight);
-  if (staleWhileRevalidate && (cached?.info || fallbackGit)) {
-    return { ...(cached?.info || fallbackGit) };
+  flightEntry = { promise, globalEpoch: curGlobalEpoch, pathEpoch: curPathEpoch };
+  if (!force) {
+    worktreeGitInFlight.set(cacheKey, flightEntry);
   }
-  const result = await flight;
-  return result ? { ...result } : result;
+  return promise.then((out) => (out ? { ...out } : out));
 }
 
 function hasActiveSyncClaimForThread(threadId) {
   const tid = String(threadId || '').trim();
   if (!tid) return false;
-  const claimsDir = join(getStateDir(), 'sync-claims');
-  if (!existsSync(claimsDir)) return false;
   try {
-    const prefix = `${tid}-`;
-    return readdirSync(claimsDir).some((name) => name.startsWith(prefix) && name.endsWith('.claim'));
+    return hasActiveSyncClaimInDb(openStoreDb(), tid, {
+      pidGraceMs: CLAIM_DEAD_PID_MIN_AGE_MS,
+      isPidAliveFn: isProcessAlive,
+    });
   } catch {
     return false;
   }
@@ -6983,6 +7360,56 @@ export function buildWorkerPrompt({
         ? `- **所属任务**: \`[${taskCtxLabel || 'task'}]\`${taskCtxTitle ? ` ${taskCtxTitle}` : ''}${taskCtxIssue ? ` (${taskCtxIssue})` : ''}`
         : `- **Parent Task**: \`[${taskCtxLabel || 'task'}]\`${taskCtxTitle ? ` ${taskCtxTitle}` : ''}${taskCtxIssue ? ` (${taskCtxIssue})` : ''}`
       : '';
+  const taskCtxBriefPath = taskContext?.briefPath ? normalizeTaskBriefPath(taskContext.briefPath) : '';
+  const taskCtxDocs = Array.isArray(taskContext?.docs) ? normalizeTaskDocs(taskContext.docs) : [];
+  const taskCtxRoadmap = taskContext?.roadmapSummary
+    ? normalizeTaskRoadmapSummary(taskContext.roadmapSummary)
+    : null;
+  const hasDossierOrDocs = Boolean(taskCtxBriefPath || taskCtxDocs.length > 0);
+  const buildDossierPromptLines = (isZh) => {
+    if (!hasDossierOrDocs) return [];
+    const lines = [isZh ? '## 关联任务档案与文档' : '## Linked Task Dossier & Docs'];
+    if (taskCtxBriefPath) {
+      const baseForBrief = worktreePath || repoRoot;
+      const absBrief = baseForBrief ? join(baseForBrief, taskCtxBriefPath) : taskCtxBriefPath;
+      const cleanAbs = cleanSingleLineMeta(absBrief);
+      const cleanRel = cleanSingleLineMeta(taskCtxBriefPath);
+      lines.push(
+        isZh
+          ? `- **任务档案**: \`${cleanAbs}\` (\`${cleanRel}\`)`
+          : `- **Task Dossier**: \`${cleanAbs}\` (\`${cleanRel}\`)`,
+      );
+    }
+    if (taskCtxRoadmap && taskCtxRoadmap.total > 0) {
+      const nextPart = taskCtxRoadmap.nextTodo
+        ? isZh
+          ? `（下一步: ${cleanSingleLineMeta(taskCtxRoadmap.nextTodo)}）`
+          : ` (next: ${cleanSingleLineMeta(taskCtxRoadmap.nextTodo)})`
+        : '';
+      lines.push(
+        isZh
+          ? `- **路线图进度**: ${taskCtxRoadmap.done}/${taskCtxRoadmap.total}${nextPart}`
+          : `- **Roadmap Progress**: ${taskCtxRoadmap.done}/${taskCtxRoadmap.total}${nextPart}`,
+      );
+    }
+    for (const d of taskCtxDocs) {
+      const cleanLabel = cleanSingleLineMeta(d.label || d.target);
+      const cleanKind = cleanSingleLineMeta(d.kind || 'file');
+      const cleanTarget = cleanSingleLineMeta(d.target);
+      if (d.kind === 'url') {
+        lines.push(`- **${cleanLabel}** (\`url\`): ${cleanTarget}`);
+      } else {
+        const absDoc = worktreePath
+          ? join(worktreePath, d.target)
+          : repoRoot
+            ? join(repoRoot, d.target)
+            : d.target;
+        lines.push(`- **${cleanLabel}** (\`${cleanKind}\`): \`${cleanSingleLineMeta(absDoc)}\` (\`${cleanTarget}\`)`);
+      }
+    }
+    lines.push('');
+    return lines;
+  };
   const recList = Array.isArray(recommendedTopics) ? recommendedTopics.filter(Boolean) : [];
   const formatTopicRef = (topic) => {
     const rel = String(topic.relativePath || `.agents/memory/${topic.id}.md`);
@@ -7049,6 +7476,10 @@ export function buildWorkerPrompt({
       );
     }
 
+    if (hasDossierOrDocs) {
+      sections.push(...buildDossierPromptLines(true));
+    }
+
     sections.push(
       '## 任务指令',
       String(taskPrompt || '').trim(),
@@ -7107,6 +7538,10 @@ export function buildWorkerPrompt({
       ...recList.map(formatTopicRef),
       '',
     );
+  }
+
+  if (hasDossierOrDocs) {
+    sections.push(...buildDossierPromptLines(false));
   }
 
   sections.push(
@@ -7203,6 +7638,10 @@ export async function dispatchThread({
   reasoningEffort = '',
   sandboxMode = '',
   taskId = '',
+  purpose = '',
+  extraMeta = null,
+  skipTaskLink = false,
+  rawPromptMode = false,
   fast = null,
   taskKind = '',
   structuredHandoff = false,
@@ -7210,6 +7649,31 @@ export async function dispatchThread({
 }) {
   if (!title || !taskPrompt) {
     throw new Error('Both `title` and `taskPrompt` are required to dispatch a thread.');
+  }
+
+  const cleanPurpose = String(purpose || '').trim();
+  const safeExtraMeta = {};
+  const reservedExtraKeys = new Set([
+    '__proto__',
+    'constructor',
+    'prototype',
+    'threadId',
+    'workspaceKey',
+    'conversationId',
+    'archived',
+    'taskId',
+    'engine',
+    'threadType',
+  ]);
+  if (extraMeta && typeof extraMeta === 'object' && !Array.isArray(extraMeta)) {
+    for (const [mk, mv] of Object.entries(extraMeta)) {
+      if (!reservedExtraKeys.has(mk) && mv !== undefined) {
+        safeExtraMeta[mk] = mv;
+      }
+    }
+  }
+  if (cleanPurpose) {
+    safeExtraMeta.purpose = cleanPurpose;
   }
 
   const rawTaskId = String(taskId || '').trim();
@@ -7297,7 +7761,7 @@ export async function dispatchThread({
   const groupId = coord?.groupId || `proj-grp-${randomUUID().slice(0, 8)}`;
 
   let validatedTask = null;
-  if (rawTaskId) {
+  if (rawTaskId && !skipTaskLink) {
     const latestTaskReg = loadRegistry({ bypassCache: true });
     assertStrictCallerScopeMatchesTarget(latestTaskReg, key, {
       coordinator: latestTaskReg.coordinators?.[key] || coord,
@@ -7313,12 +7777,59 @@ export async function dispatchThread({
         `Cannot dispatch a new thread to archived task "${getTaskDisplayId(matchedTask) || matchedTask.taskKey}". Reopen the task first.`,
       );
     }
+    const taskLocalId = getTaskDisplayId(matchedTask);
+    let taskBriefPath = normalizeTaskBriefPath(matchedTask.briefPath);
+    const baseForDossier = scope.baseDir || coord?.repoRoot || coord?.workspacePath || '';
+    if (!taskBriefPath && taskLocalId && baseForDossier && existsSync(baseForDossier)) {
+      try {
+        const defaultCheck = resolveSafeWorkspaceFilePath(
+          baseForDossier,
+          `.agents/tasks/${taskLocalId}.md`,
+          { maxBytes: 0 },
+        );
+        if (defaultCheck.exists) {
+          taskBriefPath = defaultCheck.relPath;
+        }
+      } catch {
+        // Non-fatal fallback
+      }
+    }
     validatedTask = {
       taskKey: matchedTask.taskKey,
-      localId: getTaskDisplayId(matchedTask),
+      localId: taskLocalId,
       title: matchedTask.title || '',
       issueRef: matchedTask.issueRef || '',
+      briefPath: taskBriefPath,
+      docs: normalizeTaskDocs(matchedTask.docs),
+      roadmapSummary: normalizeTaskRoadmapSummary(matchedTask.roadmapSummary),
     };
+  }
+
+  const currentSettingsSnapshot = loadSettings();
+  const effectiveCodexCfg = resolveEffectiveCodexSettings(
+    currentSettingsSnapshot,
+    key,
+    workspacePath,
+  );
+  const rawRequestedEngine = String(engine || '').trim();
+  const defaultEngineForType =
+    resolvedThreadType === 'review'
+      ? effectiveCodexCfg.defaultEngines?.review
+      : resolvedThreadType === 'readonly'
+        ? effectiveCodexCfg.defaultEngines?.readonly
+        : effectiveCodexCfg.defaultEngines?.worktree;
+  const resolvedEngine = normalizeEngineType(
+    rawRequestedEngine || defaultEngineForType || 'antigravity',
+  );
+  const rawCallerModel = String(model || '').trim();
+  if (
+    resolvedEngine === 'antigravity' &&
+    !isOmittedOrDefaultModel(rawCallerModel) &&
+    isInvalidStoredAgyToken(rawCallerModel)
+  ) {
+    throw new Error(
+      `Invalid Antigravity model "${rawCallerModel}": expected a concrete model ID/enum, tier alias ("pro"/"flash"/"flash_lite"), or "inherit".`,
+    );
   }
 
   const { reservedSeq, reservedProjectSeq, reservedLocalId, reservedThreadId } = mutateRegistry(
@@ -7342,16 +7853,20 @@ export async function dispatchThread({
 
   let effectiveRepoRoot = scope.info.mainRepoRoot || scope.info.repoRoot || '';
   const projectLabel = scope.label || (scope.baseDir ? basename(scope.baseDir) : 'Project');
-  ensureProjectMemoryFile(scope.baseDir, projectLabel, key);
-  const memorySnap = readProjectMemory(scope.baseDir, key);
-  const memoryText = memorySnap.content;
-  const recommendedTopics = recommendTopicsForTask({
-    title,
-    taskPrompt,
-    topics: memorySnap.topics,
-    indexMarkdown: memoryText,
-    maxTopics: 2,
-  });
+  let memoryText = '';
+  let recommendedTopics = [];
+  if (!rawPromptMode) {
+    ensureProjectMemoryFile(scope.baseDir, projectLabel, key);
+    const memorySnap = readProjectMemory(scope.baseDir, key);
+    memoryText = memorySnap.content;
+    recommendedTopics = recommendTopicsForTask({
+      title,
+      taskPrompt,
+      topics: memorySnap.topics,
+      indexMarkdown: memoryText,
+      maxTopics: 2,
+    });
+  }
 
   const rawRequestedWt = uriToPath(worktreePath);
   const requestedWorktreePath = rawRequestedWt
@@ -7391,6 +7906,7 @@ export async function dispatchThread({
     resolvedBranch = wt.branch;
     createdFreshWorktree = Boolean(wt.createdWorktree);
     createdFreshBranch = Boolean(wt.createdBranch);
+    invalidateWorktreeGitCache(finalWorktreePath);
     initialGit = {
       exists: true,
       branch: resolvedBranch,
@@ -7416,6 +7932,7 @@ export async function dispatchThread({
         throw new Error('worktreePath must point to an isolated Git worktree, not the main repository root.');
       }
       await appendWorktreeExclude(finalWorktreePath, WORKTREE_MEMORY_EXCLUDE_PATTERNS);
+      invalidateWorktreeGitCache(finalWorktreePath);
       initialGit = await inspectWorktreeGit(finalWorktreePath, {
         baseRef: startRef,
         defaultBranch: coordDefaultBranch,
@@ -7438,19 +7955,21 @@ export async function dispatchThread({
     }
   }
 
-  const fullPrompt = buildWorkerPrompt({
-    threadId,
-    localId: displayId,
-    title,
-    taskPrompt,
-    worktreePath: finalWorktreePath,
-    repoRoot: effectiveRepoRoot || scope.baseDir,
-    branch: resolvedBranch,
-    baseRef: startRef,
-    memoryText,
-    recommendedTopics,
-    taskContext: validatedTask,
-  });
+  const fullPrompt = rawPromptMode
+    ? String(taskPrompt || '')
+    : buildWorkerPrompt({
+        threadId,
+        localId: displayId,
+        title,
+        taskPrompt,
+        worktreePath: finalWorktreePath,
+        repoRoot: effectiveRepoRoot || scope.baseDir,
+        branch: resolvedBranch,
+        baseRef: startRef,
+        memoryText,
+        recommendedTopics,
+        taskContext: validatedTask,
+      });
 
   const rollbackFreshWorktree = async () => {
     if ((!createdFreshWorktree && !createdFreshBranch) || !finalWorktreePath || !effectiveRepoRoot) return;
@@ -7463,30 +7982,16 @@ export async function dispatchThread({
     if (createdFreshBranch && resolvedBranch) {
       await runGitResult(['branch', '-D', resolvedBranch], effectiveRepoRoot, 10000).catch(() => {});
     }
+    invalidateWorktreeGitCache(finalWorktreePath);
+    invalidateWorktreeGitCache(effectiveRepoRoot);
   };
 
-  const currentSettingsSnapshot = loadSettings();
-  const effectiveCodexCfg = resolveEffectiveCodexSettings(
-    currentSettingsSnapshot,
-    key,
-    workspacePath,
-  );
-  const rawRequestedEngine = String(engine || '').trim();
-  const defaultEngineForType =
-    resolvedThreadType === 'review'
-      ? effectiveCodexCfg.defaultEngines?.review
-      : resolvedThreadType === 'readonly'
-        ? effectiveCodexCfg.defaultEngines?.readonly
-        : effectiveCodexCfg.defaultEngines?.worktree;
-  const resolvedEngine = normalizeEngineType(
-    rawRequestedEngine || defaultEngineForType || 'antigravity',
-  );
-  const rawCallerModel = String(model || '').trim();
   const displayTitle = `[${displayId}] ${title}`;
 
   if (resolvedEngine === 'codex') {
     const now = new Date().toISOString();
     const draftThread = {
+      ...safeExtraMeta,
       threadId,
       ...(projectSeq > 0 ? { projectSeq, localId } : {}),
       displayId,
@@ -7520,6 +8025,7 @@ export async function dispatchThread({
         scopeKey: key,
         worktreePath: finalWorktreePath,
         thread: draftThread,
+        taskContext: validatedTask,
       });
     }
 
@@ -7618,7 +8124,7 @@ export async function dispatchThread({
         }
       }
       freshReg.threads[threadId] = threadRecord;
-      if (validatedTask) {
+      if (validatedTask && !skipTaskLink) {
         const linkedRes = linkDispatchedThreadInReg(freshReg, validatedTask.taskKey, threadRecord, now);
         if (!linkedRes) {
           threadRecord.taskId = '';
@@ -7636,7 +8142,7 @@ export async function dispatchThread({
   }
   const settingsLabels = currentSettingsSnapshot.labels || {};
 
-  let selectedModelInput = rawCallerModel;
+  let selectedModelInput = isInheritModel(rawCallerModel) ? 'inherit' : rawCallerModel;
   let inheritedInfo = null;
   if (isOmittedOrDefaultModel(rawCallerModel)) {
     const effective = await getEffectiveSettings({
@@ -7652,6 +8158,40 @@ export async function dispatchThread({
         : resolvedThreadType === 'readonly'
           ? effective.readOnlyModel
           : effective.worktreeModel) || 'inherit';
+
+    if (isInheritModel(selectedModelInput)) {
+      selectedModelInput = 'inherit';
+    } else if (
+      isOmittedOrDefaultModel(selectedModelInput) ||
+      isInvalidStoredAgyToken(selectedModelInput) ||
+      (/^MODEL_/i.test(selectedModelInput) && !isConcreteModelEnum(selectedModelInput))
+    ) {
+      selectedModelInput = 'inherit';
+    } else if (!isTierAlias(selectedModelInput)) {
+      const slotProbe = resolveModelEntryFromCatalog(
+        selectedModelInput,
+        catalogModels,
+        settingsLabels,
+      );
+      const isCrossEngineOverride = Boolean(
+        rawRequestedEngine && defaultEngineForType === 'codex',
+      );
+      if (isCrossEngineOverride) {
+        const okCrossEngineModel =
+          catalogModels.length > 0
+            ? Boolean(slotProbe.matched)
+            : isConcreteModelEnum(selectedModelInput);
+        if (!okCrossEngineModel) {
+          selectedModelInput = 'inherit';
+        }
+      } else if (
+        catalogModels.length > 0 &&
+        !slotProbe.matched &&
+        !isConcreteModelEnum(slotProbe.modelEnum)
+      ) {
+        selectedModelInput = 'inherit';
+      }
+    }
   }
 
   if (isInheritModel(selectedModelInput)) {
@@ -7693,7 +8233,8 @@ export async function dispatchThread({
     : null;
   const tierConcreteEnum = getConcreteCatalogModelEnum(tierConcreteModel);
   const hasInvalidModelArg =
-    /^MODEL_/i.test(createModelArg) && !isConcreteModelEnum(createModelArg);
+    isInvalidStoredAgyToken(createModelArg) ||
+    (/^MODEL_/i.test(createModelArg) && !isConcreteModelEnum(createModelArg));
   const canSendInitialWithCustomAgentSpec =
     !isHumanDisplayLabel(createModelArg) &&
     !hasInvalidModelArg &&
@@ -7814,6 +8355,7 @@ export async function dispatchThread({
     ? 'RUN_STATE_RUNNING'
     : conv?.state?.runState || 'RUN_STATE_RUNNING';
   const threadRecord = {
+    ...safeExtraMeta,
     threadId,
     ...(projectSeq > 0 ? { projectSeq, localId } : {}),
     displayId,
@@ -7857,6 +8399,7 @@ export async function dispatchThread({
       scopeKey: key,
       worktreePath: finalWorktreePath,
       thread: threadRecord,
+      taskContext: validatedTask,
     });
   }
 
@@ -7885,7 +8428,7 @@ export async function dispatchThread({
       }
     }
     freshReg.threads[threadId] = threadRecord;
-    if (validatedTask) {
+    if (validatedTask && !skipTaskLink) {
       const linkedRes = linkDispatchedThreadInReg(freshReg, validatedTask.taskKey, threadRecord, now);
       if (!linkedRes) {
         threadRecord.taskId = '';
@@ -7906,7 +8449,19 @@ export function parseLocalThreadSeqRef(raw) {
 function findThreadByLocalSeqInScope(reg, scopeKey, targetSeq) {
   const seq = parsePositiveSeq(targetSeq);
   const normScope = normalizeScopeKeyForMatch(scopeKey);
-  if (!seq || !normScope || !reg?.threads) return null;
+  if (!seq || !normScope) return null;
+  if (!reg || reg.__isDbScopeContext) {
+    const db = reg?.__db || openStoreDb();
+    const direct = queryThreadByProjectSeqInScope(db, normScope, seq, { includeTaskPrompt: true });
+    if (direct) return direct;
+    const slots = queryThreadProjectSeqSlotsInScope(db, normScope);
+    const { seqByThreadId } = computeScopeProjectSeqMapFromSlots(slots);
+    for (const [tid, assignedSeq] of seqByThreadId.entries()) {
+      if (assignedSeq === seq) return queryThreadById(db, tid, { includeTaskPrompt: true });
+    }
+    return null;
+  }
+  if (!reg?.threads) return null;
   const { seqByThreadId } = computeScopeProjectSeqMap(reg, normScope);
   for (const [tid, assignedSeq] of seqByThreadId.entries()) {
     if (assignedSeq === seq && reg.threads[tid]) {
@@ -7919,8 +8474,47 @@ function findThreadByLocalSeqInScope(reg, scopeKey, targetSeq) {
 function findThreadByLocalIdInScope(reg, scopeKey, rawRef) {
   const normScope = normalizeScopeKeyForMatch(scopeKey);
   const targetSeq = parseUnifiedLocalThreadSeq(rawRef);
-  if (!normScope || !targetSeq || !reg?.threads) return null;
+  if (!normScope || !targetSeq) return null;
   const targetLocalId = formatLocalThreadId(targetSeq).toLowerCase();
+  if (!reg || reg.__isDbScopeContext) {
+    const db = reg?.__db || openStoreDb();
+    const direct = queryThreadByLocalIdInScope(db, normScope, formatLocalThreadId(targetSeq), {
+      includeTaskPrompt: true,
+    });
+    if (direct && parseUnifiedLocalThreadSeq(direct.localId) === targetSeq) {
+      return direct;
+    }
+    const slots = queryThreadProjectSeqSlotsInScope(db, normScope);
+    // 1. Prefer exact unified thr-NNN localId match (including unpadded thr-1) inside current scope
+    for (const slot of slots) {
+      if (parseUnifiedLocalThreadSeq(slot.local_id) === targetSeq) {
+        return queryThreadById(db, slot.thread_id, { includeTaskPrompt: true });
+      }
+    }
+    // 2. Fallback matching getThreadDisplayId / legacy global thr-NNN inside current scope
+    const { seqByThreadId } = computeScopeProjectSeqMapFromSlots(slots);
+    for (const slot of slots) {
+      const assignedSeq = seqByThreadId.get(slot.thread_id) || parsePositiveSeq(slot.project_seq) || 0;
+      const isInternal = INTERNAL_SCOPED_THREAD_ID_RE.test(slot.thread_id);
+      if (isInternal) {
+        const displayId = getThreadDisplayId({
+          threadId: slot.thread_id,
+          localId: slot.local_id,
+          projectSeq: assignedSeq,
+        });
+        if (displayId && displayId.toLowerCase() === targetLocalId) {
+          return queryThreadById(db, slot.thread_id, { includeTaskPrompt: true });
+        }
+      } else if (
+        parseUnifiedLocalThreadSeq(slot.thread_id) === targetSeq &&
+        !isUnifiedLocalThreadId(slot.local_id)
+      ) {
+        return queryThreadById(db, slot.thread_id, { includeTaskPrompt: true });
+      }
+    }
+    return null;
+  }
+  if (!reg?.threads) return null;
   const scopeThreads = Object.values(reg.threads).filter(
     (t) => t && typeof t === 'object' && t.threadId && isSameScopeKey(t.workspaceKey, normScope),
   );
@@ -7982,10 +8576,19 @@ function tryFastResolveKnownScopeFromKey({
   const normKey = normalizeScopeKeyForMatch(cleanWsKey);
   if (!normKey) return null;
 
+  const isDbCtx = Boolean(reg.__isDbScopeContext);
+  const db = isDbCtx ? reg.__db || openStoreDb() : null;
   const knownCoord = lookupCoordinatorForScope(reg, { scopeKey: normKey });
-  const scopeThreads = Object.values(reg.threads || {}).filter(
-    (t) => t && t.workspaceKey && isSameScopeKey(t.workspaceKey, normKey),
-  );
+  let scopeThreads = isDbCtx
+    ? queryActiveThreadsByScope(db, normKey, { includeTaskPrompt: false })
+    : Object.values(reg.threads || {}).filter(
+        (t) => t && t.workspaceKey && isSameScopeKey(t.workspaceKey, normKey),
+      );
+  if (isDbCtx && !knownCoord && scopeThreads.length === 0) {
+    const existence = hasAnyThreadOrDecisionInScope(db, normKey);
+    if (!existence.hasThreads) return null;
+    scopeThreads = queryArchivedThreadsPage(db, normKey, { limit: 10, includeTaskPrompt: false });
+  }
   if (!knownCoord && scopeThreads.length === 0) {
     return null;
   }
@@ -7997,6 +8600,9 @@ function tryFastResolveKnownScopeFromKey({
     if (!parsedWsPath) return null;
     const normWs = normalizeKey(parsedWsPath);
     if (!normWs || normWs === '__global__') return null;
+    if (isDbCtx && scopeThreads.length === 0) {
+      scopeThreads = queryArchivedThreadsPage(db, normKey, { limit: 10, includeTaskPrompt: false });
+    }
     const knownPaths = new Set();
     if (isFilesystemPathKey(normKey)) knownPaths.add(normKey);
     for (const p of [knownCoord?.repoRoot, knownCoord?.workspacePath]) {
@@ -8049,12 +8655,14 @@ function tryFastResolveKnownScopeFromKey({
     ) {
       return null;
     }
-    const hasConflictingThreadProj = scopeThreads.some(
-      (t) =>
-        t.projectId &&
-        t.projectId !== 'outside-of-project' &&
-        String(t.projectId).trim() !== cleanProjId,
-    );
+    const hasConflictingThreadProj = isDbCtx
+      ? hasScopeProjectIdConflictInDb(db, normKey, cleanProjId)
+      : scopeThreads.some(
+          (t) =>
+            t.projectId &&
+            t.projectId !== 'outside-of-project' &&
+            String(t.projectId).trim() !== cleanProjId,
+        );
     if (hasConflictingThreadProj) {
       return null;
     }
@@ -8114,7 +8722,9 @@ export async function resolveScopedThreadTarget({
     throw new Error('`threadId` is required.');
   }
 
-  const activeReg = reg || loadRegistry();
+  const isDbCtx = !reg || Boolean(reg.__isDbScopeContext);
+  const db = isDbCtx ? reg?.__db || openStoreDb() : null;
+  const activeReg = reg || { __isDbScopeContext: true, __db: db, coordinators: {} };
   const cleanWsKey = String(workspaceKey || '').trim();
   const cleanWsPath = String(workspacePath || '').trim();
   const cleanCoordId = String(coordinatorId || '').trim();
@@ -8187,12 +8797,18 @@ export async function resolveScopedThreadTarget({
     }
     let matched = findThreadByLocalSeqInScope(activeReg, scope.scopeKey, localSeq);
     if (!matched && scope.scopeKind === 'project' && scope.projectId && !cleanWsPath && !cleanWsKey) {
-      const projScopeKeys = new Set(
-        Object.values(activeReg.threads || {})
-          .filter((x) => x && x.projectId === scope.projectId && x.workspaceKey)
-          .map((x) => normalizeScopeKeyForMatch(x.workspaceKey))
-          .filter(Boolean),
-      );
+      const projScopeKeys = isDbCtx
+        ? new Set(
+            queryDistinctScopesByProjectIdInDb(db, scope.projectId)
+              .map((wk) => normalizeScopeKeyForMatch(wk))
+              .filter(Boolean),
+          )
+        : new Set(
+            Object.values(activeReg.threads || {})
+              .filter((x) => x && x.projectId === scope.projectId && x.workspaceKey)
+              .map((x) => normalizeScopeKeyForMatch(x.workspaceKey))
+              .filter(Boolean),
+          );
       if (projScopeKeys.size === 1) {
         matched = findThreadByLocalSeqInScope(activeReg, [...projScopeKeys][0], localSeq);
       }
@@ -8223,12 +8839,18 @@ export async function resolveScopedThreadTarget({
       !cleanWsPath &&
       !cleanWsKey
     ) {
-      const projScopeKeys = new Set(
-        Object.values(activeReg.threads || {})
-          .filter((x) => x && x.projectId === scope.projectId && x.workspaceKey)
-          .map((x) => normalizeScopeKeyForMatch(x.workspaceKey))
-          .filter(Boolean),
-      );
+      const projScopeKeys = isDbCtx
+        ? new Set(
+            queryDistinctScopesByProjectIdInDb(db, scope.projectId)
+              .map((wk) => normalizeScopeKeyForMatch(wk))
+              .filter(Boolean),
+          )
+        : new Set(
+            Object.values(activeReg.threads || {})
+              .filter((x) => x && x.projectId === scope.projectId && x.workspaceKey)
+              .map((x) => normalizeScopeKeyForMatch(x.workspaceKey))
+              .filter(Boolean),
+          );
       if (projScopeKeys.size === 1) {
         matchedLocal = findThreadByLocalIdInScope(activeReg, [...projScopeKeys][0], rawRef);
       }
@@ -8252,9 +8874,11 @@ export async function resolveScopedThreadTarget({
   if (!t) {
     if (!hasScope && isUnifiedLocalThreadId(rawRef)) {
       const targetSeq = parseUnifiedLocalThreadSeq(rawRef);
-      const existsAsScopedLocal = Object.values(activeReg.threads || {}).some(
-        (x) => x && parseUnifiedLocalThreadSeq(x.localId) === targetSeq,
-      );
+      const existsAsScopedLocal = isDbCtx
+        ? hasThreadWithLocalSeqGloballyInDb(db, targetSeq)
+        : Object.values(activeReg.threads || {}).some(
+            (x) => x && parseUnifiedLocalThreadSeq(x.localId) === targetSeq,
+          );
       if (existsAsScopedLocal) {
         throw new Error(
           `Project scope (workspacePath, coordinatorId, projectId, or conversationId) is required when referencing a thread by project-local ID "${rawRef}".`,
@@ -8288,12 +8912,34 @@ export async function resolveScopedThreadTarget({
   };
 }
 
+function isLsConversationNotFoundError(err) {
+  const msg = String(err?.message || err || '');
+  if (!msg) return false;
+  if (
+    /404\s+page\s+not\s+found|unimplemented|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EHOSTUNREACH|not\s+available\s+yet|\bHTTP\s+(?:401|403|5\d\d)\b/i.test(
+      msg,
+    )
+  ) {
+    return false;
+  }
+  return /\bHTTP\s+404\b|conversation(?:_id)?\s+not\s+found|cascade(?:_id)?\s+not\s+found|\bnot_found\b/i.test(
+    msg,
+  );
+}
+
 async function syncSingleThreadRecord(
   t,
   reg,
-  { coordinator = null, becameArchivedIds = null, pendingAutoSyncIds = null, worktreeGitCacheTtlMs = 0 } = {},
+  {
+    coordinator = null,
+    becameArchivedIds = null,
+    pendingAutoSyncIds = null,
+    finalizeDossierRefreshIds = null,
+    skipGitInspect = false,
+  } = {},
 ) {
   let dirty = false;
+  const isDossierRefresh = isTaskDossierRefreshThread(t);
   const prevArchived = Boolean(t.archived);
   const wasRunning = t.runState === 'RUN_STATE_RUNNING' || seenRunningThreadIds.has(t.threadId);
   if (t.runState === 'RUN_STATE_RUNNING') {
@@ -8318,14 +8964,20 @@ async function syncSingleThreadRecord(
       syncOut = codexAdapter.syncStatus(t);
     }
 
-    if (t.worktreePath) {
+    const codexJustTransitionedToIdle = Boolean(wasRunning && t.runState === 'RUN_STATE_IDLE');
+    const codexJustArchived = Boolean(!prevArchived && t.archived === true);
+    const codexForceGitRefresh = codexJustTransitionedToIdle || codexJustArchived;
+    if (t.worktreePath && (!skipGitInspect || codexForceGitRefresh)) {
+      const codexGitMaxAgeMs = codexForceGitRefresh
+        ? 0
+        : t.runState === 'RUN_STATE_RUNNING' || Boolean(t.hasPendingBgTask)
+          ? 6000
+          : 25_000;
       const gitInfo = await inspectWorktreeGit(t.worktreePath, {
         baseRef: t.baseRef,
         defaultBranch: resolveThreadCoordDefaultBranch(t, reg),
         repoRoot: t.repoRoot || coordinator?.repoRoot || '',
-        ...(worktreeGitCacheTtlMs > 0
-          ? { cacheTtlMs: worktreeGitCacheTtlMs, staleWhileRevalidate: true, fallbackGit: t.git || null }
-          : {}),
+        maxAgeMs: codexGitMaxAgeMs,
       });
       if (JSON.stringify(gitInfo) !== JSON.stringify(t.git)) {
         t.git = gitInfo;
@@ -8377,6 +9029,44 @@ async function syncSingleThreadRecord(
       dirty = true;
     }
 
+    if (isDossierRefresh) {
+      const codexFinished =
+        (!t.archived || (!prevArchived && t.dossierRefreshStatus === 'running')) &&
+        (t.runState === 'RUN_STATE_IDLE' ||
+          Boolean(t.codex?.abnormalExit) ||
+          !isCodexThreadProcessRunning(t));
+      if (codexFinished) {
+        if (finalizeDossierRefreshIds) {
+          finalizeDossierRefreshIds.push(t.threadId);
+        } else if (pendingAutoSyncIds) {
+          pendingAutoSyncIds.push(t.threadId);
+        } else {
+          if (dirty) {
+            const dbForFlush = reg?.__db || openStoreDb();
+            updateThreadFieldsOptimistic(
+              dbForFlush,
+              t.threadId,
+              (freshT) => {
+                applySyncedThreadFieldsToFresh(freshT, t, '', t.canceledAt || '', '', t.updatedAt || '');
+                if (t.codex) freshT.codex = { ...(freshT.codex || {}), ...t.codex };
+                return freshT;
+              },
+              { nowIso: new Date().toISOString() },
+            );
+            dirty = false;
+          }
+          await finalizeTaskDossierRefreshThread({
+            threadId: t.threadId,
+            exitCode: t.codex?.exitCode ?? null,
+            exitSignal: t.codex?.exitSignal || '',
+            canceled: Boolean(t.canceledAt),
+          }).catch(() => {});
+        }
+      }
+      seenRunningThreadIds.delete(t.threadId);
+      return dirty;
+    }
+
     const suppressedByRebindBaseline = isSuppressedByRebindBaseline(t, {
       stepIndex: liveAct.lastStepIndex,
     });
@@ -8407,6 +9097,7 @@ async function syncSingleThreadRecord(
   }
 
   let clearedCancelByNewTurn = false;
+  let lsConversationMissing = false;
   try {
     const live = await getConversation(t.conversationId);
     const conv = live?.conversation || live;
@@ -8462,6 +9153,11 @@ async function syncSingleThreadRecord(
     }
     if (typeof conv?.annotations?.archived === 'boolean' && conv.annotations.archived !== t.archived) {
       t.archived = conv.annotations.archived;
+      if (!t.archived) {
+        t.archivedAt = '';
+      } else if (!t.archivedAt) {
+        t.archivedAt = conv?.state?.updateTime || new Date().toISOString();
+      }
       dirty = true;
       if (!prevArchived && t.archived === true && t.worktreePath && becameArchivedIds) {
         becameArchivedIds.add(t.threadId);
@@ -8474,7 +9170,20 @@ async function syncSingleThreadRecord(
     if (conv?.state?.updateTime) {
       t.updatedAt = conv.state.updateTime;
     }
-  } catch {
+  } catch (getConvErr) {
+    if (isDossierRefresh && isLsConversationNotFoundError(getConvErr)) {
+      lsConversationMissing = true;
+      t.runState = 'RUN_STATE_IDLE';
+      t.hasPendingBgTask = false;
+      t.activeTool = '';
+      t.activeToolObj = null;
+      t.bucket = 'idle';
+      t.waitingReason = '';
+      t.dossierErrorCode = 'conversation_not_found';
+      t.dossierError =
+        'Background dossier refresh conversation no longer exists in Language Server (HTTP 404).';
+      dirty = true;
+    }
     if (t.canceledAt) {
       const offlineAct = peekLiveActivity(t.conversationId, {
         runState: t.runState,
@@ -8492,26 +9201,37 @@ async function syncSingleThreadRecord(
     }
   }
 
-  if (t.worktreePath) {
+  const liveAct = peekLiveActivity(t.conversationId, {
+    runState: t.runState,
+    canceledAt: t.canceledAt || '',
+    bgTasksKilledAt: t.bgTasksKilledAt || '',
+  });
+  const justTransitionedToIdle = Boolean(
+    (wasRunning || Boolean(t.hasPendingBgTask)) &&
+      t.runState === 'RUN_STATE_IDLE' &&
+      !liveAct.hasPendingBgTask,
+  );
+  const justArchived = Boolean(!prevArchived && t.archived === true);
+  const forceGitRefresh = justTransitionedToIdle || justArchived;
+  if (t.worktreePath && (!skipGitInspect || forceGitRefresh)) {
+    const gitMaxAgeMs = forceGitRefresh
+      ? 0
+      : t.runState === 'RUN_STATE_RUNNING' ||
+          Boolean(t.hasPendingBgTask) ||
+          Boolean(liveAct.hasPendingBgTask)
+        ? 6000
+        : 25_000;
     const gitInfo = await inspectWorktreeGit(t.worktreePath, {
       baseRef: t.baseRef,
       defaultBranch: resolveThreadCoordDefaultBranch(t, reg),
       repoRoot: t.repoRoot || coordinator?.repoRoot || '',
-      ...(worktreeGitCacheTtlMs > 0
-        ? { cacheTtlMs: worktreeGitCacheTtlMs, staleWhileRevalidate: true, fallbackGit: t.git || null }
-        : {}),
+      maxAgeMs: gitMaxAgeMs,
     });
     if (JSON.stringify(gitInfo) !== JSON.stringify(t.git)) {
       t.git = gitInfo;
       dirty = true;
     }
   }
-
-  const liveAct = peekLiveActivity(t.conversationId, {
-    runState: t.runState,
-    canceledAt: t.canceledAt || '',
-    bgTasksKilledAt: t.bgTasksKilledAt || '',
-  });
   const prevHasPendingBgTask = Boolean(t.hasPendingBgTask);
   const prevActiveTool = t.activeTool || '';
   const prevBucket = t.bucket || '';
@@ -8541,6 +9261,7 @@ async function syncSingleThreadRecord(
     }
   } else if (!prevArchived && t.archived === true) {
     const nativeArchivedNow = t.updatedAt || new Date().toISOString();
+    if (!t.archivedAt) t.archivedAt = nativeArchivedNow;
     const wasRunningOnNativeArchive =
       t.runState === 'RUN_STATE_RUNNING' || Boolean(liveAct.hasPendingBgTask);
     if (t.runState === 'RUN_STATE_RUNNING') {
@@ -8593,6 +9314,45 @@ async function syncSingleThreadRecord(
     prevStepsKey !== nextStepsKey
   ) {
     dirty = true;
+  }
+
+  // 0ms immediate finalization for internal background task dossier refresh threads
+  if (isDossierRefresh) {
+    const agyFinished =
+      (!t.archived || (!prevArchived && t.dossierRefreshStatus === 'running')) &&
+      (lsConversationMissing || (t.runState === 'RUN_STATE_IDLE' && !liveAct.hasPendingBgTask));
+    if (agyFinished) {
+      if (finalizeDossierRefreshIds) {
+        finalizeDossierRefreshIds.push(t.threadId);
+      } else if (pendingAutoSyncIds) {
+        pendingAutoSyncIds.push(t.threadId);
+      } else {
+        if (dirty) {
+          const dbForFlush = reg?.__db || openStoreDb();
+          updateThreadFieldsOptimistic(
+            dbForFlush,
+            t.threadId,
+            (freshT) => {
+              applySyncedThreadFieldsToFresh(freshT, t, '', t.canceledAt || '', '', t.updatedAt || '');
+              return freshT;
+            },
+            { nowIso: new Date().toISOString() },
+          );
+          dirty = false;
+        }
+        await finalizeTaskDossierRefreshThread({
+          threadId: t.threadId,
+          canceled: Boolean(t.canceledAt),
+          forcedErrorCode:
+            t.dossierErrorCode === 'conversation_not_found' ? 'conversation_not_found' : '',
+          forcedError: t.dossierError || '',
+        }).catch(() => {});
+      }
+    }
+    if (t.runState === 'RUN_STATE_IDLE' && !liveAct.hasPendingBgTask) {
+      seenRunningThreadIds.delete(t.threadId);
+    }
+    return dirty;
   }
 
   // Backup auto-sync reconciler if a running thread finished after boot and Stop hook hasn't pushed yet
@@ -8779,10 +9539,19 @@ function applySyncedThreadFieldsToFresh(
   if (syncedT.lastSummary) freshT.lastSummary = syncedT.lastSummary;
   if (concurrentlyArchived) {
     freshT.archived = true;
+    if (!freshT.archivedAt) {
+      freshT.archivedAt = syncedT.archivedAt || new Date().toISOString();
+    }
   } else if (syncedT.archived && concurrentlyRestarted) {
     freshT.archived = false;
+    freshT.archivedAt = '';
   } else {
     freshT.archived = syncedT.archived;
+    if (!syncedT.archived) {
+      freshT.archivedAt = '';
+    } else if (syncedT.archivedAt && !freshT.archivedAt) {
+      freshT.archivedAt = syncedT.archivedAt;
+    }
   }
   if (syncedT.projectId && !freshT.projectId) freshT.projectId = syncedT.projectId;
   if (syncedT.updatedAt && (!freshT.updatedAt || syncedT.updatedAt > freshT.updatedAt)) {
@@ -8810,6 +9579,13 @@ function applySyncedThreadFieldsToFresh(
   }
   if (!hasConcurrentNewSwitch) {
     applyModelIdentityFields(freshT, syncedT);
+  }
+  if (
+    syncedT.dossierErrorCode === 'conversation_not_found' &&
+    !freshT.dossierRefreshFinishedAt
+  ) {
+    freshT.dossierErrorCode = syncedT.dossierErrorCode;
+    if (syncedT.dossierError) freshT.dossierError = syncedT.dossierError;
   }
   if (syncedT.usage) {
     freshT.usage = syncedT.usage;
@@ -8871,7 +9647,8 @@ export async function getThreadDetail(threadIdOrOpts, optsArg = {}) {
     };
   }
 
-  const reg = loadRegistry();
+  const db = openStoreDb();
+  const dbCtx = { __isDbScopeContext: true, __db: db, coordinators: {} };
   const { thread: t } = await resolveScopedThreadTarget({
     threadId: opts.threadId || '',
     workspacePath: opts.workspacePath || opts.workspace || '',
@@ -8880,19 +9657,22 @@ export async function getThreadDetail(threadIdOrOpts, optsArg = {}) {
     conversationId: opts.conversationId || '',
     projectId: opts.projectId || '',
     requireScope: Boolean(opts.requireScope),
-    reg,
+    reg: dbCtx,
   });
 
-  const coordinator = t.workspaceKey ? reg.coordinators?.[t.workspaceKey] || null : null;
+  const coordinator = t.workspaceKey ? queryCoordinatorByScope(db, t.workspaceKey) : null;
   const initialPendingAt = t.pendingModelSwitch?.requestedAt || '';
   const initialCanceledAt = t.canceledAt || '';
   const initialRunState = t.runState || '';
   const initialUpdatedAt = t.updatedAt || '';
   const becameArchivedIds = new Set();
+  const finalizeDossierRefreshIds = [];
 
-  let dirty = await syncSingleThreadRecord(t, reg, {
+  let dirty = await syncSingleThreadRecord(t, dbCtx, {
     coordinator,
     becameArchivedIds,
+    finalizeDossierRefreshIds,
+    ...(isTaskDossierRefreshThread(t) ? { skipGitInspect: true } : {}),
   });
   const modelChanged = await resolveThreadModelInfo(t, {
     convUpdatedAt: t.updatedAt || '',
@@ -8902,28 +9682,43 @@ export async function getThreadDetail(threadIdOrOpts, optsArg = {}) {
 
   let shouldAutoCleanup = false;
   if (dirty) {
-    mutateRegistry((freshReg) => {
-      const freshT = freshReg.threads?.[t.threadId];
-      if (!freshT) return;
-      const wasArchivedOnDisk = Boolean(freshT.archived);
-      applySyncedThreadFieldsToFresh(
-        freshT,
-        t,
-        initialPendingAt,
-        initialCanceledAt,
-        initialRunState,
-        initialUpdatedAt,
+    await runInWriteTransactionAsync(db, (txDb) => {
+      updateThreadFieldsOptimistic(
+        txDb,
+        t.threadId,
+        (freshT) => {
+          const wasArchivedOnDisk = Boolean(freshT.archived);
+          applySyncedThreadFieldsToFresh(
+            freshT,
+            t,
+            initialPendingAt,
+            initialCanceledAt,
+            initialRunState,
+            initialUpdatedAt,
+          );
+          if (
+            becameArchivedIds.has(t.threadId) &&
+            !wasArchivedOnDisk &&
+            t.archived === true &&
+            freshT.worktreePath &&
+            !autoCleanupInFlight.has(t.threadId)
+          ) {
+            shouldAutoCleanup = true;
+          }
+          return freshT;
+        },
+        { nowIso: new Date().toISOString() },
       );
-      if (
-        becameArchivedIds.has(t.threadId) &&
-        !wasArchivedOnDisk &&
-        t.archived === true &&
-        freshT.worktreePath &&
-        !autoCleanupInFlight.has(t.threadId)
-      ) {
-        shouldAutoCleanup = true;
-      }
     });
+  }
+
+  if (finalizeDossierRefreshIds.includes(t.threadId)) {
+    await finalizeTaskDossierRefreshThread({
+      threadId: t.threadId,
+      exitCode: t.codex?.exitCode ?? null,
+      exitSignal: t.codex?.exitSignal || '',
+      canceled: Boolean(t.canceledAt),
+    }).catch(() => {});
   }
 
   if (shouldAutoCleanup && !autoCleanupInFlight.has(t.threadId)) {
@@ -8945,18 +9740,27 @@ export async function getThreadDetail(threadIdOrOpts, optsArg = {}) {
     }
   }
 
-  const latestReg = loadRegistry({ bypassCache: true });
-  const finalRecord = latestReg.threads?.[t.threadId] || t;
-  const decorated = decorateThreadRecord({ ...t, ...finalRecord }, latestReg);
+  const finalRecord = queryThreadById(db, t.threadId, { includeTaskPrompt: true }) || t;
+  const decorateCtx = finalRecord.workspaceKey
+    ? loadScopeContextFromDb(finalRecord.workspaceKey, {
+        db,
+        includeActiveThreads: false,
+        includeTasks: true,
+        includeTaskPrompt: false,
+      })
+    : dbCtx;
+  const decorated = decorateThreadRecord({ ...t, ...finalRecord }, decorateCtx);
   if (opts.includeFullReport) {
     const isCodex = getThreadEngineType(finalRecord) === 'codex';
     const comp = isCodex
       ? getDefaultCodexAdapter().extractCompletion(finalRecord)
       : extractLatestAssistantText(finalRecord.conversationId);
-    const rawText = String(comp?.rawFullText || comp?.fullReport || '').trim();
+    const rawText = String(comp?.rawFullText || comp?.rawText || comp?.fullReport || '').trim();
     const maxChars = Number(opts.maxReportChars) > 0 ? Math.floor(Number(opts.maxReportChars)) : 0;
     const clipped = maxChars > 0 && rawText.length > maxChars;
-    decorated.fullReport = clipped ? `${rawText.slice(0, maxChars).trimEnd()}\n\n...(已按 maxReportChars=${maxChars} 截断)...` : rawText;
+    decorated.fullReport = clipped
+      ? `${rawText.slice(0, maxChars).trimEnd()}\n\n...(已按 maxReportChars=${maxChars} 截断)...`
+      : rawText;
     decorated.fullReportStepIndex = Number.isInteger(comp?.stepIndex) ? comp.stepIndex : -1;
     decorated.fullReportLength = rawText.length;
     decorated.fullReportTruncated = clipped;
@@ -8972,23 +9776,20 @@ export function syncThreads({
   taskId = '',
   includeArchived = false,
   archivedOnly = false,
+  includeInternal = false,
   compact = false,
   allWorkspaces = false,
   backgroundSideEffects = false,
   strictScopeChecks = false,
+  skipGitInspect = false,
   inflightStaleMs = SYNC_THREADS_INFLIGHT_STALE_MS,
-  worktreeGitCacheTtlMs = 0,
 } = {}) {
-  const normalizedWtGitTtlMs =
-    Number.isFinite(Number(worktreeGitCacheTtlMs)) && Number(worktreeGitCacheTtlMs) > 0
-      ? Math.floor(Number(worktreeGitCacheTtlMs))
-      : 0;
   const syncSig = JSON.stringify([
-    normalizedWtGitTtlMs > 0,
     getStateDir(),
     Boolean(allWorkspaces),
     Boolean(includeArchived),
     Boolean(archivedOnly),
+    Boolean(includeInternal),
     Boolean(compact),
     workspacePath ? normalizeKey(workspacePath) : '',
     String(conversationId || '').trim(),
@@ -8997,6 +9798,7 @@ export function syncThreads({
     String(taskId || '').trim(),
     Boolean(strictScopeChecks),
     Boolean(backgroundSideEffects),
+    Boolean(skipGitInspect),
   ]);
   const nowMs = Date.now();
   const staleThreshold =
@@ -9020,11 +9822,12 @@ export function syncThreads({
     taskId,
     includeArchived,
     archivedOnly,
+    includeInternal,
     compact,
     allWorkspaces,
     strictScopeChecks,
     backgroundSideEffects,
-    worktreeGitCacheTtlMs: normalizedWtGitTtlMs,
+    skipGitInspect,
   }).finally(() => {
     if (syncThreadsInFlight.get(syncSig) === entry) {
       syncThreadsInFlight.delete(syncSig);
@@ -9066,13 +9869,16 @@ async function syncThreadsImpl({
   taskId = '',
   includeArchived = false,
   archivedOnly = false,
+  includeInternal = false,
   compact = false,
   allWorkspaces = false,
   strictScopeChecks = false,
   backgroundSideEffects = false,
-  worktreeGitCacheTtlMs = 0,
+  skipGitInspect = false,
 } = {}) {
-  const reg = loadRegistry();
+  const stateDir = getStateDir();
+  const db = openStoreDb(stateDir);
+  const initDbCtx = { __isDbScopeContext: true, __db: db, coordinators: {} };
   const rawTaskFilter = String(taskId || '').trim();
   const cleanCoordArg = String(coordinatorId || '').trim();
   const cleanConvArg = String(conversationId || '').trim();
@@ -9081,7 +9887,7 @@ async function syncThreadsImpl({
   const enforceStrictScope = Boolean(strictScopeChecks || rawTaskFilter || cleanCoordArg);
 
   if (enforceStrictScope) {
-    assertNotRetiredCoordinator(reg, {
+    assertNotRetiredCoordinator(initDbCtx, {
       coordinatorId: cleanCoordArg,
       conversationId: cleanConvArg,
     });
@@ -9093,26 +9899,30 @@ async function syncThreadsImpl({
   }
 
   let dirty = false;
+  let coordDirty = false;
+  const dirtyThreadIds = new Set();
   let scope = null;
   let coordinator = null;
   let effectiveProjectId = '';
   let resolvedProjectName = '';
-  let allScopeThreads = [];
+  let activeScopeThreads = [];
 
   if (allWorkspaces) {
-    allScopeThreads = Object.values(reg.threads || {});
+    activeScopeThreads = archivedOnly
+      ? []
+      : queryActiveThreadsByScope(db, '', { includeTaskPrompt: !compact });
   } else {
     scope = await resolveProjectScope({
       workspacePath,
       conversationId,
       coordinatorId,
       projectId,
-      reg,
+      reg: initDbCtx,
     });
-    coordinator = scope.scopeKey ? reg.coordinators[scope.scopeKey] || null : null;
+    coordinator = scope.scopeKey ? queryCoordinatorByScope(db, scope.scopeKey) : null;
 
     if (enforceStrictScope && scope?.scopeKey) {
-      assertStrictCallerScopeMatchesTarget(reg, scope.scopeKey, {
+      assertStrictCallerScopeMatchesTarget(initDbCtx, scope.scopeKey, {
         coordinator,
         coordinatorId: cleanCoordArg,
         conversationId: cleanConvArg,
@@ -9126,10 +9936,12 @@ async function syncThreadsImpl({
         if (coordMeta.projectId && coordMeta.projectId !== coordinator.projectId) {
           coordinator.projectId = coordMeta.projectId;
           dirty = true;
+          coordDirty = true;
         }
         if (coordMeta.environmentId && coordMeta.environmentId !== coordinator.environmentId) {
           coordinator.environmentId = coordMeta.environmentId;
           dirty = true;
+          coordDirty = true;
         }
       }
 
@@ -9143,15 +9955,19 @@ async function syncThreadsImpl({
         if (resolvedProjectName && coordinator.projectName !== resolvedProjectName) {
           coordinator.projectName = resolvedProjectName;
           dirty = true;
+          coordDirty = true;
         } else if (!resolvedProjectName && coordinator.projectName) {
           coordinator.projectName = '';
           dirty = true;
+          coordDirty = true;
         }
       }
+      if (scope?.scopeKey) {
+        activeScopeThreads = queryActiveThreadsByScope(db, scope.scopeKey, {
+          includeTaskPrompt: !compact,
+        });
+      }
     }
-
-    // Strict fail-closed filter: never return threads from other projects or unscoped sessions
-    allScopeThreads = filterScopeThreads(reg, scope, coordinator, false);
   }
 
   let matchesTaskFilter = () => true;
@@ -9166,7 +9982,13 @@ async function syncThreadsImpl({
         );
       }
       const filterProjId = cleanProjArg || effectiveProjectId || scope.projectId || '';
-      const targetTask = resolveScopedTaskTarget(reg, scope.scopeKey, rawTaskFilter, {
+      const taskCtx = loadScopeContextFromDb(scope.scopeKey, {
+        db,
+        includeActiveThreads: false,
+        includeTasks: true,
+        includeArchivedTasks: true,
+      });
+      const targetTask = resolveScopedTaskTarget(taskCtx, scope.scopeKey, rawTaskFilter, {
         expectedProjectId: filterProjId,
       });
       targetFilterTaskKey = targetTask.taskKey;
@@ -9175,13 +9997,50 @@ async function syncThreadsImpl({
   }
 
   if (archivedOnly) {
-    const archivedRecords = allScopeThreads.filter((t) => Boolean(t?.archived) && matchesTaskFilter(t));
+    const rawArchived = allWorkspaces
+      ? queryArchivedThreadsPage(db, '', {
+          limit: 0,
+          includeTaskPrompt: !compact,
+          includeInternal: Boolean(includeInternal),
+        })
+      : scope?.scopeKey
+        ? queryArchivedThreadsPage(db, scope.scopeKey, {
+            limit: 0,
+            includeTaskPrompt: !compact,
+            includeInternal: Boolean(includeInternal),
+          })
+        : [];
+    const archivedRecords = rawArchived.filter(
+      (t) =>
+        Boolean(t?.archived) &&
+        (includeInternal || !isTaskDossierRefreshThread(t)) &&
+        matchesTaskFilter(t),
+    );
     archivedRecords.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
-    const archivedCount = archivedRecords.length;
-    const archivedDigest = computeArchivedDigest(archivedRecords);
+    let archivedCount = archivedRecords.length;
+    let archivedDigest = computeArchivedDigest(archivedRecords);
+    if (!rawTaskFilter && !includeInternal) {
+      const cachedSum = getScopeArchivedSummaryFromDb(db, stateDir, allWorkspaces ? '' : scope?.scopeKey || '');
+      archivedCount = cachedSum.archivedCount;
+      archivedDigest = cachedSum.archivedDigest;
+    }
+    const decCtx = allWorkspaces
+      ? {
+          __isDbScopeContext: true,
+          __db: db,
+          coordinators: queryAllCoordinators(db),
+          tasks: Object.fromEntries(queryTasksByScope(db, '', { includeArchived: true }).map((x) => [x.taskKey, x])),
+          threads: {},
+        }
+      : loadScopeContextFromDb(scope?.scopeKey || '', {
+          db,
+          includeActiveThreads: false,
+          includeTasks: true,
+          includeArchivedTasks: true,
+        });
     const scopeSeqCache = new Map();
     const decoratedArchived = archivedRecords.map((item) => {
-      const decorated = decorateThreadRecord(item, reg, scopeSeqCache);
+      const decorated = decorateThreadRecord(item, decCtx, scopeSeqCache);
       return compact ? toCompactThreadRecord(decorated) : decorated;
     });
     return {
@@ -9196,12 +10055,27 @@ async function syncThreadsImpl({
     };
   }
 
-  let list = allScopeThreads.filter((t) => (includeArchived || !t.archived) && matchesTaskFilter(t));
+  const archivedListAdditions = includeArchived
+    ? (allWorkspaces
+        ? queryArchivedThreadsPage(db, '', {
+            limit: 0,
+            includeTaskPrompt: !compact,
+            includeInternal: Boolean(includeInternal),
+          })
+        : scope?.scopeKey
+          ? queryArchivedThreadsPage(db, scope.scopeKey, {
+              limit: 0,
+              includeTaskPrompt: !compact,
+              includeInternal: Boolean(includeInternal),
+            })
+          : []
+      ).filter((t) => (includeInternal || !isTaskDossierRefreshThread(t)) && matchesTaskFilter(t))
+    : [];
 
-  // Archived threads are static persisted snapshots: skip LS GetConversation RPC,
-  // Git inspectWorktreeGit, transcript hot scans, and model re-parsing during polling.
-  const activeList = list.filter((t) => !t.archived);
+  const activeList = activeScopeThreads.filter((t) => !t.archived && matchesTaskFilter(t));
+  let list = [...activeList, ...archivedListAdditions];
   const pendingAutoSyncIds = [];
+  const pendingDossierFinalizeIds = [];
   const initialPendingSwitchAtById = new Map(
     activeList.map((t) => [t.threadId, t.pendingModelSwitch?.requestedAt || '']),
   );
@@ -9210,14 +10084,23 @@ async function syncThreadsImpl({
   const initialUpdatedAtById = new Map(activeList.map((t) => [t.threadId, t.updatedAt || '']));
   const becameArchivedIds = new Set();
 
+  const syncCtx = {
+    __isDbScopeContext: true,
+    __db: db,
+    coordinators: coordinator ? { [coordinator.key]: coordinator } : {},
+  };
   await mapWithConcurrency(activeList, 6, async (t) => {
-    const threadDirty = await syncSingleThreadRecord(t, reg, {
+    const threadDirty = await syncSingleThreadRecord(t, syncCtx, {
       coordinator,
       becameArchivedIds,
       pendingAutoSyncIds,
-      worktreeGitCacheTtlMs,
+      finalizeDossierRefreshIds: pendingDossierFinalizeIds,
+      skipGitInspect,
     });
-    if (threadDirty) dirty = true;
+    if (threadDirty) {
+      dirty = true;
+      dirtyThreadIds.add(t.threadId);
+    }
   });
 
   // Resolve concrete model display names for active threads only (bounded concurrency & LRU cache)
@@ -9226,52 +10109,71 @@ async function syncThreadsImpl({
       convUpdatedAt: t.updatedAt || '',
       convRunState: t.runState || '',
     });
-    if (modelChanged) dirty = true;
+    if (modelChanged) {
+      dirty = true;
+      dirtyThreadIds.add(t.threadId);
+    }
   });
 
   const pendingAutoCleanupIds = [];
   if (dirty) {
-    mutateRegistry((freshReg) => {
-      if (coordinator && scope?.scopeKey) {
-        const freshCoord = freshReg.coordinators?.[scope.scopeKey];
+    const commitNowIso = new Date().toISOString();
+    await runInWriteTransactionAsync(db, (txDb) => {
+      if (coordDirty && coordinator && scope?.scopeKey) {
+        const freshCoord = queryCoordinatorByScope(txDb, scope.scopeKey);
         if (freshCoord && freshCoord.conversationId === coordinator.conversationId) {
+          let changedCoord = false;
           if (coordinator.projectId && coordinator.projectId !== freshCoord.projectId) {
             freshCoord.projectId = coordinator.projectId;
+            changedCoord = true;
           }
           if (coordinator.projectName !== undefined && coordinator.projectName !== freshCoord.projectName) {
             freshCoord.projectName = coordinator.projectName;
+            changedCoord = true;
           }
           if (coordinator.environmentId && coordinator.environmentId !== freshCoord.environmentId) {
             freshCoord.environmentId = coordinator.environmentId;
+            changedCoord = true;
+          }
+          if (changedCoord) {
+            freshCoord.updatedAt = commitNowIso;
+            upsertCoordinator(txDb, freshCoord.key || scope.scopeKey, freshCoord);
           }
         }
       }
       for (const t of activeList) {
-        const freshT = freshReg.threads?.[t.threadId];
-        if (!freshT) continue;
-        const wasArchivedOnDisk = Boolean(freshT.archived);
-        const initialPendingAt = initialPendingSwitchAtById.get(t.threadId) || '';
-        const initialCanceledAt = initialCanceledAtById.get(t.threadId) || '';
-        const initialRunState = initialRunStateById.get(t.threadId) || '';
-        const initialUpdatedAt = initialUpdatedAtById.get(t.threadId) || '';
-        applySyncedThreadFieldsToFresh(
-          freshT,
-          t,
-          initialPendingAt,
-          initialCanceledAt,
-          initialRunState,
-          initialUpdatedAt,
+        if (!dirtyThreadIds.has(t.threadId)) continue;
+        updateThreadFieldsOptimistic(
+          txDb,
+          t.threadId,
+          (freshT) => {
+            const wasArchivedOnDisk = Boolean(freshT.archived);
+            const initialPendingAt = initialPendingSwitchAtById.get(t.threadId) || '';
+            const initialCanceledAt = initialCanceledAtById.get(t.threadId) || '';
+            const initialRunState = initialRunStateById.get(t.threadId) || '';
+            const initialUpdatedAt = initialUpdatedAtById.get(t.threadId) || '';
+            applySyncedThreadFieldsToFresh(
+              freshT,
+              t,
+              initialPendingAt,
+              initialCanceledAt,
+              initialRunState,
+              initialUpdatedAt,
+            );
+            if (
+              becameArchivedIds.has(t.threadId) &&
+              !wasArchivedOnDisk &&
+              t.archived === true &&
+              freshT.archived === true &&
+              freshT.worktreePath &&
+              !autoCleanupInFlight.has(t.threadId)
+            ) {
+              pendingAutoCleanupIds.push(t.threadId);
+            }
+            return freshT;
+          },
+          { nowIso: commitNowIso },
         );
-        if (
-          becameArchivedIds.has(t.threadId) &&
-          !wasArchivedOnDisk &&
-          t.archived === true &&
-          freshT.archived === true &&
-          freshT.worktreePath &&
-          !autoCleanupInFlight.has(t.threadId)
-        ) {
-          pendingAutoCleanupIds.push(t.threadId);
-        }
       }
     });
   }
@@ -9312,9 +10214,35 @@ async function syncThreadsImpl({
         autoSyncInFlight.delete(tid);
       }
     }
+
+    for (const tid of pendingDossierFinalizeIds) {
+      if (autoSyncInFlight.has(tid)) continue;
+      autoSyncInFlight.add(tid);
+      try {
+        const thr = list.find((x) => x.threadId === tid) || null;
+        await finalizeTaskDossierRefreshThread({
+          threadId: tid,
+          exitCode: thr?.codex?.exitCode ?? null,
+          exitSignal: thr?.codex?.exitSignal || '',
+          canceled: Boolean(thr?.canceledAt),
+          forcedErrorCode:
+            thr?.dossierErrorCode === 'conversation_not_found' ? 'conversation_not_found' : '',
+          forcedError: thr?.dossierError || '',
+        });
+        seenRunningThreadIds.delete(tid);
+      } catch {
+        // Non-fatal; GET /api/task_dossier probe can recover
+      } finally {
+        autoSyncInFlight.delete(tid);
+      }
+    }
   };
 
-  if (pendingAutoCleanupIds.length > 0 || pendingAutoSyncIds.length > 0) {
+  if (
+    pendingAutoCleanupIds.length > 0 ||
+    pendingAutoSyncIds.length > 0 ||
+    pendingDossierFinalizeIds.length > 0
+  ) {
     if (backgroundSideEffects) {
       runSideEffects().catch(() => {});
     } else {
@@ -9323,23 +10251,49 @@ async function syncThreadsImpl({
   }
 
   list.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
-  // Reload fresh registry via stat-verified cache so concurrent archives & task link updates during polling stay consistent
-  const latestReg = loadRegistry();
+  const latestCtx = allWorkspaces
+    ? {
+        __isDbScopeContext: true,
+        __db: db,
+        coordinators: queryAllCoordinators(db),
+        tasks: Object.fromEntries(queryTasksByScope(db, '', { includeArchived: true }).map((x) => [x.taskKey, x])),
+        threads: Object.fromEntries(
+          queryActiveThreadsByScope(db, '', { includeTaskPrompt: !compact }).map((x) => [x.threadId, x]),
+        ),
+        decisions: {},
+        dismissedAutoDecisions: {},
+        inFlightAutoDecisions: {},
+        watchdogState: {},
+      }
+    : loadScopeContextFromDb(scope?.scopeKey || '', {
+        db,
+        includeActiveThreads: true,
+        includeArchivedLinkedThreads: true,
+        includeTasks: true,
+        includeArchivedTasks: false,
+        includePendingDecisions: true,
+        includeDismissedAuto: true,
+        includeWatchdog: true,
+        includeInFlightAuto: true,
+        includeTaskPrompt: !compact,
+      });
+
   const latestCoord =
     !allWorkspaces && scope?.scopeKey
-      ? latestReg.coordinators?.[scope.scopeKey] || coordinator
+      ? latestCtx.coordinators?.[scope.scopeKey] || queryCoordinatorByScope(db, scope.scopeKey) || coordinator
       : coordinator;
-  const latestScopeThreads = filterScopeThreads(latestReg, scope, latestCoord, allWorkspaces);
-  const archivedRecords = latestScopeThreads.filter((t) => Boolean(t?.archived));
-  const archivedCount = archivedRecords.length;
-  const archivedDigest = computeArchivedDigest(archivedRecords);
+  const { archivedCount, archivedDigest } = getScopeArchivedSummaryFromDb(
+    db,
+    stateDir,
+    allWorkspaces ? '' : scope?.scopeKey || '',
+  );
 
   if (backgroundSideEffects) {
-    pruneSyncClaims({ reg: latestReg, force: false });
+    pruneSyncClaims({ force: false });
   }
 
   for (const item of list) {
-    const freshItem = latestReg.threads?.[item.threadId];
+    const freshItem = latestCtx.threads?.[item.threadId];
     if (!freshItem) continue;
     if ('taskId' in freshItem) {
       item.taskId = String(freshItem.taskId || '').trim();
@@ -9352,13 +10306,16 @@ async function syncThreadsImpl({
   }
 
   const effectiveList = list.filter(
-    (item) => (includeArchived || !item.archived) && matchesTaskFilter(item),
+    (item) =>
+      (includeArchived || !item.archived) &&
+      (includeInternal || !isTaskDossierRefreshThread(item)) &&
+      matchesTaskFilter(item),
   );
   const scopeSeqCache = new Map();
   const decoratedList = effectiveList.map((item) => {
-    const decorated = decorateThreadRecord(item, latestReg, scopeSeqCache);
+    const decorated = decorateThreadRecord(item, latestCtx, scopeSeqCache);
     if (!decorated.archived && decorated.workspaceKey) {
-      const wd = getThreadWatchdogSummary(latestReg, decorated.workspaceKey, decorated.threadId);
+      const wd = getThreadWatchdogSummary(latestCtx, decorated.workspaceKey, decorated.threadId);
       if (wd) decorated.watchdog = wd;
     }
     return compact ? toCompactThreadRecord(decorated) : decorated;
@@ -9394,9 +10351,9 @@ async function syncThreadsImpl({
     const hygiene = refreshExistingProjectMemoryHygiene(scope.baseDir, scope.scopeKey);
     if (hygiene.upgraded || hygiene.excluded) {
       const broadcastRepoRoot =
-        scope.info?.mainRepoRoot || scope.info?.repoRoot || coordinator?.repoRoot || scope.baseDir;
-      for (const t of Object.values(latestReg.threads || {})) {
-        if (!t.archived && t.workspaceKey === scope.scopeKey && t.worktreePath) {
+        scope.info?.mainRepoRoot || scope.info?.repoRoot || latestCoord?.repoRoot || scope.baseDir;
+      for (const t of Object.values(latestCtx.threads || {})) {
+        if (!t.archived && isSameScopeKey(t.workspaceKey, scope.scopeKey) && t.worktreePath) {
           syncRulesIntoWorktree({
             repoRoot: broadcastRepoRoot,
             scopeKey: scope.scopeKey,
@@ -9417,16 +10374,16 @@ async function syncThreadsImpl({
       }
     : fullMemory;
   const hasGitRepo = Boolean(
-    scope.info?.mainRepoRoot || scope.info?.repoRoot || coordinator?.repoRoot,
+    scope.info?.mainRepoRoot || scope.info?.repoRoot || latestCoord?.repoRoot,
   );
   const workspacePathResolved =
-    scope.baseDir || coordinator?.repoRoot || coordinator?.workspacePath || '';
+    scope.baseDir || latestCoord?.repoRoot || latestCoord?.workspacePath || '';
   const workspaceName =
     scope.workspaceName || (workspacePathResolved ? basename(workspacePathResolved) : '');
   const fallbackLabel =
     workspaceName ||
     scope.label ||
-    (coordinator?.title ? stripCoordinatorTitlePrefix(coordinator.title) : '');
+    (latestCoord?.title ? stripCoordinatorTitlePrefix(latestCoord.title) : '');
   const display = resolveScopeDisplayNames({
     projectName: resolvedProjectName,
     workspaceName,
@@ -9440,41 +10397,41 @@ async function syncThreadsImpl({
         {
           scopeKey: scope.scopeKey,
           projectId: effectiveProjectId,
-          coordinatorId: coordinator?.conversationId || '',
+          coordinatorId: latestCoord?.conversationId || '',
         },
         decoratedList,
-        { reg: latestReg, locale: appLocale },
+        { reg: latestCtx, locale: appLocale },
       )
     : [];
 
   let coordinatorTurnStamp = '';
-  let decoratedCoordinator = coordinator;
-  if (coordinator?.conversationId) {
-    const txModel = extractTranscriptModel(coordinator.conversationId);
+  let decoratedCoordinator = latestCoord;
+  if (latestCoord?.conversationId) {
+    const txModel = extractTranscriptModel(latestCoord.conversationId);
     const cachedCoordLimit =
-      Number(threadModelCache.get(coordinator.conversationId)?.usage?.compactLimit) || 0;
-    const coordUsage = extractCoordinatorTelemetry(coordinator.conversationId, {
+      Number(threadModelCache.get(latestCoord.conversationId)?.usage?.compactLimit) || 0;
+    const coordUsage = extractCoordinatorTelemetry(latestCoord.conversationId, {
       compactLimitHint: cachedCoordLimit,
       geminiDir: getGeminiDir(),
-      fallbackStepCount: Number(coordinator.lastStepCount) || 0,
+      fallbackStepCount: Number(latestCoord.lastStepCount) || 0,
     });
     if (coordUsage) {
-      decoratedCoordinator = { ...coordinator, usage: coordUsage };
+      decoratedCoordinator = { ...latestCoord, usage: coordUsage };
     }
     coordinatorTurnStamp = [
-      coordinator.conversationId,
-      Number(coordinator.lastStepCount) || 0,
+      latestCoord.conversationId,
+      Number(latestCoord.lastStepCount) || 0,
       txModel.displayName || '',
       txModel.modelSlug || '',
     ].join('|');
   }
 
   const watchdogSummary = scope.scopeKey
-    ? buildWatchdogBoardSummary(latestReg, loadSettings(), scope.scopeKey, workspacePathResolved)
+    ? buildWatchdogBoardSummary(latestCtx, loadSettings(), scope.scopeKey, workspacePathResolved)
     : null;
 
   const tasksPayload = scope.scopeKey
-    ? buildStateTasksPayload(latestReg, scope.scopeKey, decoratedList)
+    ? buildStateTasksPayload(latestCtx, scope.scopeKey, decoratedList)
     : { tasks: [], tasksDigest: '0:0:empty', archivedTasksCount: 0 };
 
   return {
@@ -9516,34 +10473,51 @@ export function buildCachedStateSnapshot({
   projectId = '',
   includeArchived = false,
   archivedOnly = false,
+  includeInternal = false,
   compact = false,
   allWorkspaces = false,
   degradedReason = 'sync_timeout',
 } = {}) {
-  const reg = loadRegistry({ bypassCache: true });
+  const stateDir = getStateDir();
+  const db = openStoreDb(stateDir);
+  const dbCtx = { __isDbScopeContext: true, __db: db, coordinators: {} };
   const appLocale = resolveAppLocale();
   const cleanProjArg =
     projectId && projectId !== 'outside-of-project' ? String(projectId).trim() : '';
 
   if (allWorkspaces) {
-    const allScopeThreads = Object.values(reg.threads || {});
-    const archivedRecords = allScopeThreads.filter((t) => Boolean(t?.archived));
-    archivedRecords.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
-    const archivedCount = archivedRecords.length;
-    const archivedDigest = computeArchivedDigest(archivedRecords);
+    const allCtx = {
+      __isDbScopeContext: true,
+      __db: db,
+      coordinators: queryAllCoordinators(db),
+      tasks: Object.fromEntries(queryTasksByScope(db, '', { includeArchived: true }).map((x) => [x.taskKey, x])),
+      threads: {},
+      watchdogState: {},
+    };
+    const { archivedCount, archivedDigest } = getScopeArchivedSummaryFromDb(db, stateDir, '');
     const scopeSeqCache = new Map();
 
     if (archivedOnly) {
+      const archivedRecords = queryArchivedThreadsPage(db, '', {
+        limit: 0,
+        includeTaskPrompt: !compact,
+        includeInternal: Boolean(includeInternal),
+      });
+      archivedRecords.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+      const effectiveArchivedCount = includeInternal ? archivedRecords.length : archivedCount;
+      const effectiveArchivedDigest = includeInternal
+        ? computeArchivedDigest(archivedRecords)
+        : archivedDigest;
       const decoratedArchived = archivedRecords.map((item) => {
-        const decorated = decorateThreadRecord(item, reg, scopeSeqCache);
+        const decorated = decorateThreadRecord(item, allCtx, scopeSeqCache);
         return compact ? toCompactThreadRecord(decorated) : decorated;
       });
       return {
         locale: appLocale,
         scopeKey: '*',
         scopeKind: 'all',
-        archivedCount,
-        archivedDigest,
+        archivedCount: effectiveArchivedCount,
+        archivedDigest: effectiveArchivedDigest,
         archivedThreads: decoratedArchived,
         threads: decoratedArchived,
         degraded: true,
@@ -9552,13 +10526,27 @@ export function buildCachedStateSnapshot({
       };
     }
 
-    const list = allScopeThreads
-      .filter((t) => includeArchived || !t?.archived)
-      .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+    const activeRows = queryActiveThreadsByScope(db, '', { includeTaskPrompt: !compact }).filter(
+      (t) => includeInternal || !isTaskDossierRefreshThread(t),
+    );
+    const archivedRows = includeArchived
+      ? queryArchivedThreadsPage(db, '', {
+          limit: 0,
+          includeTaskPrompt: !compact,
+          includeInternal: Boolean(includeInternal),
+        })
+      : [];
+    const list = [...activeRows, ...archivedRows].sort((a, b) =>
+      String(b.createdAt).localeCompare(String(a.createdAt)),
+    );
     const decoratedList = list.map((item) => {
-      const decorated = decorateThreadRecord(item, reg, scopeSeqCache);
+      const decorated = decorateThreadRecord(item, allCtx, scopeSeqCache);
       if (!decorated.archived && decorated.workspaceKey) {
-        const wd = getThreadWatchdogSummary(reg, decorated.workspaceKey, decorated.threadId);
+        if (!allCtx.watchdogState[decorated.workspaceKey]) {
+          allCtx.watchdogState[decorated.workspaceKey] =
+            queryWatchdogStateByScope(db, decorated.workspaceKey) || { scopeKey: decorated.workspaceKey, threads: {} };
+        }
+        const wd = getThreadWatchdogSummary(allCtx, decorated.workspaceKey, decorated.threadId);
         if (wd) decorated.watchdog = wd;
       }
       return compact ? toCompactThreadRecord(decorated) : decorated;
@@ -9597,7 +10585,7 @@ export function buildCachedStateSnapshot({
   const cleanConvArg = String(conversationId || '').trim();
 
   const isRetiredCaller = [cleanCoordArg, cleanConvArg].some((cid) =>
-    cid ? Boolean(findRetiredCoordinatorOwner(reg, cid)) : false,
+    cid ? Boolean(findRetiredCoordinatorOwner(dbCtx, cid)) : false,
   );
 
   let fastScope = null;
@@ -9608,7 +10596,7 @@ export function buildCachedStateSnapshot({
         conversationId: cleanConvArg,
         coordinatorId: cleanCoordArg,
         projectId: cleanProjArg,
-        reg,
+        reg: dbCtx,
       });
     } catch {
       fastScope = null;
@@ -9632,10 +10620,10 @@ export function buildCachedStateSnapshot({
           : 'workspace');
   } else if (!isRetiredCaller && !invalidWsInput) {
     const convOwnerKey = cleanConvArg
-      ? inferScopeKeyFromRegistry({ conversationId: cleanConvArg }, reg)
+      ? inferScopeKeyFromRegistry({ conversationId: cleanConvArg }, dbCtx)
       : '';
     const coordOwnerKey = cleanCoordArg
-      ? inferScopeKeyFromRegistry({ coordinatorId: cleanCoordArg }, reg)
+      ? inferScopeKeyFromRegistry({ coordinatorId: cleanCoordArg }, dbCtx)
       : '';
     const hasConvCoordConflict = Boolean(
       convOwnerKey && coordOwnerKey && !isSameScopeKey(convOwnerKey, coordOwnerKey),
@@ -9663,7 +10651,7 @@ export function buildCachedStateSnapshot({
           } else if (!gitPure.repoRoot) {
             const nonGitCand = normalizeKey(realWsTarget);
             const hasLexNestedGit = hasNestedDotGitBeforeRoot(cleanWs, nonGitCand);
-            if (!hasLexNestedGit && !hasOtherScopePathClaim(reg, nonGitCand, normWs, normRealWs)) {
+            if (!hasLexNestedGit && !hasOtherScopePathClaim(dbCtx, nonGitCand, normWs, normRealWs)) {
               candScopeKey = nonGitCand;
             }
           }
@@ -9673,7 +10661,7 @@ export function buildCachedStateSnapshot({
               convOrCoordOwner && !isSameScopeKey(convOrCoordOwner, candScopeKey),
             );
             const projConflict =
-              Boolean(cleanProjArg) && hasScopeProjectIdConflict(reg, candScopeKey, cleanProjArg);
+              Boolean(cleanProjArg) && hasScopeProjectIdConflict(dbCtx, candScopeKey, cleanProjArg);
             if (!convMismatch && !projConflict) {
               scopeKey = candScopeKey;
               scopeKind = 'workspace';
@@ -9687,7 +10675,7 @@ export function buildCachedStateSnapshot({
         if (candKey) {
           const normCand = normalizeScopeKeyForMatch(candKey);
           const projConflict =
-            Boolean(cleanProjArg) && hasScopeProjectIdConflict(reg, normCand, cleanProjArg);
+            Boolean(cleanProjArg) && hasScopeProjectIdConflict(dbCtx, normCand, cleanProjArg);
           if (!projConflict) {
             scopeKey = normCand;
             scopeKind = scopeKey.startsWith('project:')
@@ -9701,47 +10689,58 @@ export function buildCachedStateSnapshot({
     }
   }
 
-  let coordinator = null;
-  if (scopeKey) {
-    if (isFilesystemPathKey(scopeKey)) {
-      coordinator =
-        reg.coordinators?.[scopeKey] ||
-        Object.values(reg.coordinators || {}).find(
-          (c) => c?.key && isSameScopeKey(c.key, scopeKey),
-        ) ||
-        null;
-    } else {
-      const targetProj = scopeKey.startsWith('project:')
-        ? scopeKey.slice('project:'.length)
-        : '';
-      coordinator =
-        reg.coordinators?.[scopeKey] ||
-        Object.values(reg.coordinators || {}).find(
-          (c) =>
-            (c?.key && isSameScopeKey(c.key, scopeKey)) ||
-            (targetProj && c?.projectId === targetProj),
-        ) ||
-        null;
-    }
+  const scopeCtx = scopeKey
+    ? loadScopeContextFromDb(scopeKey, {
+        db,
+        includeActiveThreads: !archivedOnly,
+        includeArchivedLinkedThreads: !archivedOnly,
+        includeTasks: true,
+        includeArchivedTasks: false,
+        includePendingDecisions: !archivedOnly,
+        includeDismissedAuto: !archivedOnly,
+        includeWatchdog: !archivedOnly,
+        includeInFlightAuto: !archivedOnly,
+        includeTaskPrompt: !compact,
+      })
+    : dbCtx;
+
+  const coordinator = scopeKey
+    ? scopeCtx.coordinators?.[scopeKey] ||
+      lookupCoordinatorForScope(dbCtx, { scopeKey, projectId: scopeKey.startsWith('project:') ? scopeKey.slice('project:'.length) : '' }) ||
+      null
+    : null;
+  if (coordinator && scopeKey && !scopeCtx.coordinators[scopeKey]) {
+    scopeCtx.coordinators[coordinator.key || scopeKey] = coordinator;
   }
-  const allScopeThreads = filterScopeThreads(reg, { scopeKey }, coordinator, false);
-  const archivedRecords = allScopeThreads.filter((t) => Boolean(t?.archived));
-  archivedRecords.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
-  const archivedCount = archivedRecords.length;
-  const archivedDigest = computeArchivedDigest(archivedRecords);
+
+  const { archivedCount, archivedDigest } = scopeKey
+    ? getScopeArchivedSummaryFromDb(db, stateDir, scopeKey)
+    : { archivedCount: 0, archivedDigest: '0:empty' };
   const scopeSeqCache = new Map();
 
   if (archivedOnly) {
+    const archivedRecords = scopeKey
+      ? queryArchivedThreadsPage(db, scopeKey, {
+          limit: 0,
+          includeTaskPrompt: !compact,
+          includeInternal: Boolean(includeInternal),
+        })
+      : [];
+    archivedRecords.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+    const effectiveArchivedCount = includeInternal ? archivedRecords.length : archivedCount;
+    const effectiveArchivedDigest = includeInternal
+      ? computeArchivedDigest(archivedRecords)
+      : archivedDigest;
     const decoratedArchived = archivedRecords.map((item) => {
-      const decorated = decorateThreadRecord(item, reg, scopeSeqCache);
+      const decorated = decorateThreadRecord(item, scopeCtx, scopeSeqCache);
       return compact ? toCompactThreadRecord(decorated) : decorated;
     });
     return {
       locale: appLocale,
       scopeKey,
       scopeKind,
-      archivedCount,
-      archivedDigest,
+      archivedCount: effectiveArchivedCount,
+      archivedDigest: effectiveArchivedDigest,
       archivedThreads: decoratedArchived,
       threads: decoratedArchived,
       degraded: true,
@@ -9750,13 +10749,26 @@ export function buildCachedStateSnapshot({
     };
   }
 
-  const list = allScopeThreads
-    .filter((t) => includeArchived || !t?.archived)
-    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  const activeRows = scopeKey
+    ? Object.values(scopeCtx.threads || {}).filter(
+        (t) => t && !t.archived && (includeInternal || !isTaskDossierRefreshThread(t)),
+      )
+    : [];
+  const archivedAdditions =
+    scopeKey && includeArchived
+      ? queryArchivedThreadsPage(db, scopeKey, {
+          limit: 0,
+          includeTaskPrompt: !compact,
+          includeInternal: Boolean(includeInternal),
+        })
+      : [];
+  const list = [...activeRows, ...archivedAdditions].sort((a, b) =>
+    String(b.createdAt).localeCompare(String(a.createdAt)),
+  );
   const decoratedList = list.map((item) => {
-    const decorated = decorateThreadRecord(item, reg, scopeSeqCache);
+    const decorated = decorateThreadRecord(item, scopeCtx, scopeSeqCache);
     if (!decorated.archived && decorated.workspaceKey) {
-      const wd = getThreadWatchdogSummary(reg, decorated.workspaceKey, decorated.threadId);
+      const wd = getThreadWatchdogSummary(scopeCtx, decorated.workspaceKey, decorated.threadId);
       if (wd) decorated.watchdog = wd;
     }
     return compact ? toCompactThreadRecord(decorated) : decorated;
@@ -9821,20 +10833,21 @@ export function buildCachedStateSnapshot({
           coordinatorId: coordinator?.conversationId || '',
         },
         decoratedList,
-        { reg, locale: appLocale },
+        { reg: scopeCtx, locale: appLocale },
       )
     : [];
 
   let coordinatorTurnStamp = '';
   let decoratedCoordinator = coordinator;
   if (coordinator?.conversationId) {
-    const txModel = extractTranscriptModel(coordinator.conversationId);
+    const txModel = extractTranscriptModel(coordinator.conversationId, '', { cacheOnly: true });
     const cachedCoordLimit =
       Number(threadModelCache.get(coordinator.conversationId)?.usage?.compactLimit) || 0;
     const coordUsage = extractCoordinatorTelemetry(coordinator.conversationId, {
       compactLimitHint: cachedCoordLimit,
       geminiDir: getGeminiDir(),
       fallbackStepCount: Number(coordinator.lastStepCount) || 0,
+      cacheOnly: true,
     });
     if (coordUsage) {
       decoratedCoordinator = { ...coordinator, usage: coordUsage };
@@ -9848,11 +10861,11 @@ export function buildCachedStateSnapshot({
   }
 
   const watchdogSummary = scopeKey
-    ? buildWatchdogBoardSummary(reg, loadSettings(), scopeKey, workspacePathResolved)
+    ? buildWatchdogBoardSummary(scopeCtx, loadSettings(), scopeKey, workspacePathResolved)
     : null;
 
   const tasksPayload = scopeKey
-    ? buildStateTasksPayload(reg, scopeKey, decoratedList)
+    ? buildStateTasksPayload(scopeCtx, scopeKey, decoratedList)
     : { tasks: [], tasksDigest: '0:0:empty', archivedTasksCount: 0 };
 
   return {
@@ -9890,7 +10903,11 @@ function assertCoordinatorScopeForMemoryWrite(reg, scopeKey, { coordinatorId = '
     .map((x) => String(x || '').trim())
     .filter(Boolean);
   if (!callerIds.length || !scopeKey) return;
-  for (const c of Object.values(reg.coordinators || {})) {
+  const coordsObj =
+    !reg || reg.__isDbScopeContext
+      ? queryAllCoordinators(reg?.__db || openStoreDb())
+      : reg.coordinators || {};
+  for (const c of Object.values(coordsObj)) {
     if (!c || !c.conversationId) continue;
     if (callerIds.includes(c.conversationId)) {
       if (c.key && !isSameScopeKey(c.key, scopeKey)) {
@@ -9919,30 +10936,34 @@ function assertStrictCallerScopeMatchesTarget(
     .filter(Boolean);
   const cleanProjId =
     projectId && projectId !== 'outside-of-project' ? String(projectId).trim() : '';
+  const isDbCtx = !reg || Boolean(reg.__isDbScopeContext);
+  const db = isDbCtx ? reg?.__db || openStoreDb() : null;
   if (scopeKey && callerIds.length > 0) {
-    for (const c of Object.values(reg.coordinators || {})) {
-      if (!c || !c.conversationId || !callerIds.includes(c.conversationId)) continue;
-      if (c.key && !isSameScopeKey(c.key, scopeKey)) {
-        const canAdoptProjectCoord = Boolean(
-          allowUnboundProjectCoordAdoption &&
-            !coordinator &&
-            c.key.startsWith('project:') &&
-            !c.workspacePath &&
-            !c.repoRoot &&
-            (!cleanProjId || !c.projectId || c.projectId === cleanProjId),
-        );
-        if (!canAdoptProjectCoord) {
-          throw new Error(
-            `Cross-project access denied: coordinator "${c.conversationId}" belongs to a different project scope than "${scopeKey}".`,
+    for (const cid of callerIds) {
+      const matchedCoords = isDbCtx
+        ? [queryCoordinatorByConversationId(db, cid)?.coordinator].filter(Boolean)
+        : Object.values(reg.coordinators || {}).filter((c) => c && c.conversationId === cid);
+      for (const c of matchedCoords) {
+        if (c.key && !isSameScopeKey(c.key, scopeKey)) {
+          const canAdoptProjectCoord = Boolean(
+            allowUnboundProjectCoordAdoption &&
+              !coordinator &&
+              c.key.startsWith('project:') &&
+              !c.workspacePath &&
+              !c.repoRoot &&
+              (!cleanProjId || !c.projectId || c.projectId === cleanProjId),
           );
+          if (!canAdoptProjectCoord) {
+            throw new Error(
+              `Cross-project access denied: coordinator "${c.conversationId}" belongs to a different project scope than "${scopeKey}".`,
+            );
+          }
         }
       }
-    }
-    for (const cid of callerIds) {
-      const foreignThread = Object.values(reg.threads || {}).find(
-        (t) => t?.conversationId === cid && t.workspaceKey && !isSameScopeKey(t.workspaceKey, scopeKey),
-      );
-      if (foreignThread) {
+      const thr = isDbCtx
+        ? queryThreadByConversationId(db, cid, { includeTaskPrompt: false })
+        : Object.values(reg.threads || {}).find((t) => t?.conversationId === cid);
+      if (thr && thr.workspaceKey && !isSameScopeKey(thr.workspaceKey, scopeKey)) {
         throw new Error(
           `Cross-project access denied: conversation "${cid}" belongs to a different project scope than "${scopeKey}".`,
         );
@@ -9959,10 +10980,12 @@ function assertStrictCallerScopeMatchesTarget(
         `Cross-project access denied: project "${cleanProjId}" does not match coordinator project "${coordinator.projectId}".`,
       );
     }
-    const foreignProjCoord = Object.values(reg.coordinators || {}).find(
-      (c) => c?.projectId === cleanProjId && c?.key && !isSameScopeKey(c.key, scopeKey),
-    );
-    if (foreignProjCoord) {
+    const foreignProjCoord = isDbCtx
+      ? queryCoordinatorByProjectId(db, cleanProjId)?.coordinator || null
+      : Object.values(reg.coordinators || {}).find(
+          (c) => c?.projectId === cleanProjId && c?.key && !isSameScopeKey(c.key, scopeKey),
+        );
+    if (foreignProjCoord && foreignProjCoord.key && !isSameScopeKey(foreignProjCoord.key, scopeKey)) {
       throw new Error(
         `Cross-project access denied: project "${cleanProjId}" belongs to a different scope than "${scopeKey}".`,
       );
@@ -9972,8 +10995,12 @@ function assertStrictCallerScopeMatchesTarget(
 
 function broadcastMemoryToActiveWorktrees(reg, scope) {
   const repoRoot = scope.info?.mainRepoRoot || scope.info?.repoRoot || scope.baseDir || '';
-  for (const t of Object.values(reg.threads || {})) {
-    if (!t.archived && t.workspaceKey === scope.scopeKey && t.worktreePath) {
+  const activeThreads =
+    !reg || reg.__isDbScopeContext
+      ? queryActiveThreadsByScope(reg?.__db || openStoreDb(), scope.scopeKey, { includeTaskPrompt: false })
+      : Object.values(reg.threads || {}).filter((t) => !t.archived && t.workspaceKey === scope.scopeKey);
+  for (const t of activeThreads) {
+    if (!t.archived && isSameScopeKey(t.workspaceKey, scope.scopeKey) && t.worktreePath) {
       try {
         syncRulesIntoWorktree({
           repoRoot,
@@ -10622,9 +11649,10 @@ async function resolveThreadRepoRoot(t, reg) {
 async function resolveCleanupBaseRef(repoRoot, preferredRefOrOpts = '') {
   const opts =
     preferredRefOrOpts && typeof preferredRefOrOpts === 'object'
-      ? preferredRefOrOpts
-      : { preferredRef: preferredRefOrOpts };
-  return resolveBaseBranchRef(repoRoot, opts);
+      ? { ...preferredRefOrOpts, force: true }
+      : { preferredRef: preferredRefOrOpts, force: true };
+  const resolved = await resolveBaseBranchRef(repoRoot, opts);
+  return resolved?.ref || '';
 }
 
 async function getCheckedOutWorktreeBranches(repoRoot) {
@@ -10745,17 +11773,28 @@ async function tryDeleteThreadBranch({
 }
 
 function clearThreadWorktreeFields(threadId, convId) {
-  return mutateRegistry((freshReg) => {
-    const freshT =
-      freshReg.threads[threadId] ||
-      Object.values(freshReg.threads).find((x) => x.conversationId === convId);
-    if (freshT) {
-      freshT.worktreePath = '';
-      freshT.git = null;
-      freshT.updatedAt = new Date().toISOString();
-      return freshT;
+  const db = openStoreDb();
+  const nowIso = new Date().toISOString();
+  return runInWriteTransaction(db, (txDb) => {
+    let target = threadId
+      ? queryThreadById(txDb, threadId, { includeTaskPrompt: false })
+      : null;
+    if (!target && convId) {
+      target = queryThreadByConversationId(txDb, convId, { includeTaskPrompt: false });
     }
-    return null;
+    if (!target?.threadId) return null;
+    const res = updateThreadFieldsOptimistic(
+      txDb,
+      target.threadId,
+      (freshT) => {
+        freshT.worktreePath = '';
+        freshT.git = null;
+        freshT.updatedAt = nowIso;
+        return freshT;
+      },
+      { nowIso },
+    );
+    return res?.thread || null;
   });
 }
 
@@ -10816,6 +11855,8 @@ async function finalizeWorktreeRemoval({
     worktreePath: '',
     git: null,
   };
+  invalidateWorktreeGitCache(worktreePath);
+  if (repoRoot) invalidateWorktreeGitCache(repoRoot);
   return makeCleanupResult(updated, {
     worktreeRemoved: true,
     branchDeleted,
@@ -10848,8 +11889,9 @@ export async function cleanupThreadWorktree(threadIdOrOpts, optsArg = {}) {
     throw new Error('`threadId` is required.');
   }
 
-  const reg = loadRegistry();
-  assertNotRetiredCoordinator(reg, {
+  const db = openStoreDb();
+  const dbCtx = { __isDbScopeContext: true, __db: db, coordinators: {} };
+  assertNotRetiredCoordinator(dbCtx, {
     coordinatorId: coordinatorId || opts?.coordinatorId || '',
     conversationId: conversationId || opts?.conversationId || '',
   });
@@ -10861,7 +11903,7 @@ export async function cleanupThreadWorktree(threadIdOrOpts, optsArg = {}) {
     conversationId,
     projectId,
     requireScope: Boolean(requireScope),
-    reg,
+    reg: dbCtx,
   });
 
   const worktreePath = t.worktreePath || '';
@@ -10890,8 +11932,8 @@ export async function cleanupThreadWorktree(threadIdOrOpts, optsArg = {}) {
     });
   }
 
-  const repoRoot = await resolveThreadRepoRoot(t, reg);
-  const coordDefaultBranch = resolveThreadCoordDefaultBranch(t, reg);
+  const repoRoot = await resolveThreadRepoRoot(t, dbCtx);
+  const coordDefaultBranch = resolveThreadCoordDefaultBranch(t, dbCtx);
 
   // Already-missing directory: prune stale Git worktree metadata and clear registry
   if (!existsSync(worktreePath)) {
@@ -10930,6 +11972,8 @@ export async function cleanupThreadWorktree(threadIdOrOpts, optsArg = {}) {
       worktreePath: '',
       git: null,
     };
+    invalidateWorktreeGitCache(worktreePath);
+    if (repoRoot) invalidateWorktreeGitCache(repoRoot);
     return makeCleanupResult(updated, {
       branchDeleted,
       pruned: true,
@@ -11110,8 +12154,9 @@ export async function archiveThread(threadIdOrOpts, optsArg = {}) {
     throw new Error('`threadId` is required.');
   }
 
-  const reg = loadRegistry();
-  assertNotRetiredCoordinator(reg, {
+  const db = openStoreDb();
+  const dbCtx = { __isDbScopeContext: true, __db: db, coordinators: {} };
+  assertNotRetiredCoordinator(dbCtx, {
     coordinatorId: coordinatorId || opts?.coordinatorId || '',
     conversationId: conversationId || opts?.conversationId || '',
   });
@@ -11123,7 +12168,7 @@ export async function archiveThread(threadIdOrOpts, optsArg = {}) {
     conversationId,
     projectId,
     requireScope: Boolean(requireScope),
-    reg,
+    reg: dbCtx,
   });
 
   const isCodex = getThreadEngineType(t) === 'codex';
@@ -11145,6 +12190,7 @@ export async function archiveThread(threadIdOrOpts, optsArg = {}) {
   const wasRunningAtArchive =
     t.runState === 'RUN_STATE_RUNNING' || Boolean(t.hasPendingBgTask);
   t.archived = true;
+  t.archivedAt = archivedAt;
   t.updatedAt = archivedAt;
   if (t.runState === 'RUN_STATE_RUNNING') {
     t.runState = 'RUN_STATE_IDLE';
@@ -11208,60 +12254,90 @@ export async function archiveThread(threadIdOrOpts, optsArg = {}) {
   }
 
   seenRunningThreadIds.delete(t.threadId);
-  mutateRegistry((freshReg) => {
-    const freshT =
-      freshReg.threads[t.threadId] ||
-      Object.values(freshReg.threads).find((x) => x.conversationId === t.conversationId);
-    if (freshT) {
-      // Preserve `taskId` and `taskLinkUpdatedAt` so archived threads remain linked in Coordinator task timelines
-      freshT.archived = true;
-      freshT.updatedAt = archivedAt;
-      if (freshT.runState === 'RUN_STATE_RUNNING') {
-        freshT.runState = 'RUN_STATE_IDLE';
-        if (!freshT.lastCompletedAt) freshT.lastCompletedAt = archivedAt;
-      }
-      if (isCodex && t.codex) {
-        freshT.codex = { ...(freshT.codex || {}), ...t.codex };
-      }
-      freshT.hasPendingBgTask = false;
-      freshT.activeTool = '';
-      freshT.activeToolObj = null;
-      freshT.bucket = 'archived';
-      freshT.waitingReason = '';
-      if (archivedLiveAct.lastSummary && !freshT.lastSummary) {
-        freshT.lastSummary = archivedLiveAct.lastSummary;
-      }
-      if (archivedLiveAct.toolStepCount > 0 && !(Number(freshT.toolStepCount) > 0)) {
-        freshT.toolStepCount = archivedLiveAct.toolStepCount;
-      }
-      if (archivedLiveAct.stepsProgress && !freshT.stepsProgress) {
-        freshT.stepsProgress = archivedLiveAct.stepsProgress;
-      }
-      if (archivedLiveAct.stepsList && !freshT.stepsList) {
-        freshT.stepsList = archivedLiveAct.stepsList;
-      }
-      if (t.modelDisplayName && !freshT.modelDisplayName) {
-        freshT.modelDisplayName = t.modelDisplayName;
-      }
-      if (t.resolvedModel && !freshT.resolvedModel) {
-        freshT.resolvedModel = t.resolvedModel;
-      }
-      if (t.modelEnum && !freshT.modelEnum) {
-        freshT.modelEnum = t.modelEnum;
-      }
-      if (t.usage && !freshT.usage) {
-        freshT.usage = t.usage;
-      }
-      if (frozenDuration) {
-        freshT.duration = frozenDuration;
-      } else if (freshT.duration?.activeRunStartedAt) {
-        freshT.duration = freezeDurationSnapshot(freshT.duration);
-      }
-      clearThreadWatchdogInReg(freshReg, {
-        workspaceKey: freshT.workspaceKey,
-        threadId: freshT.threadId,
-        nowIso: archivedAt,
-      });
+  await runInWriteTransactionAsync(db, (txDb) => {
+    const res = updateThreadFieldsOptimistic(
+      txDb,
+      t.threadId,
+      (freshT) => {
+        freshT.archived = true;
+        freshT.archivedAt = archivedAt;
+        freshT.updatedAt = archivedAt;
+        if (freshT.runState === 'RUN_STATE_RUNNING') {
+          freshT.runState = 'RUN_STATE_IDLE';
+          if (!freshT.lastCompletedAt) freshT.lastCompletedAt = archivedAt;
+        }
+        if (isCodex && t.codex) {
+          freshT.codex = { ...(freshT.codex || {}), ...t.codex };
+        }
+        freshT.hasPendingBgTask = false;
+        freshT.activeTool = '';
+        freshT.activeToolObj = null;
+        freshT.bucket = 'archived';
+        freshT.waitingReason = '';
+        if (archivedLiveAct.lastSummary && !freshT.lastSummary) {
+          freshT.lastSummary = archivedLiveAct.lastSummary;
+        }
+        if (archivedLiveAct.toolStepCount > 0 && !(Number(freshT.toolStepCount) > 0)) {
+          freshT.toolStepCount = archivedLiveAct.toolStepCount;
+        }
+        if (archivedLiveAct.stepsProgress && !freshT.stepsProgress) {
+          freshT.stepsProgress = archivedLiveAct.stepsProgress;
+        }
+        if (archivedLiveAct.stepsList && !freshT.stepsList) {
+          freshT.stepsList = archivedLiveAct.stepsList;
+        }
+        if (t.modelDisplayName && !freshT.modelDisplayName) {
+          freshT.modelDisplayName = t.modelDisplayName;
+        }
+        if (t.resolvedModel && !freshT.resolvedModel) {
+          freshT.resolvedModel = t.resolvedModel;
+        }
+        if (t.modelEnum && !freshT.modelEnum) {
+          freshT.modelEnum = t.modelEnum;
+        }
+        if (t.usage && !freshT.usage) {
+          freshT.usage = t.usage;
+        }
+        if (frozenDuration) {
+          freshT.duration = frozenDuration;
+        } else if (freshT.duration?.activeRunStartedAt) {
+          freshT.duration = freezeDurationSnapshot(freshT.duration);
+        }
+        return freshT;
+      },
+      { nowIso: archivedAt },
+    );
+    const archivedScopeKey = res?.thread?.workspaceKey || t.workspaceKey || '';
+    if (archivedScopeKey) {
+      mutateWatchdogThreadInDb(
+        txDb,
+        archivedScopeKey,
+        res?.thread?.threadId || t.threadId,
+        (cur) => {
+          if (!cur) return null;
+          return {
+            ...cur,
+            state: 'cleared',
+            stalled: false,
+            stallReason: '',
+            stallFingerprint: '',
+            stalledSinceAt: '',
+            stalledDurationMs: 0,
+            mismatchSinceAt: '',
+            pendingDelivery: false,
+            pendingDeliveryReason: '',
+            pendingDeliveryPayload: null,
+            deliveryState: '',
+            deliveryClaimToken: '',
+            deliveryClaimedAt: '',
+            deliveryClaimOwner: '',
+            snoozedUntil: '',
+            snoozedFingerprint: '',
+            updatedAt: archivedAt,
+          };
+        },
+        { createScopeIfMissing: false, nowIso: archivedAt },
+      );
     }
   });
   t.hasPendingBgTask = false;
@@ -11290,23 +12366,40 @@ export async function archiveThread(threadIdOrOpts, optsArg = {}) {
   if (removeWorktree && t.worktreePath) {
     cleanup = await cleanupThreadWorktree(t.threadId, { forceWorktree, deleteBranch });
   }
+  if (t.worktreePath) {
+    invalidateWorktreeGitCache(t.worktreePath);
+  }
 
   const finalThread =
-    mutateRegistry((freshReg) => {
-      const rec =
-        freshReg.threads[t.threadId] ||
-        Object.values(freshReg.threads).find((x) => x.conversationId === t.conversationId);
-      if (!rec) return null;
-      if (!rec.archived) {
-        rec.archived = true;
-        rec.updatedAt = new Date().toISOString();
-      }
-      return { ...rec };
-    }) ||
+    (await runInWriteTransactionAsync(db, (txDb) =>
+      updateThreadFieldsOptimistic(
+        txDb,
+        t.threadId,
+        (rec) => {
+          if (!rec.archived || !rec.archivedAt) {
+            rec.archived = true;
+            rec.archivedAt = rec.archivedAt || archivedAt;
+            rec.updatedAt = archivedAt;
+            return rec;
+          }
+          return null;
+        },
+        { nowIso: new Date().toISOString() },
+      ),
+    ))?.thread ||
+    queryThreadById(db, t.threadId, { includeTaskPrompt: true }) ||
     cleanup.thread ||
     t;
 
-  const decoratedThread = decorateThreadRecord(finalThread, loadRegistry());
+  const decCtx = finalThread.workspaceKey
+    ? loadScopeContextFromDb(finalThread.workspaceKey, {
+        db,
+        includeActiveThreads: false,
+        includeTasks: true,
+        includeArchivedTasks: true,
+      })
+    : dbCtx;
+  const decoratedThread = decorateThreadRecord(finalThread, decCtx);
   pruneSyncClaimsForThread(decoratedThread.threadId);
   return {
     ok: true,
@@ -11565,13 +12658,15 @@ function assertScopedCallerIdentity(
     const matchesScopeThread = Boolean(
       !thread &&
         targetScopeKey &&
-        Object.values(reg.threads || {}).some(
-          (x) =>
-            x &&
-            x.workspaceKey &&
-            isSameScopeKey(x.workspaceKey, targetScopeKey) &&
-            (x.coordinatorId === cleanCoordId || x.conversationId === cleanCoordId),
-        ),
+        (reg?.__isDbScopeContext
+          ? hasScopeThreadMatchingCallerInDb(reg.__db || openStoreDb(), targetScopeKey, cleanCoordId)
+          : Object.values(reg.threads || {}).some(
+              (x) =>
+                x &&
+                x.workspaceKey &&
+                isSameScopeKey(x.workspaceKey, targetScopeKey) &&
+                (x.coordinatorId === cleanCoordId || x.conversationId === cleanCoordId),
+            )),
     );
     if (!matchesScopeCoord && !matchesThreadCoord && !matchesScopeThread) {
       const subject = thread?.threadId
@@ -11718,14 +12813,13 @@ export async function listScopedSlashCommands({
   };
 }
 
-function resolveWorkerAgentSpecForConversation(conversationId) {
-  const latestReg = loadRegistry({ bypassCache: true });
-  const isCoordinatorTarget = Object.values(latestReg.coordinators || {}).some(
-    (c) =>
-      c &&
-      (c.conversationId === conversationId ||
-        (Array.isArray(c.retiredCoordinatorIds) &&
-          c.retiredCoordinatorIds.includes(conversationId))),
+function resolveWorkerAgentSpecForConversation(conversationId, db = null) {
+  const cid = String(conversationId || '').trim();
+  if (!cid) return WORKER_UPDATE_STEPS_AGENT_SPEC;
+  const activeDb = db || openStoreDb();
+  const isCoordinatorTarget = Boolean(
+    queryCoordinatorByConversationId(activeDb, cid) ||
+      queryRetiredCoordinator(activeDb, cid).length > 0,
   );
   return isCoordinatorTarget ? undefined : WORKER_UPDATE_STEPS_AGENT_SPEC;
 }
@@ -11958,6 +13052,89 @@ async function resolveConcreteFollowUpModelForThread(thread) {
   return null;
 }
 
+function buildDecorateCtxForThread(db, thread, fallbackDbCtx = null) {
+  const scopeKey = String(thread?.workspaceKey || '').trim();
+  if (!scopeKey) {
+    return (
+      fallbackDbCtx || {
+        __isDbScopeContext: true,
+        __db: db,
+        coordinators: {},
+        threads: {},
+        tasks: {},
+      }
+    );
+  }
+  const hasExplicitSeq = parsePositiveSeq(thread?.projectSeq) > 0;
+  return loadScopeContextFromDb(scopeKey, {
+    db,
+    includeActiveThreads: !hasExplicitSeq,
+    includeTasks: Boolean(thread?.taskId),
+    includeTaskPrompt: false,
+  });
+}
+
+function applyCommonFollowUpSendFields(freshT, text, nowIso) {
+  const pending = Array.isArray(freshT.pendingUserMessages) ? freshT.pendingUserMessages : [];
+  pending.push({ id: `pm-${Date.now()}`, text, createdAt: nowIso });
+  freshT.pendingUserMessages = pending.slice(-8);
+  if (freshT.archived || freshT.archivedAt) {
+    freshT.archived = false;
+    freshT.archivedAt = '';
+  }
+  clearManualCancelFieldsInRecord(freshT, nowIso);
+  freshT.stepsProgress = null;
+  freshT.stepsList = null;
+  freshT.activeTool = '';
+  freshT.activeToolObj = null;
+  freshT.toolStepCount = 0;
+  freshT.runState = 'RUN_STATE_RUNNING';
+  freshT.bucket = 'working';
+  freshT.waitingReason = '';
+  freshT.updatedAt = nowIso;
+  if (!freshT.duration || !freshT.duration.activeRunStartedAt) {
+    freshT.duration = startActiveDurationTurn(freshT.duration, nowIso);
+  }
+}
+
+function persistFollowUpSendInDb(db, targetThread, text, nowIso, applyBranchFields = null) {
+  return runInWriteTransactionAsync(db, (txDb) => {
+    const freshT =
+      queryThreadById(txDb, targetThread.threadId, { includeTaskPrompt: true }) ||
+      (targetThread.conversationId
+        ? queryThreadByConversationId(txDb, targetThread.conversationId, {
+            includeTaskPrompt: true,
+          })
+        : null);
+    if (!freshT) return targetThread;
+    if (typeof applyBranchFields === 'function') {
+      applyBranchFields(freshT);
+    }
+    applyCommonFollowUpSendFields(freshT, text, nowIso);
+    const upRes = upsertThreadInDb(txDb, freshT, { nowIso });
+    const savedT = upRes?.thread || freshT;
+    if (savedT.workspaceKey) {
+      mutateWatchdogThreadInDb(
+        txDb,
+        savedT.workspaceKey,
+        savedT.threadId,
+        (wdCur) => {
+          if (!wdCur) return null;
+          return {
+            ...buildClearedWatchdogEntry(nowIso),
+            state: 'watching',
+            lastProgressAt: nowIso,
+            lastObservedUpdatedAt: nowIso,
+            updatedAt: nowIso,
+          };
+        },
+        { createScopeIfMissing: false, nowIso },
+      );
+    }
+    return savedT;
+  });
+}
+
 export async function sendThreadMessage({
   threadId,
   message,
@@ -11982,8 +13159,9 @@ export async function sendThreadMessage({
     throw new Error('Both `threadId` and `message` are required.');
   }
 
-  const reg = loadRegistry();
-  assertNotRetiredCoordinator(reg, { coordinatorId, conversationId });
+  const db = openStoreDb();
+  const dbCtx = { __isDbScopeContext: true, __db: db };
+  assertNotRetiredCoordinator(dbCtx, { coordinatorId, conversationId });
   const { thread: t, scope } = await resolveScopedThreadTarget({
     threadId,
     workspacePath: workspacePath || workspace,
@@ -11992,14 +13170,23 @@ export async function sendThreadMessage({
     conversationId,
     projectId,
     requireScope: Boolean(requireScope),
-    reg,
+    reg: dbCtx,
   });
   const targetScopeKey = t.workspaceKey || scope?.scopeKey || '';
-  assertScopedCallerIdentity(reg, targetScopeKey, {
+  assertScopedCallerIdentity(dbCtx, targetScopeKey, {
     coordinatorId,
     conversationId,
     thread: t,
   });
+
+  if (isTaskDossierRefreshThread(t)) {
+    const err = new Error(
+      `Thread "${getThreadDisplayId(t) || t.threadId}" is an internal background task dossier refresh session and cannot receive follow-up messages (fail-closed).`,
+    );
+    err.code = 'internal_thread_forbidden';
+    err.statusCode = 400;
+    throw err;
+  }
 
   const effectiveWorkDir =
     (t.worktreePath && existsSync(t.worktreePath) ? t.worktreePath : '') ||
@@ -12028,10 +13215,10 @@ export async function sendThreadMessage({
     }
     codexSendInFlightThreads.add(t.threadId);
     try {
-      const latestReg = loadRegistry({ bypassCache: true });
       const latestThread =
-        latestReg.threads?.[t.threadId] ||
-        Object.values(latestReg.threads || {}).find((x) => x.conversationId === t.conversationId) ||
+        queryThreadById(db, t.threadId, { includeTaskPrompt: true }) ||
+        (t.conversationId &&
+          queryThreadByConversationId(db, t.conversationId, { includeTaskPrompt: true })) ||
         t;
       const latestWtCheck = assertCodexWorktreeAvailableForFollowUp(
         latestThread,
@@ -12099,14 +13286,7 @@ export async function sendThreadMessage({
       });
       const now = new Date().toISOString();
       seenRunningThreadIds.add(latestThread.threadId);
-      const updatedThread = mutateRegistry((freshReg) => {
-        const freshT =
-          freshReg.threads[latestThread.threadId] ||
-          Object.values(freshReg.threads).find((x) => x.conversationId === latestThread.conversationId);
-        if (!freshT) return latestThread;
-        const pending = Array.isArray(freshT.pendingUserMessages) ? freshT.pendingUserMessages : [];
-        pending.push({ id: `pm-${Date.now()}`, text, createdAt: now });
-        freshT.pendingUserMessages = pending.slice(-8);
+      const updatedThread = await persistFollowUpSendInDb(db, latestThread, text, now, (freshT) => {
         freshT.engine = 'codex';
         freshT.codex = {
           ...(freshT.codex || {}),
@@ -12133,36 +13313,17 @@ export async function sendThreadMessage({
         if (resumeOut.modelDisplayName) freshT.modelDisplayName = resumeOut.modelDisplayName;
         if (resumeOut.resolvedModel) freshT.resolvedModel = resumeOut.resolvedModel;
         delete freshT.pendingModelSwitch;
-        if (freshT.archived) {
-          freshT.archived = false;
-        }
-        clearManualCancelFieldsInRecord(freshT, now);
         if (String(freshT.lastSummary || '').startsWith('[Codex 异常退出]')) {
           freshT.lastSummary = '';
         }
-        freshT.stepsProgress = null;
-        freshT.stepsList = null;
-        freshT.activeTool = '';
-        freshT.activeToolObj = null;
-        freshT.toolStepCount = 0;
-        freshT.runState = 'RUN_STATE_RUNNING';
-        freshT.bucket = 'working';
-        freshT.waitingReason = '';
-        freshT.updatedAt = now;
-        if (!freshT.duration || !freshT.duration.activeRunStartedAt) {
-          freshT.duration = startActiveDurationTurn(freshT.duration, now);
-        }
-        resetThreadWatchdogOnMessageInReg(freshReg, {
-          workspaceKey: freshT.workspaceKey,
-          threadId: freshT.threadId,
-          nowIso: now,
-        });
-        return freshT;
       });
       return {
         ok: true,
         ...(resolvedSkill ? { triggeredSkill: resolvedSkill.command } : {}),
-        thread: decorateThreadRecord(updatedThread, loadRegistry()),
+        thread: decorateThreadRecord(
+          updatedThread,
+          buildDecorateCtxForThread(db, updatedThread, dbCtx),
+        ),
       };
     } finally {
       codexSendInFlightThreads.delete(t.threadId);
@@ -12186,7 +13347,7 @@ export async function sendThreadMessage({
           ? cachedGenCount
           : -1;
 
-    const workerAgentSpec = resolveWorkerAgentSpecForConversation(t.conversationId);
+    const workerAgentSpec = resolveWorkerAgentSpecForConversation(t.conversationId, db);
     try {
       await sendUserCascadeMessage(t.conversationId, deliveredText, {
         model: override.modelId,
@@ -12214,14 +13375,10 @@ export async function sendThreadMessage({
     }
     let unarchivedInMutate = false;
     seenRunningThreadIds.add(t.threadId);
-    const updatedThread = mutateRegistry((freshReg) => {
-      const freshT =
-        freshReg.threads[t.threadId] ||
-        Object.values(freshReg.threads).find((x) => x.conversationId === t.conversationId);
-      if (!freshT) return t;
-      const pending = Array.isArray(freshT.pendingUserMessages) ? freshT.pendingUserMessages : [];
-      pending.push({ id: `pm-${Date.now()}`, text, createdAt: now });
-      freshT.pendingUserMessages = pending.slice(-8);
+    const updatedThread = await persistFollowUpSendInDb(db, t, text, now, (freshT) => {
+      if (freshT.archived || freshT.archivedAt) {
+        unarchivedInMutate = Boolean(freshT.archived);
+      }
       const overrideAlias = String(override.modelOrAlias?.alias || '').trim();
       const isPureAliasOverride = Boolean(
         overrideAlias && !override.modelEnum && !override.modelId,
@@ -12244,29 +13401,6 @@ export async function sendThreadMessage({
         baselineGenMetaCount,
         requestedAt: now,
       };
-      if (freshT.archived) {
-        unarchivedInMutate = true;
-        freshT.archived = false;
-      }
-      clearManualCancelFieldsInRecord(freshT, now);
-      freshT.stepsProgress = null;
-      freshT.stepsList = null;
-      freshT.activeTool = '';
-      freshT.activeToolObj = null;
-      freshT.toolStepCount = 0;
-      freshT.runState = 'RUN_STATE_RUNNING';
-      freshT.bucket = 'working';
-      freshT.waitingReason = '';
-      freshT.updatedAt = now;
-      if (!freshT.duration || !freshT.duration.activeRunStartedAt) {
-        freshT.duration = startActiveDurationTurn(freshT.duration, now);
-      }
-      resetThreadWatchdogOnMessageInReg(freshReg, {
-        workspaceKey: freshT.workspaceKey,
-        threadId: freshT.threadId,
-        nowIso: now,
-      });
-      return freshT;
     });
     if (unarchivedInMutate && !wasArchivedBefore) {
       await withSoftTimeout(
@@ -12297,18 +13431,22 @@ export async function sendThreadMessage({
     return {
       ok: true,
       ...(resolvedSkill ? { triggeredSkill: resolvedSkill.command } : {}),
-      thread: decorateThreadRecord(updatedThread, loadRegistry()),
+      thread: decorateThreadRecord(
+        updatedThread,
+        buildDecorateCtxForThread(db, updatedThread, dbCtx),
+      ),
     };
   }
 
   let delivered = false;
   let resolvedFollowUpModel = null;
   if (resolveLsEndpoint()) {
-    if (resolveWorkerAgentSpecForConversation(t.conversationId)) {
+    if (resolveWorkerAgentSpecForConversation(t.conversationId, db)) {
       resolvedFollowUpModel = await resolveConcreteFollowUpModelForThread(t);
     }
+    // Re-check live indexed coordinator table after await to block mid-flight coordinator bind races
     const workerAgentSpec = resolvedFollowUpModel
-      ? resolveWorkerAgentSpecForConversation(t.conversationId)
+      ? resolveWorkerAgentSpecForConversation(t.conversationId, db)
       : undefined;
     const followUpSendOpts =
       workerAgentSpec && resolvedFollowUpModel
@@ -12360,14 +13498,10 @@ export async function sendThreadMessage({
   }
   let unarchivedInMutate = false;
   seenRunningThreadIds.add(t.threadId);
-  const updatedThread = mutateRegistry((freshReg) => {
-    const freshT =
-      freshReg.threads[t.threadId] ||
-      Object.values(freshReg.threads).find((x) => x.conversationId === t.conversationId);
-    if (!freshT) return t;
-    const pending = Array.isArray(freshT.pendingUserMessages) ? freshT.pendingUserMessages : [];
-    pending.push({ id: `pm-${Date.now()}`, text, createdAt: now });
-    freshT.pendingUserMessages = pending.slice(-8);
+  const updatedThread = await persistFollowUpSendInDb(db, t, text, now, (freshT) => {
+    if (freshT.archived || freshT.archivedAt) {
+      unarchivedInMutate = Boolean(freshT.archived);
+    }
     if (
       delivered &&
       !freshT.modelEnum &&
@@ -12377,29 +13511,6 @@ export async function sendThreadMessage({
     ) {
       freshT.modelEnum = resolvedFollowUpModel.modelEnum;
     }
-    if (freshT.archived) {
-      unarchivedInMutate = true;
-      freshT.archived = false;
-    }
-    clearManualCancelFieldsInRecord(freshT, now);
-    freshT.stepsProgress = null;
-    freshT.stepsList = null;
-    freshT.activeTool = '';
-    freshT.activeToolObj = null;
-    freshT.toolStepCount = 0;
-    freshT.runState = 'RUN_STATE_RUNNING';
-    freshT.bucket = 'working';
-    freshT.waitingReason = '';
-    freshT.updatedAt = now;
-    if (!freshT.duration || !freshT.duration.activeRunStartedAt) {
-      freshT.duration = startActiveDurationTurn(freshT.duration, now);
-    }
-    resetThreadWatchdogOnMessageInReg(freshReg, {
-      workspaceKey: freshT.workspaceKey,
-      threadId: freshT.threadId,
-      nowIso: now,
-    });
-    return freshT;
   });
   if (wasArchivedBefore || unarchivedInMutate) {
     threadModelCache.delete(updatedThread.conversationId);
@@ -12415,7 +13526,10 @@ export async function sendThreadMessage({
   return {
     ok: true,
     ...(resolvedSkill ? { triggeredSkill: resolvedSkill.command } : {}),
-    thread: decorateThreadRecord(updatedThread, loadRegistry()),
+    thread: decorateThreadRecord(
+      updatedThread,
+      buildDecorateCtxForThread(db, updatedThread, dbCtx),
+    ),
   };
 }
 
@@ -12467,7 +13581,8 @@ export async function cancelThread(threadIdOrParams = {}, optsOrDeps = {}, maybe
   const nowFn =
     typeof deps.now === 'function' ? deps.now : () => new Date().toISOString();
 
-  const reg = loadRegistry({ bypassCache: true });
+  const db = openStoreDb();
+  const reg = { __isDbScopeContext: true, __db: db };
   assertNotRetiredCoordinator(reg, {
     coordinatorId: cleanCoordId,
     conversationId: cleanConvId,
@@ -12647,10 +13762,12 @@ export async function cancelThread(threadIdOrParams = {}, optsOrDeps = {}, maybe
     ) || t.duration || null,
   );
 
-  const mutateOutcome = mutateRegistry((freshReg) => {
+  const mutateOutcome = await runInWriteTransactionAsync(db, (txDb) => {
     const freshT =
-      freshReg.threads[t.threadId] ||
-      Object.values(freshReg.threads || {}).find((x) => x.conversationId === t.conversationId);
+      queryThreadById(txDb, t.threadId, { includeTaskPrompt: true }) ||
+      (t.conversationId
+        ? queryThreadByConversationId(txDb, t.conversationId, { includeTaskPrompt: true })
+        : null);
     if (!freshT) return { missing: true };
     if (freshT.archived) {
       return { concurrentlyArchived: true, thread: { ...freshT } };
@@ -12734,23 +13851,39 @@ export async function cancelThread(threadIdOrParams = {}, optsOrDeps = {}, maybe
       );
     }
 
-    if (freshT.workspaceKey) {
-      clearThreadWatchdogInReg(freshReg, {
-        workspaceKey: freshT.workspaceKey,
-        threadId: freshT.threadId,
-        nowIso: effectiveCanceledAt,
-      });
+    const upRes = upsertThreadInDb(txDb, freshT, { nowIso: effectiveCanceledAt });
+    const savedT = upRes?.thread || { ...freshT };
+    if (savedT.workspaceKey) {
+      mutateWatchdogThreadInDb(
+        txDb,
+        savedT.workspaceKey,
+        savedT.threadId,
+        (cur) => {
+          if (!cur || cur.state === 'cleared') return null;
+          return buildClearedWatchdogEntry(effectiveCanceledAt);
+        },
+        { createScopeIfMissing: false, nowIso: effectiveCanceledAt },
+      );
     }
-    return { updated: true, thread: { ...freshT } };
+    return { updated: true, thread: savedT };
   });
 
   if (mutateOutcome?.concurrentlyArchived) {
     throw new Error(`Cannot cancel archived thread "${displayId}".`);
   }
 
-  const latestReg = loadRegistry({ bypassCache: true });
-  const finalThread = mutateOutcome?.thread || latestReg.threads?.[t.threadId] || t;
-  const decoratedThread = decorateThreadRecord(finalThread, latestReg);
+  const finalThread =
+    mutateOutcome?.thread ||
+    queryThreadById(db, t.threadId, { includeTaskPrompt: true }) ||
+    t;
+  const canceledWtPath = finalThread?.worktreePath || t.worktreePath || '';
+  if (!mutateOutcome?.missing && canceledWtPath) {
+    invalidateWorktreeGitCache(canceledWtPath);
+  }
+  const decoratedThread = decorateThreadRecord(
+    finalThread,
+    buildDecorateCtxForThread(db, finalThread, reg),
+  );
   return {
     ok: true,
     action: 'cancel',
@@ -12760,81 +13893,6 @@ export async function cancelThread(threadIdOrParams = {}, optsOrDeps = {}, maybe
     alreadyIdle,
     thread: decoratedThread,
   };
-}
-
-function tryAcquireClaimLock({ claimPath, nowIso, threadId, stepIndex }) {
-  const payload = `${JSON.stringify({ pid: process.pid, at: nowIso })}\n`;
-  try {
-    writeFileSync(claimPath, payload, { flag: 'wx' });
-    return { acquired: true, alreadySynced: false };
-  } catch (err) {
-    if (!err || err.code !== 'EEXIST') throw err;
-  }
-
-  // If the holder already completed delivery and persisted lastSyncedStepIndex, treat as already_synced
-  if (stepIndex >= 0) {
-    const latestReg = loadRegistry({ bypassCache: true });
-    const latestT = latestReg.threads[threadId];
-    if (latestT?.lastSyncedStepIndex === stepIndex) {
-      return { acquired: false, alreadySynced: true };
-    }
-  }
-
-  // Reclaim stale/abandoned claim locks left behind by crashed or hook-killed processes
-  let isStale = false;
-  try {
-    const st = statSync(claimPath);
-    const ageMs = Date.now() - st.mtimeMs;
-    if (ageMs > CLAIM_STALE_MS) {
-      isStale = true;
-    } else if (ageMs > CLAIM_DEAD_PID_MIN_AGE_MS) {
-      try {
-        const parsed = JSON.parse(readFileSync(claimPath, 'utf8'));
-        const ownerPid = Number(parsed?.pid);
-        if (
-          Number.isInteger(ownerPid) &&
-          ownerPid > 0 &&
-          ownerPid !== process.pid &&
-          !isProcessAlive(ownerPid)
-        ) {
-          isStale = true;
-        }
-      } catch {
-        // Legacy or non-JSON claim within TTL; keep waiting
-      }
-    }
-  } catch (statErr) {
-    if (statErr?.code === 'ENOENT') isStale = true;
-  }
-
-  if (isStale) {
-    try {
-      unlinkSync(claimPath);
-    } catch {
-      // Ignore unlink race
-    }
-    try {
-      writeFileSync(claimPath, payload, { flag: 'wx' });
-      return { acquired: true, alreadySynced: false };
-    } catch (retryErr) {
-      if (retryErr && retryErr.code === 'EEXIST') {
-        return { acquired: false, alreadySynced: false };
-      }
-      throw retryErr;
-    }
-  }
-
-  return { acquired: false, alreadySynced: false };
-}
-
-function releaseClaims(claimPaths) {
-  for (const cp of claimPaths) {
-    try {
-      unlinkSync(cp);
-    } catch {
-      // Ignore cleanup errors
-    }
-  }
 }
 
 function isSuppressedByManualCancel(t, completion = null) {
@@ -12865,147 +13923,744 @@ function isSuppressedByRebindBaseline(t, completion) {
 }
 
 async function handleCodexTurnExit({ threadId, turnSeq = 0, code = null, signal = '', endedAt = '', statusMeta = null }) {
+  const db = openStoreDb();
   const exitIso = endedAt || new Date().toISOString();
   const applyExitUpdate = () => {
     let foundThread = null;
-    mutateRegistry((freshReg) => {
-      const freshT = freshReg.threads?.[threadId] || null;
-      if (!freshT || getThreadEngineType(freshT) !== 'codex') return;
-      foundThread = freshT;
-      const curTurn = Number(freshT.codex?.turnSeq) || 1;
-      if (turnSeq && Number(turnSeq) < curTurn) return;
-      if (!freshT.codex || typeof freshT.codex !== 'object') {
-        freshT.codex = {};
-      }
-      freshT.codex.exitedAt = exitIso;
-      freshT.codex.exitedTurnSeq = Number(turnSeq) || curTurn;
-      freshT.codex.exitCode = code === null || code === undefined ? null : Number(code);
-      freshT.codex.exitSignal = String(signal || '');
+    updateThreadFieldsOptimistic(
+      db,
+      threadId,
+      (freshT) => {
+        if (!freshT || getThreadEngineType(freshT) !== 'codex') return null;
+        foundThread = freshT;
+        const curTurn = Number(freshT.codex?.turnSeq) || 1;
+        if (turnSeq && Number(turnSeq) < curTurn) return null;
+        if (!freshT.codex || typeof freshT.codex !== 'object') {
+          freshT.codex = {};
+        }
+        freshT.codex.exitedAt = exitIso;
+        freshT.codex.exitedTurnSeq = Number(turnSeq) || curTurn;
+        freshT.codex.exitCode = code === null || code === undefined ? null : Number(code);
+        freshT.codex.exitSignal = String(signal || '');
 
-      const act = peekCodexLiveActivity(freshT, {
-        overrideEventsPath: getCodexEventsPath(freshT),
-        runState: 'RUN_STATE_IDLE',
-      });
-      if (act.codexSessionId) {
-        freshT.codex.sessionId = act.codexSessionId;
-      }
-      if (statusMeta && typeof statusMeta === 'object') {
-        if (statusMeta.sessionId) freshT.codex.sessionId = String(statusMeta.sessionId);
-        if (statusMeta.desktopUrl) freshT.codex.desktopUrl = String(statusMeta.desktopUrl);
-        if (statusMeta.statusFile) freshT.codex.statusFile = String(statusMeta.statusFile);
-        if (statusMeta.errorKind) freshT.codex.errorKind = String(statusMeta.errorKind);
-        if (typeof statusMeta.serviceTierVerified === 'boolean') {
-          freshT.codex.serviceTierVerified = statusMeta.serviceTierVerified;
+        const act = peekCodexLiveActivity(freshT, {
+          overrideEventsPath: getCodexEventsPath(freshT),
+          runState: 'RUN_STATE_IDLE',
+        });
+        if (act.codexSessionId) {
+          freshT.codex.sessionId = act.codexSessionId;
         }
-        if (statusMeta.worktree?.used && statusMeta.worktree?.topology === 'multi-repo' && statusMeta.cwd) {
-          freshT.codex.worktreeTopology = 'multi-repo';
-          freshT.worktreePath = String(statusMeta.cwd);
+        if (statusMeta && typeof statusMeta === 'object') {
+          if (statusMeta.sessionId) freshT.codex.sessionId = String(statusMeta.sessionId);
+          if (statusMeta.desktopUrl) freshT.codex.desktopUrl = String(statusMeta.desktopUrl);
+          if (statusMeta.statusFile) freshT.codex.statusFile = String(statusMeta.statusFile);
+          if (statusMeta.errorKind) freshT.codex.errorKind = String(statusMeta.errorKind);
+          if (typeof statusMeta.serviceTierVerified === 'boolean') {
+            freshT.codex.serviceTierVerified = statusMeta.serviceTierVerified;
+          }
+          if (statusMeta.worktree?.used && statusMeta.worktree?.topology === 'multi-repo' && statusMeta.cwd) {
+            freshT.codex.worktreeTopology = 'multi-repo';
+            freshT.worktreePath = String(statusMeta.cwd);
+          }
         }
-      }
-      if (!freshT.codex.desktopUrl && freshT.codex.sessionId) {
-        freshT.codex.desktopUrl = buildCodexDesktopUrl(freshT.codex.sessionId);
-      }
-      if (act.usage) {
-        freshT.usage = act.usage;
-      }
-      freshT.stepsProgress = act.stepsProgress || null;
-      freshT.stepsList = act.stepsList || null;
-      freshT.toolStepCount = act.toolStepCount || 0;
-      freshT.activeTool = '';
-      freshT.activeToolObj = null;
-      freshT.hasPendingBgTask = false;
-      if (!freshT.canceledAt) {
-        freshT.runState = 'RUN_STATE_IDLE';
-      }
-      const hasCompletedOutput = Boolean(act.lastCompletedAt || act.lastSummary);
-      const failed =
-        !freshT.canceledAt &&
-        (Boolean(act.hasTurnError) ||
-          (code !== null && code !== undefined && Number(code) !== 0) ||
-          (Boolean(signal) && !hasCompletedOutput) ||
-          ((code === null || code === undefined) && !hasCompletedOutput));
-      if (failed) {
-        freshT.codex.abnormalExit = true;
-        const stderrTail = readCodexTurnStderrTail(
-          freshT,
-          Number(turnSeq || freshT.codex?.turnSeq || 1),
-          { overrideEventsPath: getCodexEventsPath(freshT) },
+        if (!freshT.codex.desktopUrl && freshT.codex.sessionId) {
+          freshT.codex.desktopUrl = buildCodexDesktopUrl(freshT.codex.sessionId);
+        }
+        if (act.usage) {
+          freshT.usage = act.usage;
+        }
+        freshT.stepsProgress = act.stepsProgress || null;
+        freshT.stepsList = act.stepsList || null;
+        freshT.toolStepCount = act.toolStepCount || 0;
+        freshT.activeTool = '';
+        freshT.activeToolObj = null;
+        freshT.hasPendingBgTask = false;
+        if (!freshT.canceledAt) {
+          freshT.runState = 'RUN_STATE_IDLE';
+        }
+        const hasCompletedOutput = Boolean(act.lastCompletedAt || act.lastSummary);
+        const failed =
+          !freshT.canceledAt &&
+          (Boolean(act.hasTurnError) ||
+            (code !== null && code !== undefined && Number(code) !== 0) ||
+            (Boolean(signal) && !hasCompletedOutput) ||
+            ((code === null || code === undefined) && !hasCompletedOutput));
+        if (failed) {
+          freshT.codex.abnormalExit = true;
+          const stderrTail = readCodexTurnStderrTail(
+            freshT,
+            Number(turnSeq || freshT.codex?.turnSeq || 1),
+            { overrideEventsPath: getCodexEventsPath(freshT) },
+          );
+          const workerBanner = statusMeta?.errorKind
+            ? formatWorkerDispatchErrorBanner(statusMeta.errorKind, statusMeta.error || act.lastError || '')
+            : '';
+          const baseErr =
+            workerBanner ||
+            statusMeta?.error ||
+            act.lastError ||
+            (signal
+              ? `Codex CLI terminated by signal ${signal}`
+              : code !== null && code !== undefined
+                ? `Codex CLI exited with code ${code}`
+                : 'Codex CLI process exited unexpectedly without completing.');
+          const compactTail =
+            stderrTail.length > 480 ? `...${stderrTail.slice(-480)}` : stderrTail;
+          freshT.codex.lastError =
+            compactTail && !baseErr.includes(compactTail.slice(-48))
+              ? `${baseErr}: ${compactTail}`.slice(0, 600)
+              : baseErr;
+          if (!freshT.lastSummary) {
+            freshT.lastSummary = `[Codex 异常退出] ${freshT.codex.lastError}`.slice(0, 320);
+          }
+        } else if (!freshT.canceledAt) {
+          freshT.codex.abnormalExit = false;
+          freshT.codex.lastError = '';
+          freshT.lastCompletedAt = act.lastCompletedAt || exitIso;
+          if (act.lastSummary) {
+            freshT.lastSummary = act.lastSummary;
+          }
+        }
+        if (!freshT.updatedAt || exitIso > freshT.updatedAt) {
+          freshT.updatedAt = exitIso;
+        }
+        const nextState = computeThreadBucket(freshT, {
+          ...act,
+          hasPendingBgTask: false,
+        });
+        const exitMs = Date.parse(exitIso) || Date.now();
+        const computedDur = computeThreadDuration(
+          { ...freshT, archived: false },
+          { isRunning: false, nowMs: exitMs },
         );
-        const workerBanner = statusMeta?.errorKind
-          ? formatWorkerDispatchErrorBanner(statusMeta.errorKind, statusMeta.error || act.lastError || '')
-          : '';
-        const baseErr =
-          workerBanner ||
-          statusMeta?.error ||
-          act.lastError ||
-          (signal
-            ? `Codex CLI terminated by signal ${signal}`
-            : code !== null && code !== undefined
-              ? `Codex CLI exited with code ${code}`
-              : 'Codex CLI process exited unexpectedly without completing.');
-        const compactTail =
-          stderrTail.length > 480 ? `...${stderrTail.slice(-480)}` : stderrTail;
-        freshT.codex.lastError =
-          compactTail && !baseErr.includes(compactTail.slice(-48))
-            ? `${baseErr}: ${compactTail}`.slice(0, 600)
-            : baseErr;
-        if (!freshT.lastSummary) {
-          freshT.lastSummary = `[Codex 异常退出] ${freshT.codex.lastError}`.slice(0, 320);
+        if (freshT.archived) {
+          const frozen = freezeDurationSnapshot(computedDur || freshT.duration || null);
+          if (frozen) freshT.duration = frozen;
+        } else if (computedDur) {
+          freshT.duration = computedDur;
+        } else if (freshT.duration?.activeRunStartedAt) {
+          freshT.duration = freezeDurationSnapshot(freshT.duration);
         }
-      } else if (!freshT.canceledAt) {
-        freshT.codex.abnormalExit = false;
-        freshT.codex.lastError = '';
-        freshT.lastCompletedAt = act.lastCompletedAt || exitIso;
-        if (act.lastSummary) {
-          freshT.lastSummary = act.lastSummary;
-        }
-      }
-      if (!freshT.updatedAt || exitIso > freshT.updatedAt) {
-        freshT.updatedAt = exitIso;
-      }
-      const nextState = computeThreadBucket(freshT, {
-        ...act,
-        hasPendingBgTask: false,
-      });
-      const exitMs = Date.parse(exitIso) || Date.now();
-      const computedDur = computeThreadDuration(
-        { ...freshT, archived: false },
-        { isRunning: false, nowMs: exitMs },
-      );
-      if (freshT.archived) {
-        const frozen = freezeDurationSnapshot(computedDur || freshT.duration || null);
-        if (frozen) freshT.duration = frozen;
-      } else if (computedDur) {
-        freshT.duration = computedDur;
-      } else if (freshT.duration?.activeRunStartedAt) {
-        freshT.duration = freezeDurationSnapshot(freshT.duration);
-      }
-      freshT.bucket = freshT.archived ? 'archived' : nextState.bucket;
-      freshT.waitingReason = freshT.archived ? '' : nextState.waitingReason;
-      seenRunningThreadIds.delete(threadId);
-    });
+        freshT.bucket = freshT.archived ? 'archived' : nextState.bucket;
+        freshT.waitingReason = freshT.archived ? '' : nextState.waitingReason;
+        seenRunningThreadIds.delete(threadId);
+        return freshT;
+      },
+      { nowIso: exitIso },
+    );
     return foundThread;
   };
 
   let found = applyExitUpdate();
   if (!found) {
-    // Handle ultra-fast mock exits occurring before initial dispatch mutateRegistry commits
+    // Handle ultra-fast mock exits occurring before initial dispatch transaction commits
     await new Promise((r) => setTimeout(r, 40));
     found = applyExitUpdate();
   }
   if (!found) return;
 
-  const latestReg = loadRegistry({ bypassCache: true });
-  const latestT = latestReg.threads?.[threadId];
-  if (!latestT || latestT.archived || latestT.canceledAt) return;
+  const latestT = queryThreadById(db, threadId, { includeTaskPrompt: true });
+  if (!latestT || latestT.archived) return;
   const curTurn = Number(latestT.codex?.turnSeq) || 1;
   if (turnSeq && Number(turnSeq) < curTurn) return;
-  if (!latestT.codex?.abnormalExit && (Number(code) === 0 || latestT.lastCompletedAt)) {
+  if (isTaskDossierRefreshThread(latestT)) {
+    await finalizeTaskDossierRefreshThread({
+      threadId: latestT.threadId,
+      exitCode: code,
+      exitSignal: signal,
+      canceled: Boolean(latestT.canceledAt || latestT.dossierCancelRequestedAt),
+    }).catch(() => {});
+    return;
+  }
+  if (latestT.canceledAt) return;
+  if (latestT.codex?.abnormalExit) {
+    if (latestT.worktreePath) {
+      invalidateWorktreeGitCache(latestT.worktreePath);
+    }
+    return;
+  }
+  if (Number(code) === 0 || latestT.lastCompletedAt) {
     const comp = getDefaultCodexAdapter().extractCompletion(latestT);
     if (comp.fullReport || latestT.lastSummary) {
       await syncCompletionToCoordinator({ threadId, force: false }).catch(() => {});
     }
   }
+}
+
+function buildDossierCandidatePreview(content, maxChars = 400) {
+  const clean = String(content || '')
+    .replace(/\r?\n/g, '\n')
+    .replace(/\u00b7+/g, '-')
+    .trim();
+  if (!clean) return '';
+  if (clean.length <= maxChars) return clean;
+  return `${clean.slice(0, Math.max(1, maxChars - 3)).trimEnd()}...`;
+}
+
+export function extractSideThreadRawOutput(thread, transcriptPath = '') {
+  if (!thread || typeof thread !== 'object') {
+    return { rawText: '', waitingOnBackgroundTask: false, hasTurnError: false, lastError: '' };
+  }
+  if (getThreadEngineType(thread) === 'codex') {
+    const comp = getDefaultCodexAdapter().extractCompletion(thread);
+    return {
+      rawText: String(comp.rawText || '').trim(),
+      waitingOnBackgroundTask: false,
+      hasTurnError: Boolean(comp.hasTurnError || thread.codex?.abnormalExit),
+      lastError: String(comp.lastError || thread.codex?.lastError || '').trim(),
+    };
+  }
+  const comp = extractLatestRawAssistantText(thread.conversationId, transcriptPath, {
+    canceledAt: thread.canceledAt || '',
+    bgTasksKilledAt: thread.bgTasksKilledAt || '',
+  });
+  return {
+    rawText: String(comp.rawText || '').trim(),
+    waitingOnBackgroundTask: Boolean(comp.waitingOnBackgroundTask),
+    hasTurnError: false,
+    lastError: '',
+  };
+}
+
+/**
+ * Idempotently finalize a background read-only task dossier refresh side thread:
+ * - Cross-process guarded by `in_flight_locks` (`lockKind = 'dossier_refresh_finalize'`, 30s TTL)
+ * - Extracts full untruncated assistant output, parses `<!-- APT_DOSSIER_BEGIN/END -->`
+ * - Enforces optimistic concurrency (`expectedBaseSha256`) inside `withMemoryLock`
+ * - Updates `tasks.extra_json.lastDossierRefresh` via lightweight single-row SQL
+ * - Silently archives the side thread on ALL terminal outcomes (`applied | conflict | failed | canceled`)
+ * - Releases the `task_dossier_refresh` task lock without ever messaging the Coordinator
+ */
+export async function finalizeTaskDossierRefreshThread({
+  threadId,
+  transcriptPath = '',
+  exitCode = null,
+  exitSignal = '',
+  canceled = false,
+  forcedErrorCode = '',
+  forcedError = '',
+} = {}) {
+  const cleanTid = String(threadId || '').trim();
+  if (!cleanTid) {
+    return { ok: false, skipped: true, reason: 'missing_thread_id' };
+  }
+  const db = openStoreDb();
+  const initialT = queryThreadById(db, cleanTid, { includeTaskPrompt: false });
+  if (!initialT) {
+    return { ok: false, skipped: true, reason: 'thread_not_found' };
+  }
+  if (!isTaskDossierRefreshThread(initialT)) {
+    return { ok: false, skipped: true, reason: 'not_dossier_refresh_thread' };
+  }
+  if (
+    initialT.archived &&
+    initialT.dossierRefreshStatus &&
+    initialT.dossierRefreshStatus !== 'running'
+  ) {
+    const existingTaskKey = String(initialT.dossierRefreshTaskKey || '').trim();
+    const existingTask = existingTaskKey
+      ? queryTasksByKeys(db, [existingTaskKey])[existingTaskKey] || null
+      : null;
+    return {
+      ok: true,
+      alreadyFinalized: true,
+      status: initialT.dossierRefreshStatus,
+      threadId: initialT.threadId,
+      thread: initialT,
+      task: existingTask,
+    };
+  }
+
+  const finalizeClaimToken = randomUUID();
+  const claimRes = claimInFlightLockInDb(db, {
+    lockKind: 'dossier_refresh_finalize',
+    lockKey: initialT.threadId,
+    ownerPid: process.pid,
+    claimToken: finalizeClaimToken,
+    state: 'sending',
+    meta: {
+      threadId: initialT.threadId,
+      taskKey: String(initialT.dossierRefreshTaskKey || ''),
+    },
+    nowMs: Date.now(),
+    ttlMs: 30_000,
+    pidGraceMs: CLAIM_DEAD_PID_MIN_AGE_MS,
+    isPidAliveFn: isProcessAlive,
+  });
+  if (!claimRes.claimed) {
+    const latestT = queryThreadById(db, initialT.threadId, { includeTaskPrompt: false }) || initialT;
+    const latestTaskKey = String(latestT.dossierRefreshTaskKey || '').trim();
+    const latestTask = latestTaskKey
+      ? queryTasksByKeys(db, [latestTaskKey])[latestTaskKey] || null
+      : null;
+    return {
+      ok: true,
+      alreadyFinalized: true,
+      inFlight: claimRes.reason === 'already_claimed',
+      status: latestTask?.lastDossierRefresh?.status || latestT.dossierRefreshStatus || 'running',
+      threadId: latestT.threadId,
+      thread: latestT,
+      task: latestTask,
+    };
+  }
+
+  let keepTaskLock = false;
+  let taskKey = String(initialT.dossierRefreshTaskKey || '').trim();
+  let lockToken = String(initialT.dossierRefreshLockToken || '').trim();
+  try {
+    const freshT = queryThreadById(db, initialT.threadId, { includeTaskPrompt: false });
+    if (!freshT) {
+      return { ok: false, skipped: true, reason: 'thread_not_found' };
+    }
+    taskKey = String(freshT.dossierRefreshTaskKey || '').trim();
+    lockToken = String(freshT.dossierRefreshLockToken || '').trim();
+    if (freshT.archived && freshT.dossierRefreshStatus && freshT.dossierRefreshStatus !== 'running') {
+      const existingTask = taskKey ? queryTasksByKeys(db, [taskKey])[taskKey] || null : null;
+      return {
+        ok: true,
+        alreadyFinalized: true,
+        status: freshT.dossierRefreshStatus,
+        threadId: freshT.threadId,
+        thread: freshT,
+        task: existingTask,
+      };
+    }
+
+    const targetTask = taskKey ? queryTasksByKeys(db, [taskKey])[taskKey] || null : null;
+    const scopeKey = String(freshT.workspaceKey || targetTask?.workspaceKey || '').trim();
+    const coord = scopeKey ? queryCoordinatorByScope(db, scopeKey) : null;
+    const baseDir =
+      freshT.repoRoot ||
+      freshT.workspacePath ||
+      coord?.repoRoot ||
+      coord?.workspacePath ||
+      (isFilesystemPathKey(scopeKey) ? scopeKey : '') ||
+      '';
+    const repoRoot = freshT.repoRoot || coord?.repoRoot || baseDir;
+    const briefPath = String(freshT.dossierRefreshBriefPath || targetTask?.briefPath || '').trim();
+    const isCodex = getThreadEngineType(freshT) === 'codex';
+    const nowIso = new Date().toISOString();
+    const isCanceled = Boolean(canceled || freshT.canceledAt || freshT.dossierCancelRequestedAt);
+
+    const readCurrentDiskSha = () => {
+      if (!targetTask) return '';
+      try {
+        const loc = resolveTaskDossierLocation({
+          task: targetTask,
+          baseDir,
+          scopeKey,
+          briefPathOverride: briefPath,
+        });
+        if (!loc.exists || loc.byteSize > TASK_DOSSIER_MAX_BYTES) return '';
+        return computeDossierContentSha256(readFileSync(loc.absPath, 'utf8'));
+      } catch {
+        return '';
+      }
+    };
+
+    let finalStatus = 'failed';
+    let currentSha256 = '';
+    let appliedAt = '';
+    let errorCode = '';
+    let errorMessage = '';
+    let candidateSha256 = '';
+    let candidateBytes = 0;
+    let candidatePreview = '';
+    let updatedTaskAfterWrite = targetTask;
+
+    const effectiveForcedCode = String(forcedErrorCode || freshT.dossierErrorCode || '').trim();
+    const effectiveForcedError = String(forcedError || freshT.dossierError || '').trim();
+
+    if (isCanceled) {
+      finalStatus = 'canceled';
+      errorCode = 'canceled';
+      errorMessage = 'Background dossier refresh was canceled.';
+      currentSha256 = readCurrentDiskSha();
+    } else if (effectiveForcedCode === 'conversation_not_found') {
+      finalStatus = 'failed';
+      errorCode = 'conversation_not_found';
+      errorMessage =
+        effectiveForcedError ||
+        'Background dossier refresh conversation no longer exists in Language Server (HTTP 404).';
+      currentSha256 = readCurrentDiskSha();
+    } else {
+      const rawOut = extractSideThreadRawOutput(freshT, transcriptPath);
+      if (!isCodex && rawOut.waitingOnBackgroundTask) {
+        keepTaskLock = true;
+        return {
+          ok: false,
+          skipped: true,
+          waitingOnBackgroundTask: true,
+          reason: 'waiting_on_background_task',
+          threadId: freshT.threadId,
+        };
+      }
+      const codexExitedNonZero =
+        isCodex && exitCode !== null && exitCode !== undefined && Number(exitCode) !== 0;
+      const codexAbnormal =
+        isCodex &&
+        (Boolean(rawOut.hasTurnError) ||
+          codexExitedNonZero ||
+          (Boolean(exitSignal) && !rawOut.rawText));
+      if (codexAbnormal) {
+        finalStatus = 'failed';
+        errorCode = 'codex_abnormal_exit';
+        errorMessage =
+          rawOut.lastError ||
+          (exitSignal
+            ? `Codex CLI terminated by signal ${exitSignal}`
+            : codexExitedNonZero
+              ? `Codex CLI exited with code ${exitCode}`
+              : 'Codex CLI exited abnormally.');
+        currentSha256 = readCurrentDiskSha();
+      } else if (!rawOut.rawText) {
+        finalStatus = 'failed';
+        errorCode = 'no_output';
+        errorMessage = 'Background dossier refresh produced no assistant output.';
+        currentSha256 = readCurrentDiskSha();
+      } else {
+        const extracted = extractDossierBlockFromText(rawOut.rawText);
+        if (!extracted.ok) {
+          finalStatus = 'failed';
+          errorCode = extracted.errorCode || 'dossier_markers_missing';
+          errorMessage = extracted.error || 'Failed to parse dossier block.';
+          currentSha256 = readCurrentDiskSha();
+        } else if (!targetTask) {
+          finalStatus = 'failed';
+          errorCode = 'task_not_found';
+          errorMessage = 'Target task no longer exists.';
+        } else {
+          candidateSha256 = extracted.sha256;
+          candidateBytes = extracted.byteSize;
+          candidatePreview = buildDossierCandidatePreview(extracted.content);
+          const expectedBaseSha256 =
+            freshT.dossierBaseSha256 !== undefined ? String(freshT.dossierBaseSha256) : '';
+          try {
+            const writeRes = updateTaskDossierSection({
+              db,
+              task: targetTask,
+              baseDir,
+              repoRoot,
+              scopeKey,
+              briefPath,
+              section: 'full',
+              mode: 'replace',
+              content: extracted.content,
+              expectedBaseSha256,
+              nowIso,
+            });
+            if (writeRes.conflict) {
+              finalStatus = 'conflict';
+              currentSha256 = writeRes.currentSha256;
+              errorCode = 'dossier_conflict';
+              errorMessage = 'Task dossier changed on disk while background refresh was running.';
+            } else {
+              finalStatus = 'applied';
+              currentSha256 = writeRes.dossier.contentSha256;
+              appliedAt = nowIso;
+              updatedTaskAfterWrite = writeRes.task || targetTask;
+            }
+          } catch (writeErr) {
+            finalStatus = 'failed';
+            errorCode = writeErr?.code || 'dossier_write_failed';
+            errorMessage = writeErr?.message || 'Failed to write updated dossier.';
+            currentSha256 = readCurrentDiskSha();
+          }
+        }
+      }
+    }
+
+    const statusSummaryMap = {
+      applied: '[任务档案刷新] 已完成并自动写入',
+      conflict: '[任务档案刷新] 检测到盘面冲突，待确认覆盖',
+      failed: `[任务档案刷新失败] ${errorMessage || errorCode || 'unknown'}`,
+      canceled: '[任务档案刷新] 已取消',
+    };
+    const nextThreadOut = updateThreadFieldsOptimistic(
+      db,
+      freshT.threadId,
+      (rec) => {
+        rec.runState = 'RUN_STATE_IDLE';
+        rec.hasPendingBgTask = false;
+        rec.activeTool = '';
+        rec.activeToolObj = null;
+        rec.dossierRefreshStatus = finalStatus;
+        rec.dossierRefreshFinishedAt = nowIso;
+        rec.dossierAppliedAt = appliedAt;
+        rec.dossierCandidateSha256 = candidateSha256;
+        rec.dossierErrorCode = errorCode;
+        rec.dossierError = errorMessage;
+        if (!rec.lastCompletedAt) rec.lastCompletedAt = nowIso;
+        if (!rec.lastSummary) {
+          rec.lastSummary = (statusSummaryMap[finalStatus] || statusSummaryMap.failed).slice(0, 320);
+        }
+        rec.updatedAt = nowIso;
+        return rec;
+      },
+      { nowIso },
+    );
+
+    const nextRefreshRecord = {
+      status: finalStatus,
+      threadId: freshT.threadId,
+      localId: getThreadDisplayId(freshT) || freshT.localId || freshT.threadId,
+      conversationId: freshT.conversationId || '',
+      engine: isCodex ? 'codex' : 'antigravity',
+      startedAt: String(freshT.dossierRefreshStartedAt || freshT.createdAt || nowIso),
+      finishedAt: nowIso,
+      baseSha256: String(freshT.dossierBaseSha256 || ''),
+      currentSha256,
+      appliedAt,
+      errorCode,
+      error: errorMessage,
+      activeTool: '',
+      toolStepCount: Number(nextThreadOut?.thread?.toolStepCount ?? freshT.toolStepCount) || 0,
+      hasCandidate: Boolean(
+        candidateSha256 && (finalStatus === 'applied' || finalStatus === 'conflict'),
+      ),
+      candidateBytes:
+        candidateSha256 && (finalStatus === 'applied' || finalStatus === 'conflict')
+          ? candidateBytes
+          : 0,
+      candidatePreview:
+        candidateSha256 && (finalStatus === 'applied' || finalStatus === 'conflict')
+          ? candidatePreview
+          : '',
+      candidateSha256: candidateSha256 || '',
+      dismissedAt: '',
+    };
+
+    if (taskKey) {
+      updatedTaskAfterWrite =
+        updateTaskLastDossierRefreshInDb(db, taskKey, (current) => {
+          if (
+            current &&
+            current.threadId &&
+            current.threadId !== freshT.threadId &&
+            current.status === 'running'
+          ) {
+            return undefined;
+          }
+          return nextRefreshRecord;
+        }) || updatedTaskAfterWrite;
+    }
+
+    await archiveThread(freshT.threadId, {
+      removeWorktree: false,
+      deleteBranch: false,
+    }).catch(() => {});
+
+    return {
+      ok: true,
+      finalized: true,
+      status: finalStatus,
+      threadId: freshT.threadId,
+      backgroundRefresh: nextRefreshRecord,
+      task: updatedTaskAfterWrite,
+    };
+  } finally {
+    if (!keepTaskLock && taskKey) {
+      try {
+        releaseInFlightLockInDb(db, {
+          lockKind: 'task_dossier_refresh',
+          lockKey: taskKey,
+          claimToken: lockToken,
+          preserveTombstone: false,
+        });
+      } catch {
+        // Ignore lock cleanup failure
+      }
+    }
+    try {
+      releaseInFlightLockInDb(db, {
+        lockKind: 'dossier_refresh_finalize',
+        lockKey: initialT.threadId,
+        claimToken: finalizeClaimToken,
+        preserveTombstone: false,
+      });
+    } catch {
+      // Ignore lock cleanup failure
+    }
+  }
+}
+
+/**
+ * Lightweight targeted single-thread state probe used by `GET /api/task_dossier` when a
+ * background dossier refresh is `running` (zero `syncThreads`, zero `git`, zero full-snapshot I/O).
+ */
+export async function probeTaskDossierRefreshThread(threadId) {
+  const cleanTid = String(threadId || '').trim();
+  if (!cleanTid) return { exists: false, finalized: false };
+  const db = openStoreDb();
+  const t = queryThreadById(db, cleanTid, { includeTaskPrompt: false });
+  if (!t) {
+    return { exists: false, finalized: false };
+  }
+  if (!isTaskDossierRefreshThread(t)) {
+    return { exists: true, ignored: true, finalized: false, thread: t };
+  }
+  if (t.archived) {
+    if (!t.dossierRefreshStatus || t.dossierRefreshStatus === 'running') {
+      const fin = await finalizeTaskDossierRefreshThread({
+        threadId: t.threadId,
+        exitCode: t.codex?.exitCode ?? null,
+        exitSignal: t.codex?.exitSignal || '',
+        canceled: Boolean(t.canceledAt || t.dossierCancelRequestedAt),
+        forcedErrorCode:
+          t.dossierErrorCode === 'conversation_not_found' ? 'conversation_not_found' : '',
+        forcedError: t.dossierError || '',
+      });
+      return { exists: true, finalized: true, result: fin };
+    }
+    const taskKey = String(t.dossierRefreshTaskKey || '').trim();
+    let healed = false;
+    if (taskKey) {
+      const targetTask = queryTasksByKeys(db, [taskKey])[taskKey] || null;
+      if (
+        targetTask?.lastDossierRefresh?.status === 'running' &&
+        targetTask.lastDossierRefresh.threadId === t.threadId
+      ) {
+        const healedStatus = String(t.dossierRefreshStatus || 'failed').trim();
+        const coord = t.workspaceKey ? queryCoordinatorByScope(db, t.workspaceKey) : null;
+        const baseDir =
+          t.repoRoot ||
+          t.workspacePath ||
+          coord?.repoRoot ||
+          coord?.workspacePath ||
+          (isFilesystemPathKey(t.workspaceKey || '') ? t.workspaceKey : '') ||
+          '';
+        let diskSha = '';
+        try {
+          const loc = resolveTaskDossierLocation({
+            task: targetTask,
+            baseDir,
+            scopeKey: t.workspaceKey || targetTask.workspaceKey || '',
+            briefPathOverride: t.dossierRefreshBriefPath || targetTask.briefPath || '',
+          });
+          if (loc.exists && loc.byteSize <= TASK_DOSSIER_MAX_BYTES) {
+            diskSha = computeDossierContentSha256(readFileSync(loc.absPath, 'utf8'));
+          }
+        } catch {
+          diskSha = String(targetTask.lastDossierRefresh.currentSha256 || '');
+        }
+        const finishedAt = String(
+          t.dossierRefreshFinishedAt || t.archivedAt || t.updatedAt || new Date().toISOString(),
+        );
+        const hasCand = Boolean(
+          t.dossierCandidateSha256 && (healedStatus === 'applied' || healedStatus === 'conflict'),
+        );
+        let candBytes = 0;
+        let candPreview = '';
+        if (hasCand) {
+          try {
+            const rawOut = extractSideThreadRawOutput(t);
+            const ext = extractDossierBlockFromText(rawOut?.rawText || '');
+            if (ext.ok) {
+              candBytes = ext.byteSize;
+              candPreview = buildDossierCandidatePreview(ext.content);
+            }
+          } catch {
+            // Non-fatal candidate fallback
+          }
+        }
+        const healedRec = {
+          status: healedStatus,
+          threadId: t.threadId,
+          localId: getThreadDisplayId(t) || t.localId || t.threadId,
+          conversationId: t.conversationId || '',
+          engine: getThreadEngineType(t) === 'codex' ? 'codex' : 'antigravity',
+          startedAt: String(t.dossierRefreshStartedAt || t.createdAt || finishedAt),
+          finishedAt,
+          baseSha256: String(t.dossierBaseSha256 || ''),
+          currentSha256: diskSha,
+          appliedAt: String(t.dossierAppliedAt || ''),
+          errorCode: String(t.dossierErrorCode || ''),
+          error: String(t.dossierError || ''),
+          activeTool: '',
+          toolStepCount: Number(t.toolStepCount) || 0,
+          hasCandidate: hasCand,
+          candidateBytes: hasCand ? candBytes : 0,
+          candidatePreview: hasCand ? candPreview : '',
+          ...(t.dossierCandidateSha256 ? { candidateSha256: String(t.dossierCandidateSha256) } : {}),
+          dismissedAt: '',
+        };
+        updateTaskLastDossierRefreshInDb(db, taskKey, (cur) => {
+          if (!cur || cur.status !== 'running' || cur.threadId !== t.threadId) return undefined;
+          return healedRec;
+        });
+        try {
+          releaseInFlightLockInDb(db, {
+            lockKind: 'task_dossier_refresh',
+            lockKey: taskKey,
+            claimToken: String(t.dossierRefreshLockToken || ''),
+            preserveTombstone: false,
+          });
+        } catch {
+          // Best-effort lock cleanup
+        }
+        healed = true;
+      }
+    }
+    return { exists: true, alreadyArchived: true, healed, finalized: false, thread: t };
+  }
+
+  const coordinator = t.workspaceKey ? queryCoordinatorByScope(db, t.workspaceKey) : null;
+  const dbCtx = {
+    __isDbScopeContext: true,
+    __db: db,
+    coordinators: coordinator ? { [coordinator.key]: coordinator } : {},
+  };
+  const initialPendingAt = t.pendingModelSwitch?.requestedAt || '';
+  const initialCanceledAt = t.canceledAt || '';
+  const initialRunState = t.runState || '';
+  const initialUpdatedAt = t.updatedAt || '';
+  const finalizeIds = [];
+
+  const dirty = await syncSingleThreadRecord(t, dbCtx, {
+    coordinator,
+    finalizeDossierRefreshIds: finalizeIds,
+    skipGitInspect: true,
+  });
+
+  if (dirty) {
+    await runInWriteTransactionAsync(db, (txDb) => {
+      updateThreadFieldsOptimistic(
+        txDb,
+        t.threadId,
+        (freshT) => {
+          applySyncedThreadFieldsToFresh(
+            freshT,
+            t,
+            initialPendingAt,
+            initialCanceledAt,
+            initialRunState,
+            initialUpdatedAt,
+          );
+          return freshT;
+        },
+        { nowIso: new Date().toISOString() },
+      );
+    });
+  }
+
+  if (finalizeIds.includes(t.threadId)) {
+    const fin = await finalizeTaskDossierRefreshThread({
+      threadId: t.threadId,
+      exitCode: t.codex?.exitCode ?? null,
+      exitSignal: t.codex?.exitSignal || '',
+      canceled: Boolean(t.canceledAt || t.dossierCancelRequestedAt),
+      forcedErrorCode:
+        t.dossierErrorCode === 'conversation_not_found' ? 'conversation_not_found' : '',
+      forcedError: t.dossierError || '',
+    });
+    return { exists: true, finalized: true, result: fin };
+  }
+
+  return {
+    exists: true,
+    finalized: false,
+    thread: queryThreadById(db, t.threadId, { includeTaskPrompt: false }) || t,
+  };
 }
 
 export async function syncCompletionToCoordinator({
@@ -13020,8 +14675,9 @@ export async function syncCompletionToCoordinator({
   conversationId = '',
   projectId = '',
 }) {
-  const reg = loadRegistry({ bypassCache: true });
-  assertNotRetiredCoordinator(reg, { coordinatorId, conversationId });
+  const db = openStoreDb();
+  const dbCtx = { __isDbScopeContext: true, __db: db, coordinators: {}, threads: {} };
+  assertNotRetiredCoordinator(dbCtx, { coordinatorId, conversationId });
   const cleanWsPath = String(workspacePath || workspace || '').trim();
   const cleanWsKey = String(workspaceKey || '').trim();
   const cleanCoordId = String(coordinatorId || '').trim();
@@ -13040,21 +14696,34 @@ export async function syncCompletionToCoordinator({
       conversationId: cleanConvId,
       projectId: cleanProjId,
       requireScope: false,
-      reg,
+      reg: dbCtx,
     });
     t = resolved.thread;
   } else {
-    t =
-      reg.threads[threadId] ||
-      Object.values(reg.threads).find((x) => x.conversationId === threadId) ||
-      null;
+    t = findThreadInRegistry(dbCtx, threadId);
   }
   if (!t) throw new Error(`Thread not found: ${threadId}`);
+  if (isTaskDossierRefreshThread(t)) {
+    const fin = await finalizeTaskDossierRefreshThread({
+      threadId: t.threadId,
+      transcriptPath,
+      canceled: Boolean(t.canceledAt),
+    });
+    return {
+      ok: Boolean(fin?.ok),
+      synced: false,
+      intercepted: true,
+      purpose: THREAD_PURPOSE_TASK_DOSSIER_REFRESH,
+      reason: 'task_dossier_refresh_intercepted',
+      threadId: t.threadId,
+      result: fin,
+    };
+  }
   const displayId = getThreadDisplayId(t);
 
   const coord =
-    (t.workspaceKey && reg.coordinators[t.workspaceKey]) ||
-    Object.values(reg.coordinators).find((c) => c.conversationId === t.coordinatorId) ||
+    (t.workspaceKey && queryCoordinatorByScope(db, t.workspaceKey)) ||
+    (t.coordinatorId && queryCoordinatorByConversationId(db, t.coordinatorId)?.coordinator) ||
     null;
   const targetCoordId = t.coordinatorId || coord?.conversationId || '';
   if (!targetCoordId || targetCoordId === t.conversationId) {
@@ -13115,38 +14784,67 @@ export async function syncCompletionToCoordinator({
     .slice(0, 12);
   const now = new Date().toISOString();
 
-  // Kernel-atomic exclusive .claim locks prevent concurrent Stop hook + background watcher double-sends
-  const acquiredClaims = [];
+  // Atomic SQLite `in_flight_locks` (`lock_kind = 'sync_claim'`) prevents concurrent Stop hook + background watcher double-sends
+  let acquiredClaimKeys = [];
+  const claimToken = randomUUID();
   if (!force) {
-    const claimsDir = join(getStateDir(), 'sync-claims');
-    if (!existsSync(claimsDir)) mkdirSync(claimsDir, { recursive: true });
-    const claimPaths = [];
     if (completion.stepIndex >= 0) {
-      claimPaths.push(join(claimsDir, `${t.threadId}-step-${completion.stepIndex}.claim`));
-    }
-    claimPaths.push(join(claimsDir, `${t.threadId}-hash-${bodyHash}.claim`));
-
-    for (const cp of claimPaths) {
-      const claimRes = tryAcquireClaimLock({
-        claimPath: cp,
-        nowIso: now,
-        threadId: t.threadId,
-        stepIndex: completion.stepIndex,
-      });
-      if (claimRes.acquired) {
-        acquiredClaims.push(cp);
-      } else {
-        releaseClaims(acquiredClaims);
+      const preLatest = queryThreadById(db, t.threadId, { includeTaskPrompt: false });
+      if (preLatest?.lastSyncedStepIndex === completion.stepIndex) {
         return {
           ok: true,
           synced: false,
-          reason: claimRes.alreadySynced ? 'already_synced' : 'already_claimed',
+          reason: 'already_synced',
           stepIndex: completion.stepIndex,
         };
       }
     }
+    const lockKeys = [];
+    if (completion.stepIndex >= 0) {
+      lockKeys.push(`${t.threadId}:step:${completion.stepIndex}`);
+    }
+    lockKeys.push(`${t.threadId}:hash:${bodyHash}`);
+
+    const claimRes = claimCompletionSyncLocksInDb(db, {
+      keys: lockKeys,
+      threadId: t.threadId,
+      stepIndex: completion.stepIndex,
+      bodyHash,
+      ownerPid: process.pid,
+      claimToken,
+      nowMs: Date.now(),
+      ttlMs: CLAIM_STALE_MS,
+      pidGraceMs: CLAIM_DEAD_PID_MIN_AGE_MS,
+      isPidAliveFn: isProcessAlive,
+    });
+    if (claimRes.claimed) {
+      acquiredClaimKeys = claimRes.keys;
+    } else {
+      return {
+        ok: true,
+        synced: false,
+        reason: claimRes.reason === 'already_synced' ? 'already_synced' : 'already_claimed',
+        stepIndex: completion.stepIndex,
+      };
+    }
   }
 
+  const releaseClaimLocks = () => {
+    if (acquiredClaimKeys.length === 0) return;
+    try {
+      releaseCompletionSyncLocksInDb(db, {
+        keys: acquiredClaimKeys,
+        claimToken,
+        states: ['active'],
+      });
+    } catch {
+      // Ignore cleanup errors
+    }
+  };
+
+  if (t.worktreePath) {
+    invalidateWorktreeGitCache(t.worktreePath);
+  }
   const nextGit = t.worktreePath
     ? await inspectWorktreeGit(t.worktreePath, {
         baseRef: t.baseRef,
@@ -13161,18 +14859,17 @@ export async function syncCompletionToCoordinator({
       (nextGit?.dirtyCount ? ` | Uncommitted files: ${nextGit.dirtyCount}` : '')
     : 'Read-only shared workspace inspection';
 
-  // Live re-read of latest registry.json right before delivery so mid-flight coordinator rebinds & task link changes take effect immediately
-  const latestReg = loadRegistry({ bypassCache: true });
+  // Live re-read of latest SQLite row right before delivery so mid-flight coordinator rebinds & task link changes take effect immediately
   const latestT =
-    latestReg.threads[t.threadId] ||
-    Object.values(latestReg.threads).find((x) => x.conversationId === t.conversationId) ||
+    queryThreadById(db, t.threadId, { includeTaskPrompt: false }) ||
+    queryThreadByConversationId(db, t.conversationId, { includeTaskPrompt: false }) ||
     t;
   if (!force && completion.stepIndex >= 0 && latestT.lastSyncedStepIndex === completion.stepIndex) {
-    releaseClaims(acquiredClaims);
+    releaseClaimLocks();
     return { ok: true, synced: false, reason: 'already_synced', stepIndex: completion.stepIndex };
   }
   if (!force && isSuppressedByRebindBaseline(latestT, completion)) {
-    releaseClaims(acquiredClaims);
+    releaseClaimLocks();
     return {
       ok: true,
       synced: false,
@@ -13181,7 +14878,7 @@ export async function syncCompletionToCoordinator({
     };
   }
   if (!force && isSuppressedByManualCancel(latestT, completion)) {
-    releaseClaims(acquiredClaims);
+    releaseClaimLocks();
     return {
       ok: true,
       synced: false,
@@ -13190,8 +14887,8 @@ export async function syncCompletionToCoordinator({
     };
   }
   const latestScopeCoord =
-    (latestT.workspaceKey && latestReg.coordinators?.[latestT.workspaceKey]) ||
-    Object.values(latestReg.coordinators || {}).find((c) => c.conversationId === latestT.coordinatorId) ||
+    (latestT.workspaceKey && queryCoordinatorByScope(db, latestT.workspaceKey)) ||
+    (latestT.coordinatorId && queryCoordinatorByConversationId(db, latestT.coordinatorId)?.coordinator) ||
     null;
   const threadCoordRetired = Boolean(
     !latestT.archived &&
@@ -13207,20 +14904,20 @@ export async function syncCompletionToCoordinator({
       : latestT.coordinatorId || latestScopeCoord?.conversationId || targetCoordId || '',
   ).trim();
   if (!liveTargetCoordId || liveTargetCoordId === t.conversationId) {
-    releaseClaims(acquiredClaims);
+    releaseClaimLocks();
     return { ok: false, synced: false, reason: 'no_coordinator_bound' };
   }
 
   const coordProjId = latestScopeCoord?.projectId || latestT.projectId || coord?.projectId || t.projectId || '';
   const effectiveTitle = latestT.title || t.title;
   const latestTaskId = String(latestT?.taskId || '').trim();
+  const candidateTask = latestTaskId ? queryTasksByKeys(db, [latestTaskId])[latestTaskId] || null : null;
   const latestTask =
-    latestTaskId &&
-    latestReg.tasks?.[latestTaskId] &&
+    candidateTask &&
     (!latestT.workspaceKey ||
-      !latestReg.tasks[latestTaskId].workspaceKey ||
-      isSameScopeKey(latestT.workspaceKey, latestReg.tasks[latestTaskId].workspaceKey))
-      ? latestReg.tasks[latestTaskId]
+      !candidateTask.workspaceKey ||
+      isSameScopeKey(latestT.workspaceKey, candidateTask.workspaceKey))
+      ? candidateTask
       : null;
   const latestTaskLocalId = latestTask ? getTaskDisplayId(latestTask) : '';
   const latestTaskTag = latestTaskLocalId ? ` [${latestTaskLocalId}]` : '';
@@ -13279,17 +14976,17 @@ export async function syncCompletionToCoordinator({
       }
     }
   } catch (sendErr) {
-    releaseClaims(acquiredClaims);
+    releaseClaimLocks();
     throw sendErr;
   }
 
   // Persist completion & sync deduplication markers atomically ONLY AFTER delivery actually succeeded
   // AND ONLY IF the target Coordinator was not retired while delivery was in flight (P1-1).
   const completedAt = new Date().toISOString();
-  const persistOut = mutateRegistry((freshReg) => {
+  const persistOut = await runInWriteTransactionAsync(db, (txDb) => {
     const freshT =
-      freshReg.threads[t.threadId] ||
-      Object.values(freshReg.threads).find((x) => x.conversationId === t.conversationId);
+      queryThreadById(txDb, t.threadId, { includeTaskPrompt: true }) ||
+      queryThreadByConversationId(txDb, t.conversationId, { includeTaskPrompt: true });
     if (!freshT) return { targetRetiredDuringSend: false, currentCoordId: liveTargetCoordId };
     if (nextGit) freshT.git = nextGit;
     if (completion.cardSummary) freshT.lastSummary = completion.cardSummary;
@@ -13307,7 +15004,7 @@ export async function syncCompletionToCoordinator({
     }
 
     const freshScopeCoord =
-      (freshT.workspaceKey && freshReg.coordinators?.[freshT.workspaceKey]) || null;
+      (freshT.workspaceKey && queryCoordinatorByScope(txDb, freshT.workspaceKey)) || null;
     const targetRetiredDuringSend = Boolean(
       !freshT.archived &&
         ((freshT.coordinatorId && freshT.coordinatorId !== liveTargetCoordId) ||
@@ -13333,12 +15030,31 @@ export async function syncCompletionToCoordinator({
     });
     freshT.bucket = bucket;
     freshT.waitingReason = waitingReason;
+    upsertThreadInDb(txDb, freshT, { nowIso: completedAt });
+
+    if (targetRetiredDuringSend) {
+      if (acquiredClaimKeys.length > 0) {
+        releaseCompletionSyncLocksInDb(txDb, {
+          keys: acquiredClaimKeys,
+          claimToken,
+          states: ['active'],
+        });
+      }
+    } else if (acquiredClaimKeys.length > 0) {
+      markCompletionSyncLocksSyncedInDb(txDb, {
+        keys: acquiredClaimKeys,
+        claimToken,
+        threadId: t.threadId,
+        stepIndex: completion.stepIndex,
+        bodyHash,
+        nowMs: Date.now(),
+        ttlMs: CLAIM_STALE_MS,
+      });
+    }
     return { targetRetiredDuringSend, currentCoordId };
   });
 
   if (persistOut?.targetRetiredDuringSend) {
-    // Release claim locks so the next sync / PreInvocation delivers to the newly active Coordinator
-    releaseClaims(acquiredClaims);
     return {
       ok: false,
       synced: false,
@@ -13408,7 +15124,8 @@ export async function markThreadRead({
     throw new Error('`threadId` is required.');
   }
 
-  const reg = loadRegistry();
+  const db = openStoreDb();
+  const dbCtx = { __isDbScopeContext: true, __db: db, coordinators: {} };
   const { thread: t } = await resolveScopedThreadTarget({
     threadId,
     workspacePath: workspacePath || workspace,
@@ -13417,7 +15134,7 @@ export async function markThreadRead({
     conversationId,
     projectId,
     requireScope: Boolean(requireScope),
-    reg,
+    reg: dbCtx,
   });
 
   const initialRunState = t.runState || '';
@@ -13507,86 +15224,97 @@ export async function markThreadRead({
   let finalThread = t;
   if (dirty) {
     finalThread =
-      mutateRegistry((freshReg) => {
-        const freshT =
-          freshReg.threads[t.threadId] ||
-          Object.values(freshReg.threads).find((x) => x.conversationId === t.conversationId);
-        if (!freshT) return null;
-        const freshCanceledAt = String(freshT.canceledAt || '');
-        const concurrentlyCanceled = Boolean(
-          freshCanceledAt &&
-            freshCanceledAt !== String(initialCanceledAt || '') &&
-            (!t.canceledAt || freshCanceledAt > String(t.canceledAt || '')),
-        );
-        const concurrentlyRestarted = Boolean(
-          freshT.runState === 'RUN_STATE_RUNNING' &&
-            (initialRunState !== 'RUN_STATE_RUNNING' ||
-              (freshT.updatedAt && initialUpdatedAt && freshT.updatedAt > initialUpdatedAt)),
-        );
-        const concurrentlyRestartedFromCancel = Boolean(
-          initialCanceledAt && !freshCanceledAt && freshT.runState === 'RUN_STATE_RUNNING',
-        );
-        if (
-          t.cancelClearedAt &&
-          (!freshT.cancelClearedAt || t.cancelClearedAt > freshT.cancelClearedAt)
-        ) {
-          freshT.cancelClearedAt = t.cancelClearedAt;
-        }
-        if (
-          t.bgTasksKilledAt &&
-          (!freshT.bgTasksKilledAt || t.bgTasksKilledAt > freshT.bgTasksKilledAt)
-        ) {
-          freshT.bgTasksKilledAt = t.bgTasksKilledAt;
-        }
-        if (initialCanceledAt && !t.canceledAt && freshCanceledAt === initialCanceledAt) {
-          clearManualCancelFieldsInRecord(freshT, t.cancelClearedAt || new Date().toISOString());
-        }
-        if (
-          liveRunStateUpdated &&
-          !concurrentlyRestarted &&
-          !concurrentlyRestartedFromCancel &&
-          !concurrentlyCanceled &&
-          !freshT.pendingModelSwitch &&
-          freshT.runState === initialRunState
-        ) {
-          freshT.runState = t.runState;
-        }
-        if (t.updatedAt && (!freshT.updatedAt || t.updatedAt > freshT.updatedAt)) {
-          freshT.updatedAt = t.updatedAt;
-        }
-        if (t.lastCompletedAt && (!freshT.lastCompletedAt || t.lastCompletedAt > freshT.lastCompletedAt)) {
-          freshT.lastCompletedAt = t.lastCompletedAt;
-        }
-        if (!concurrentlyRestarted && !concurrentlyRestartedFromCancel && !concurrentlyCanceled) {
-          freshT.hasPendingBgTask = t.hasPendingBgTask;
-          if (!isActivelyWorking) {
-            freshT.activeTool = '';
-            freshT.activeToolObj = null;
-          }
-        }
-        if (!isActivelyWorking && !concurrentlyCanceled) {
-          if (t.viewedAt && (!freshT.viewedAt || t.viewedAt > freshT.viewedAt)) {
-            freshT.viewedAt = t.viewedAt;
-          }
-          if (
-            Number.isInteger(t.acknowledgedStepIndex) &&
-            (!Number.isInteger(freshT.acknowledgedStepIndex) ||
-              t.acknowledgedStepIndex > freshT.acknowledgedStepIndex)
-          ) {
-            freshT.acknowledgedStepIndex = t.acknowledgedStepIndex;
-          }
-        }
-        const nextState = computeThreadBucket(
-          freshT,
-          concurrentlyCanceled ? { hasPendingBgTask: false, lastStepIndex: -1 } : liveAct,
-        );
-        freshT.bucket = nextState.bucket;
-        freshT.waitingReason = nextState.waitingReason;
-        return { ...freshT };
-      }) || t;
+      (await runInWriteTransactionAsync(db, (txDb) =>
+        updateThreadFieldsOptimistic(
+          txDb,
+          t.threadId,
+          (freshT) => {
+            const freshCanceledAt = String(freshT.canceledAt || '');
+            const concurrentlyCanceled = Boolean(
+              freshCanceledAt &&
+                freshCanceledAt !== String(initialCanceledAt || '') &&
+                (!t.canceledAt || freshCanceledAt > String(t.canceledAt || '')),
+            );
+            const concurrentlyRestarted = Boolean(
+              freshT.runState === 'RUN_STATE_RUNNING' &&
+                (initialRunState !== 'RUN_STATE_RUNNING' ||
+                  (freshT.updatedAt && initialUpdatedAt && freshT.updatedAt > initialUpdatedAt)),
+            );
+            const concurrentlyRestartedFromCancel = Boolean(
+              initialCanceledAt && !freshCanceledAt && freshT.runState === 'RUN_STATE_RUNNING',
+            );
+            if (
+              t.cancelClearedAt &&
+              (!freshT.cancelClearedAt || t.cancelClearedAt > freshT.cancelClearedAt)
+            ) {
+              freshT.cancelClearedAt = t.cancelClearedAt;
+            }
+            if (
+              t.bgTasksKilledAt &&
+              (!freshT.bgTasksKilledAt || t.bgTasksKilledAt > freshT.bgTasksKilledAt)
+            ) {
+              freshT.bgTasksKilledAt = t.bgTasksKilledAt;
+            }
+            if (initialCanceledAt && !t.canceledAt && freshCanceledAt === initialCanceledAt) {
+              clearManualCancelFieldsInRecord(freshT, t.cancelClearedAt || new Date().toISOString());
+            }
+            if (
+              liveRunStateUpdated &&
+              !concurrentlyRestarted &&
+              !concurrentlyRestartedFromCancel &&
+              !concurrentlyCanceled &&
+              !freshT.pendingModelSwitch &&
+              freshT.runState === initialRunState
+            ) {
+              freshT.runState = t.runState;
+            }
+            if (t.updatedAt && (!freshT.updatedAt || t.updatedAt > freshT.updatedAt)) {
+              freshT.updatedAt = t.updatedAt;
+            }
+            if (t.lastCompletedAt && (!freshT.lastCompletedAt || t.lastCompletedAt > freshT.lastCompletedAt)) {
+              freshT.lastCompletedAt = t.lastCompletedAt;
+            }
+            if (!concurrentlyRestarted && !concurrentlyRestartedFromCancel && !concurrentlyCanceled) {
+              freshT.hasPendingBgTask = t.hasPendingBgTask;
+              if (!isActivelyWorking) {
+                freshT.activeTool = '';
+                freshT.activeToolObj = null;
+              }
+            }
+            if (!isActivelyWorking && !concurrentlyCanceled) {
+              if (t.viewedAt && (!freshT.viewedAt || t.viewedAt > freshT.viewedAt)) {
+                freshT.viewedAt = t.viewedAt;
+              }
+              if (
+                Number.isInteger(t.acknowledgedStepIndex) &&
+                (!Number.isInteger(freshT.acknowledgedStepIndex) ||
+                  t.acknowledgedStepIndex > freshT.acknowledgedStepIndex)
+              ) {
+                freshT.acknowledgedStepIndex = t.acknowledgedStepIndex;
+              }
+            }
+            const nextState = computeThreadBucket(
+              freshT,
+              concurrentlyCanceled ? { hasPendingBgTask: false, lastStepIndex: -1 } : liveAct,
+            );
+            freshT.bucket = nextState.bucket;
+            freshT.waitingReason = nextState.waitingReason;
+            return { ...freshT };
+          },
+          { nowIso: new Date().toISOString() },
+        ),
+      ))?.thread || t;
   }
 
-  const decoratedThread = decorateThreadRecord(finalThread, dirty ? loadRegistry() : reg);
+  const decCtx = finalThread.workspaceKey
+    ? loadScopeContextFromDb(finalThread.workspaceKey, {
+        db,
+        includeActiveThreads: false,
+        includeTasks: true,
+        includeArchivedTasks: true,
+      })
+    : dbCtx;
+  const decoratedThread = decorateThreadRecord(finalThread, decCtx);
   return {
     ok: true,
     locale: resolveAppLocale(),
@@ -13611,7 +15339,8 @@ export async function getThreadMessages({
   requireScope = false,
   lsSoftTimeoutMs = 0,
 }) {
-  const reg = loadRegistry();
+  const db = openStoreDb();
+  const dbCtx = { __isDbScopeContext: true, __db: db, coordinators: {} };
   const { thread: t } = await resolveScopedThreadTarget({
     threadId,
     workspacePath: workspacePath || workspace,
@@ -13620,7 +15349,7 @@ export async function getThreadMessages({
     conversationId,
     projectId,
     requireScope: Boolean(requireScope),
-    reg,
+    reg: dbCtx,
   });
 
   const initialPendingAt = t.pendingModelSwitch?.requestedAt || '';
@@ -13905,162 +15634,173 @@ export async function getThreadMessages({
   let persistedT = t;
   if (dirty) {
     persistedT =
-      mutateRegistry((freshReg) => {
-        const freshT =
-          freshReg.threads[t.threadId] ||
-          Object.values(freshReg.threads).find((x) => x.conversationId === t.conversationId);
-        if (!freshT) return null;
-        const freshPendingAt = freshT.pendingModelSwitch?.requestedAt || '';
-        const hasConcurrentNewSwitch = Boolean(freshPendingAt && freshPendingAt !== initialPendingAt);
-        const freshCanceledAt = String(freshT.canceledAt || '');
-        const concurrentlyCanceled = Boolean(
-          freshCanceledAt &&
-            freshCanceledAt !== String(initialCanceledAt || '') &&
-            (!t.canceledAt || freshCanceledAt > String(t.canceledAt || '')),
-        );
-        const concurrentlyRestarted = Boolean(
-          !freshT.archived &&
-            freshT.runState === 'RUN_STATE_RUNNING' &&
-            (initialRunState !== 'RUN_STATE_RUNNING' ||
-              (freshT.updatedAt && initialUpdatedAt && freshT.updatedAt > initialUpdatedAt)),
-        );
-        const concurrentlyRestartedFromCancel = Boolean(
-          initialCanceledAt && !freshCanceledAt && freshT.runState === 'RUN_STATE_RUNNING',
-        );
-        if (initialPendingAt && !t.pendingModelSwitch && freshPendingAt === initialPendingAt) {
-          delete freshT.pendingModelSwitch;
-        }
-        if (
-          t.cancelClearedAt &&
-          (!freshT.cancelClearedAt || t.cancelClearedAt > freshT.cancelClearedAt)
-        ) {
-          freshT.cancelClearedAt = t.cancelClearedAt;
-        }
-        if (
-          t.bgTasksKilledAt &&
-          (!freshT.bgTasksKilledAt || t.bgTasksKilledAt > freshT.bgTasksKilledAt)
-        ) {
-          freshT.bgTasksKilledAt = t.bgTasksKilledAt;
-        }
-        if (initialCanceledAt && !t.canceledAt && freshCanceledAt === initialCanceledAt) {
-          clearManualCancelFieldsInRecord(freshT, t.cancelClearedAt || new Date().toISOString());
-        }
-        if (!hasConcurrentNewSwitch && !concurrentlyCanceled) {
-          if (
-            liveRunStateUpdated &&
-            !concurrentlyRestarted &&
-            !concurrentlyRestartedFromCancel &&
-            freshT.runState === initialRunState
-          ) {
-            freshT.runState = t.runState;
-          }
-          applyModelIdentityFields(freshT, t);
-        }
-        if (t.usage) freshT.usage = t.usage;
-        if (!freshT.archived) {
-          if (
-            t.duration &&
-            !hasConcurrentNewSwitch &&
-            !concurrentlyCanceled &&
-            !concurrentlyRestarted &&
-            !concurrentlyRestartedFromCancel
-          ) {
-            freshT.duration = t.duration;
-          }
-        } else {
-          if (!freshT.duration && t.duration) {
-            freshT.duration = freezeDurationSnapshot(t.duration);
-          } else if (freshT.duration?.activeRunStartedAt) {
-            freshT.duration = freezeDurationSnapshot(freshT.duration);
-          }
-        }
-        if (isCodex && t.codex && typeof t.codex === 'object') {
-          freshT.engine = 'codex';
-          const freshCodex = freshT.codex && typeof freshT.codex === 'object' ? freshT.codex : {};
-          const localTurn = Number(t.codex.turnSeq) || 1;
-          const freshTurn = Number(freshCodex.turnSeq) || 1;
-          if (freshTurn > localTurn) {
-            if (t.codex.sessionId && !freshCodex.sessionId) {
-              freshCodex.sessionId = t.codex.sessionId;
+      (await runInWriteTransactionAsync(db, (txDb) =>
+        updateThreadFieldsOptimistic(
+          txDb,
+          t.threadId,
+          (freshT) => {
+            const freshPendingAt = freshT.pendingModelSwitch?.requestedAt || '';
+            const hasConcurrentNewSwitch = Boolean(freshPendingAt && freshPendingAt !== initialPendingAt);
+            const freshCanceledAt = String(freshT.canceledAt || '');
+            const concurrentlyCanceled = Boolean(
+              freshCanceledAt &&
+                freshCanceledAt !== String(initialCanceledAt || '') &&
+                (!t.canceledAt || freshCanceledAt > String(t.canceledAt || '')),
+            );
+            const concurrentlyRestarted = Boolean(
+              !freshT.archived &&
+                freshT.runState === 'RUN_STATE_RUNNING' &&
+                (initialRunState !== 'RUN_STATE_RUNNING' ||
+                  (freshT.updatedAt && initialUpdatedAt && freshT.updatedAt > initialUpdatedAt)),
+            );
+            const concurrentlyRestartedFromCancel = Boolean(
+              initialCanceledAt && !freshCanceledAt && freshT.runState === 'RUN_STATE_RUNNING',
+            );
+            if (initialPendingAt && !t.pendingModelSwitch && freshPendingAt === initialPendingAt) {
+              delete freshT.pendingModelSwitch;
             }
-            freshT.codex = freshCodex;
-          } else {
-            freshT.codex = {
-              ...freshCodex,
-              ...t.codex,
-              sessionId: t.codex.sessionId || freshCodex.sessionId || '',
-            };
-          }
-          if (!concurrentlyRestarted && !concurrentlyRestartedFromCancel && !concurrentlyCanceled) {
-            if (t.lastSummary && (!freshT.lastSummary || t.lastSyncedStepIndex !== liveAct.lastStepIndex)) {
-              freshT.lastSummary = t.lastSummary;
+            if (
+              t.cancelClearedAt &&
+              (!freshT.cancelClearedAt || t.cancelClearedAt > freshT.cancelClearedAt)
+            ) {
+              freshT.cancelClearedAt = t.cancelClearedAt;
             }
-            freshT.stepsProgress = liveAct.stepsProgress || null;
-            freshT.stepsList = liveAct.stepsList || null;
-            freshT.toolStepCount = liveAct.toolStepCount || 0;
-          }
-        }
-        if (freshT.archived) {
-          if (freshT.runState === 'RUN_STATE_RUNNING') {
-            freshT.runState = 'RUN_STATE_IDLE';
-          }
-          if (t.lastSummary && !freshT.lastSummary) {
-            freshT.lastSummary = t.lastSummary;
-          }
-          if (Number(t.toolStepCount) > 0 && !(Number(freshT.toolStepCount) > 0)) {
-            freshT.toolStepCount = t.toolStepCount;
-          }
-        }
-        if (t.updatedAt && (!freshT.updatedAt || t.updatedAt > freshT.updatedAt)) {
-          freshT.updatedAt = t.updatedAt;
-        }
-        if (t.lastCompletedAt && (!freshT.lastCompletedAt || t.lastCompletedAt > freshT.lastCompletedAt)) {
-          freshT.lastCompletedAt = t.lastCompletedAt;
-        }
-        if (pendingMsgsUpdated) {
-          const currentPending = Array.isArray(freshT.pendingUserMessages)
-            ? freshT.pendingUserMessages
-            : [];
-          const stillIds = new Set((t.pendingUserMessages || []).map((p) => p.id));
-          const newestRemovedAt = t.updatedAt || '';
-          freshT.pendingUserMessages = currentPending.filter(
-            (p) =>
-              stillIds.has(p.id) ||
-              !initialPendingIds.has(p.id) ||
-              (p.createdAt && newestRemovedAt && p.createdAt > newestRemovedAt),
-          );
-        }
-        if (!concurrentlyRestarted && !concurrentlyRestartedFromCancel && !concurrentlyCanceled) {
-          freshT.hasPendingBgTask = freshT.archived ? false : t.hasPendingBgTask;
-          if (!isActivelyWorking) {
-            freshT.activeTool = '';
-            freshT.activeToolObj = null;
-          }
-        }
-        if (!isActivelyWorking && !concurrentlyCanceled && markRead) {
-          if (t.viewedAt && (!freshT.viewedAt || t.viewedAt > freshT.viewedAt)) {
-            freshT.viewedAt = t.viewedAt;
-          }
-          if (
-            Number.isInteger(t.acknowledgedStepIndex) &&
-            (!Number.isInteger(freshT.acknowledgedStepIndex) ||
-              t.acknowledgedStepIndex > freshT.acknowledgedStepIndex)
-          ) {
-            freshT.acknowledgedStepIndex = t.acknowledgedStepIndex;
-          }
-        }
-        const nextState = computeThreadBucket(
-          freshT,
-          concurrentlyCanceled ? { hasPendingBgTask: false, lastStepIndex: -1 } : liveAct,
-        );
-        freshT.bucket = nextState.bucket;
-        freshT.waitingReason = nextState.waitingReason;
-        return { ...freshT };
-      }) || t;
+            if (
+              t.bgTasksKilledAt &&
+              (!freshT.bgTasksKilledAt || t.bgTasksKilledAt > freshT.bgTasksKilledAt)
+            ) {
+              freshT.bgTasksKilledAt = t.bgTasksKilledAt;
+            }
+            if (initialCanceledAt && !t.canceledAt && freshCanceledAt === initialCanceledAt) {
+              clearManualCancelFieldsInRecord(freshT, t.cancelClearedAt || new Date().toISOString());
+            }
+            if (!hasConcurrentNewSwitch && !concurrentlyCanceled) {
+              if (
+                liveRunStateUpdated &&
+                !concurrentlyRestarted &&
+                !concurrentlyRestartedFromCancel &&
+                freshT.runState === initialRunState
+              ) {
+                freshT.runState = t.runState;
+              }
+              applyModelIdentityFields(freshT, t);
+            }
+            if (t.usage) freshT.usage = t.usage;
+            if (!freshT.archived) {
+              if (
+                t.duration &&
+                !hasConcurrentNewSwitch &&
+                !concurrentlyCanceled &&
+                !concurrentlyRestarted &&
+                !concurrentlyRestartedFromCancel
+              ) {
+                freshT.duration = t.duration;
+              }
+            } else {
+              if (!freshT.duration && t.duration) {
+                freshT.duration = freezeDurationSnapshot(t.duration);
+              } else if (freshT.duration?.activeRunStartedAt) {
+                freshT.duration = freezeDurationSnapshot(freshT.duration);
+              }
+            }
+            if (isCodex && t.codex && typeof t.codex === 'object') {
+              freshT.engine = 'codex';
+              const freshCodex = freshT.codex && typeof freshT.codex === 'object' ? freshT.codex : {};
+              const localTurn = Number(t.codex.turnSeq) || 1;
+              const freshTurn = Number(freshCodex.turnSeq) || 1;
+              if (freshTurn > localTurn) {
+                if (t.codex.sessionId && !freshCodex.sessionId) {
+                  freshCodex.sessionId = t.codex.sessionId;
+                }
+                freshT.codex = freshCodex;
+              } else {
+                freshT.codex = {
+                  ...freshCodex,
+                  ...t.codex,
+                  sessionId: t.codex.sessionId || freshCodex.sessionId || '',
+                };
+              }
+              if (!concurrentlyRestarted && !concurrentlyRestartedFromCancel && !concurrentlyCanceled) {
+                if (t.lastSummary && (!freshT.lastSummary || t.lastSyncedStepIndex !== liveAct.lastStepIndex)) {
+                  freshT.lastSummary = t.lastSummary;
+                }
+                freshT.stepsProgress = liveAct.stepsProgress || null;
+                freshT.stepsList = liveAct.stepsList || null;
+                freshT.toolStepCount = liveAct.toolStepCount || 0;
+              }
+            }
+            if (freshT.archived) {
+              if (freshT.runState === 'RUN_STATE_RUNNING') {
+                freshT.runState = 'RUN_STATE_IDLE';
+              }
+              if (t.lastSummary && !freshT.lastSummary) {
+                freshT.lastSummary = t.lastSummary;
+              }
+              if (Number(t.toolStepCount) > 0 && !(Number(freshT.toolStepCount) > 0)) {
+                freshT.toolStepCount = t.toolStepCount;
+              }
+            }
+            if (t.updatedAt && (!freshT.updatedAt || t.updatedAt > freshT.updatedAt)) {
+              freshT.updatedAt = t.updatedAt;
+            }
+            if (t.lastCompletedAt && (!freshT.lastCompletedAt || t.lastCompletedAt > freshT.lastCompletedAt)) {
+              freshT.lastCompletedAt = t.lastCompletedAt;
+            }
+            if (pendingMsgsUpdated) {
+              const currentPending = Array.isArray(freshT.pendingUserMessages)
+                ? freshT.pendingUserMessages
+                : [];
+              const stillIds = new Set((t.pendingUserMessages || []).map((p) => p.id));
+              const newestRemovedAt = t.updatedAt || '';
+              freshT.pendingUserMessages = currentPending.filter(
+                (p) =>
+                  stillIds.has(p.id) ||
+                  !initialPendingIds.has(p.id) ||
+                  (p.createdAt && newestRemovedAt && p.createdAt > newestRemovedAt),
+              );
+            }
+            if (!concurrentlyRestarted && !concurrentlyRestartedFromCancel && !concurrentlyCanceled) {
+              freshT.hasPendingBgTask = freshT.archived ? false : t.hasPendingBgTask;
+              if (!isActivelyWorking) {
+                freshT.activeTool = '';
+                freshT.activeToolObj = null;
+              }
+            }
+            if (!isActivelyWorking && !concurrentlyCanceled && markRead) {
+              if (t.viewedAt && (!freshT.viewedAt || t.viewedAt > freshT.viewedAt)) {
+                freshT.viewedAt = t.viewedAt;
+              }
+              if (
+                Number.isInteger(t.acknowledgedStepIndex) &&
+                (!Number.isInteger(freshT.acknowledgedStepIndex) ||
+                  t.acknowledgedStepIndex > freshT.acknowledgedStepIndex)
+              ) {
+                freshT.acknowledgedStepIndex = t.acknowledgedStepIndex;
+              }
+            }
+            const nextState = computeThreadBucket(
+              freshT,
+              concurrentlyCanceled ? { hasPendingBgTask: false, lastStepIndex: -1 } : liveAct,
+            );
+            freshT.bucket = nextState.bucket;
+            freshT.waitingReason = nextState.waitingReason;
+            return { ...freshT };
+          },
+          { nowIso: new Date().toISOString() },
+        ),
+      ))?.thread || t;
   }
 
   const locale = resolveAppLocale();
-  const decoratedThread = decorateThreadRecord(persistedT, dirty ? loadRegistry() : reg);
+  const decCtx = persistedT.workspaceKey
+    ? loadScopeContextFromDb(persistedT.workspaceKey, {
+        db,
+        includeActiveThreads: false,
+        includeTasks: true,
+        includeArchivedTasks: true,
+      })
+    : dbCtx;
+  const decoratedThread = decorateThreadRecord(persistedT, decCtx);
   const modelStamp = decoratedThread.modelDisplayName || decoratedThread.resolvedModel || decoratedThread.model || '';
   const canceledDuringCall = Boolean(
     decoratedThread.canceledAt &&
@@ -14176,16 +15916,29 @@ function formatQuotedCustomInstruction(text) {
 
 function findThreadInRegistry(reg, threadId) {
   const tid = String(threadId || '').trim();
-  if (!tid || !reg?.threads) return null;
-  return (
-    reg.threads[tid] ||
-    Object.values(reg.threads).find((x) => x && x.conversationId === tid) ||
-    null
-  );
+  if (!tid) return null;
+  if (reg?.threads && typeof reg.threads === 'object') {
+    const cachedHit =
+      reg.threads[tid] ||
+      Object.values(reg.threads).find((x) => x && x.conversationId === tid) ||
+      null;
+    if (cachedHit) return cachedHit;
+  }
+  if (!reg || reg.__isDbScopeContext) {
+    const db = reg?.__db || openStoreDb();
+    return (
+      queryThreadById(db, tid, { includeTaskPrompt: true }) ||
+      queryThreadByConversationId(db, tid, { includeTaskPrompt: true }) ||
+      null
+    );
+  }
+  return null;
 }
 
 export function resolveDecisionScopeSync(scopeInput = {}, existingReg = null) {
-  const reg = existingReg || loadRegistry();
+  const isDbCtx = !existingReg || Boolean(existingReg.__isDbScopeContext);
+  const db = isDbCtx ? existingReg?.__db || openStoreDb() : null;
+  const reg = existingReg || { __isDbScopeContext: true, __db: db, coordinators: {} };
   const input =
     typeof scopeInput === 'string'
       ? { workspaceKey: scopeInput }
@@ -14249,7 +16002,9 @@ export function resolveDecisionScopeSync(scopeInput = {}, existingReg = null) {
     // Align precedence with resolveProjectScope(): check conversationId first, then coordinatorId
     const convCandidates = [...new Set([rawConvId, rawCoordId].filter(Boolean))];
     for (const cid of convCandidates) {
-      const byThread = Object.values(reg.threads || {}).find((t) => t?.conversationId === cid);
+      const byThread = isDbCtx
+        ? queryThreadByConversationId(db, cid, { includeTaskPrompt: false })
+        : Object.values(reg.threads || {}).find((t) => t?.conversationId === cid);
       if (byThread?.workspaceKey) {
         scopeKey = normalizeScopeKeyForMatch(byThread.workspaceKey);
         if (!projectId && byThread.projectId && byThread.projectId !== 'outside-of-project') {
@@ -14260,7 +16015,9 @@ export function resolveDecisionScopeSync(scopeInput = {}, existingReg = null) {
         }
         break;
       }
-      const byCoord = Object.values(reg.coordinators || {}).find((c) => c?.conversationId === cid);
+      const byCoord = isDbCtx
+        ? queryCoordinatorByConversationId(db, cid)?.coordinator || null
+        : Object.values(reg.coordinators || {}).find((c) => c?.conversationId === cid);
       if (byCoord?.key) {
         scopeKey = normalizeScopeKeyForMatch(byCoord.key);
         if (!projectId && byCoord.projectId && byCoord.projectId !== 'outside-of-project') {
@@ -14273,7 +16030,9 @@ export function resolveDecisionScopeSync(scopeInput = {}, existingReg = null) {
   }
 
   if (!scopeKey && projectId) {
-    const byProj = Object.values(reg.coordinators || {}).find((c) => c?.projectId === projectId);
+    const byProj = isDbCtx
+      ? queryCoordinatorByProjectId(db, projectId)?.coordinator || null
+      : Object.values(reg.coordinators || {}).find((c) => c?.projectId === projectId);
     if (byProj?.key) {
       scopeKey = normalizeScopeKeyForMatch(byProj.key);
       if (!coordinatorId && byProj.conversationId) coordinatorId = byProj.conversationId;
@@ -14370,6 +16129,41 @@ function hasOtherScopePathClaim(activeReg, normKey, normWs, normRealWs = '') {
           (normRealWs && isNormalizedPathEqualOrDescendant(normRealWs, candidatePath))),
     );
 
+  if (!activeReg || activeReg.__isDbScopeContext) {
+    const db = activeReg?.__db || openStoreDb();
+    for (const c of Object.values(queryAllCoordinators(db))) {
+      if (!c?.key || isSameScopeKey(c.key, normKey)) continue;
+      const otherNormKey = normalizeScopeKeyForMatch(c.key);
+      for (const p of [
+        isFilesystemPathKey(otherNormKey) ? otherNormKey : '',
+        c.repoRoot ? normalizeKey(c.repoRoot) : '',
+        c.workspacePath ? normalizeKey(c.workspacePath) : '',
+      ]) {
+        if (matchesTargetPath(p)) return true;
+      }
+    }
+    for (const otherT of queryAllThreadPathDescriptors(db)) {
+      if (!otherT?.workspace_key || isSameScopeKey(otherT.workspace_key, normKey)) continue;
+      const otherNormKey = normalizeScopeKeyForMatch(otherT.workspace_key);
+      for (const p of [
+        isFilesystemPathKey(otherNormKey) ? otherNormKey : '',
+        otherT.repo_root ? normalizeKey(otherT.repo_root) : '',
+        otherT.workspace_path ? normalizeKey(otherT.workspace_path) : '',
+        otherT.worktree_path ? normalizeKey(otherT.worktree_path) : '',
+      ]) {
+        if (matchesTargetPath(p)) return true;
+      }
+    }
+    for (const otherD of queryDecisionsByScope(db, '')) {
+      if (!otherD?.workspaceKey || isSameScopeKey(otherD.workspaceKey, normKey)) continue;
+      const otherNormKey = normalizeScopeKeyForMatch(otherD.workspaceKey);
+      if (isFilesystemPathKey(otherNormKey) && matchesTargetPath(otherNormKey)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   for (const c of Object.values(activeReg?.coordinators || {})) {
     if (!c?.key || isSameScopeKey(c.key, normKey)) continue;
     const otherNormKey = normalizeScopeKeyForMatch(c.key);
@@ -14404,12 +16198,15 @@ function hasOtherScopePathClaim(activeReg, normKey, normWs, normRealWs = '') {
 }
 
 function hasScopeProjectIdConflict(activeReg, normKey, cleanProjId) {
-  if (!activeReg || !normKey || !cleanProjId) return false;
+  if (!normKey || !cleanProjId) return false;
   if (
     normKey.startsWith('project:') &&
     normKey !== normalizeScopeKeyForMatch(`project:${cleanProjId}`)
   ) {
     return true;
+  }
+  if (!activeReg || activeReg.__isDbScopeContext) {
+    return hasScopeProjectIdConflictInDb(activeReg?.__db || openStoreDb(), normKey, cleanProjId);
   }
   for (const c of Object.values(activeReg.coordinators || {})) {
     if (!c?.key || !isSameScopeKey(c.key, normKey)) continue;
@@ -14431,7 +16228,7 @@ function hasScopeProjectIdConflict(activeReg, normKey, cleanProjId) {
 
 /**
  * Synchronous fast-path scope resolver for lightweight decision reads (`manage_decisions(action="list")`).
- * Hits local `registry.json` via `resolveDecisionScopeSync()` without spawning `git` or calling LS RPCs,
+ * Hits SQLite indexed tables via `resolveDecisionScopeSync()` without spawning `git` or calling LS RPCs,
  * enforcing fail-closed `retiredCoordinatorIds`, strict URI/path syntax, physical `realpathSync` containment,
  * nested-`.git`, and cross-project conflict guards.
  * Returns `null` when scope is unknown or ambiguous so callers safely fall back to `resolveProjectScope()`.
@@ -14444,7 +16241,9 @@ export function resolveFastKnownDecisionScopeSync({
   projectId = '',
   reg = null,
 } = {}) {
-  const activeReg = reg || loadRegistry({ bypassCache: true });
+  const isDbCtx = !reg || Boolean(reg.__isDbScopeContext);
+  const db = isDbCtx ? reg?.__db || openStoreDb() : null;
+  const activeReg = reg || { __isDbScopeContext: true, __db: db, coordinators: {} };
   const rawWsPath = String(workspacePath || '').trim();
   const rawWsKey = String(workspaceKey || '').trim();
   const rawCoordId = String(coordinatorId || '').trim();
@@ -14482,13 +16281,17 @@ export function resolveFastKnownDecisionScopeSync({
   }
 
   const knownCoord = lookupCoordinatorForScope(activeReg, { scopeKey: normKey });
-  const scopeThreads = Object.values(activeReg.threads || {}).filter(
-    (t) => t && t.workspaceKey && isSameScopeKey(t.workspaceKey, normKey),
-  );
-  const scopeDecisions = Object.values(activeReg.decisions || {}).filter(
-    (d) => d && d.workspaceKey && isSameScopeKey(d.workspaceKey, normKey),
-  );
-  if (!knownCoord && scopeThreads.length === 0 && scopeDecisions.length === 0) {
+  const { hasThreads, hasDecisions } = isDbCtx
+    ? hasAnyThreadOrDecisionInScope(db, normKey)
+    : {
+        hasThreads: Object.values(activeReg.threads || {}).some(
+          (t) => t && t.workspaceKey && isSameScopeKey(t.workspaceKey, normKey),
+        ),
+        hasDecisions: Object.values(activeReg.decisions || {}).some(
+          (d) => d && d.workspaceKey && isSameScopeKey(d.workspaceKey, normKey),
+        ),
+      };
+  if (!knownCoord && !hasThreads && !hasDecisions) {
     return null;
   }
 
@@ -14507,7 +16310,7 @@ export function resolveFastKnownDecisionScopeSync({
     return null;
   }
 
-  if (knownCoord || scopeThreads.length > 0) {
+  if (knownCoord || hasThreads) {
     return tryFastResolveKnownScopeFromKey({
       cleanWsKey: normKey,
       cleanWsPath,
@@ -14535,7 +16338,11 @@ export function resolveFastKnownDecisionScopeSync({
   }
 
   const baseDir = isFilesystemPathKey(normKey) ? normKey || cleanWsPath : '';
-  const firstDec = scopeDecisions[0] || null;
+  const firstDec = isDbCtx
+    ? queryDecisionsByScope(db, normKey)[0] || null
+    : Object.values(activeReg.decisions || {}).find(
+        (d) => d && d.workspaceKey && isSameScopeKey(d.workspaceKey, normKey),
+      ) || null;
   return {
     scopeKey: normKey,
     scopeKind: normKey.startsWith('project:')
@@ -14626,7 +16433,9 @@ function normalizeDecisionOptions(rawOptions, { threadId = '', title = '', summa
 }
 
 export function listDecisions(scope = {}, existingReg = null) {
-  const reg = existingReg || loadRegistry();
+  const isDbCtx = !existingReg || Boolean(existingReg.__isDbScopeContext);
+  const db = isDbCtx ? existingReg?.__db || openStoreDb() : null;
+  const reg = existingReg || { __isDbScopeContext: true, __db: db, coordinators: {} };
   const opts =
     typeof scope === 'string'
       ? { workspaceKey: scope }
@@ -14635,20 +16444,31 @@ export function listDecisions(scope = {}, existingReg = null) {
         : {};
   const includeResolved = Boolean(opts.includeResolved);
   const allWorkspaces = Boolean(opts.allWorkspaces);
-  const decisions = Object.values(reg.decisions || {}).filter(
-    (d) => d && typeof d === 'object' && d.id,
-  );
 
   let filtered;
-  if (allWorkspaces) {
-    filtered = decisions.filter((d) => includeResolved || isActiveDecisionStatus(d.status));
+  if (isDbCtx) {
+    const statuses = includeResolved ? null : ['pending', 'sending'];
+    if (allWorkspaces) {
+      filtered = queryDecisionsByScope(db, '', { statuses });
+    } else {
+      const resolved = resolveDecisionScopeSync(opts, reg);
+      if (!resolved.scopeKey) return [];
+      filtered = queryDecisionsByScope(db, resolved.scopeKey, { statuses });
+    }
   } else {
-    const resolved = resolveDecisionScopeSync(opts, reg);
-    if (!resolved.scopeKey) return [];
-    filtered = decisions.filter((d) => {
-      if (!includeResolved && !isActiveDecisionStatus(d.status)) return false;
-      return isSameScopeKey(d.workspaceKey, resolved.scopeKey);
-    });
+    const decisions = Object.values(reg.decisions || {}).filter(
+      (d) => d && typeof d === 'object' && d.id,
+    );
+    if (allWorkspaces) {
+      filtered = decisions.filter((d) => includeResolved || isActiveDecisionStatus(d.status));
+    } else {
+      const resolved = resolveDecisionScopeSync(opts, reg);
+      if (!resolved.scopeKey) return [];
+      filtered = decisions.filter((d) => {
+        if (!includeResolved && !isActiveDecisionStatus(d.status)) return false;
+        return isSameScopeKey(d.workspaceKey, resolved.scopeKey);
+      });
+    }
   }
 
   filtered.sort((a, b) => {
@@ -14685,13 +16505,15 @@ export function addDecision(params = {}) {
     throw new Error('`title` is required to add a decision.');
   }
   const summary = String(params?.summary || '').trim().slice(0, 400);
+  const db = openStoreDb();
 
-  return mutateRegistry((reg) => {
-    assertNotRetiredCoordinator(reg, {
+  return runInWriteTransaction(db, (txDb) => {
+    const txCtx = { __isDbScopeContext: true, __db: txDb, coordinators: {} };
+    assertNotRetiredCoordinator(txCtx, {
       coordinatorId: params?.coordinatorId || '',
       conversationId: params?.conversationId || '',
     });
-    const resolved = resolveDecisionScopeSync(params, reg);
+    const resolved = resolveDecisionScopeSync(params, txCtx);
     if (resolved.crossProjectThreadId) {
       throw new Error(
         `Cross-project access denied: thread "${resolved.crossProjectThreadId}" belongs to a different project scope than "${resolved.scopeKey}".`,
@@ -14710,14 +16532,10 @@ export function addDecision(params = {}) {
       );
     }
 
-    const nextSeq =
-      Math.max(Number(reg.decisionSeq) || 0, inferMaxDecisionSeq(reg.decisions)) + 1;
-    reg.decisionSeq = nextSeq;
-    const id = `dec-${String(nextSeq).padStart(3, '0')}`;
     const now = new Date().toISOString();
     const threadId = resolved.threadId || '';
-    const linkedThread = threadId ? findThreadInRegistry(reg, threadId) : null;
-    const threadProjectSeq = linkedThread ? getEffectiveThreadProjectSeq(linkedThread, reg) : 0;
+    const linkedThread = threadId ? findThreadInRegistry(txCtx, threadId) : null;
+    const threadProjectSeq = linkedThread ? getEffectiveThreadProjectSeq(linkedThread, txCtx) : 0;
     const threadLocalId = linkedThread
       ? getThreadDisplayId(
           threadProjectSeq > 0 && !parsePositiveSeq(linkedThread.projectSeq)
@@ -14732,37 +16550,39 @@ export function addDecision(params = {}) {
       summary,
     });
 
-    const record = {
-      id,
-      source: 'explicit',
-      workspaceKey: resolved.scopeKey,
-      projectId: resolved.projectId || '',
-      coordinatorId: resolved.coordinatorId || '',
-      threadId,
-      threadLastCommit,
-      resolvedThreadLastCommit: '',
-      title: title.slice(0, 140),
-      summary,
-      options,
-      status: 'pending',
-      sendingClaimToken: '',
-      sendingClaimedAt: '',
-      createdAt: now,
-      updatedAt: now,
-      resolvedAt: '',
-      resolvedOptionId: '',
-      resolvedOptionLabel: '',
-      resolvedCustomMessage: '',
-      dismissedBy: '',
-    };
+    const saved = createDecisionInDb(
+      txDb,
+      ({ id }) => ({
+        id,
+        source: 'explicit',
+        workspaceKey: resolved.scopeKey,
+        projectId: resolved.projectId || '',
+        coordinatorId: resolved.coordinatorId || '',
+        threadId,
+        threadLastCommit,
+        resolvedThreadLastCommit: '',
+        title: title.slice(0, 140),
+        summary,
+        options,
+        status: 'pending',
+        sendingClaimToken: '',
+        sendingClaimedAt: '',
+        createdAt: now,
+        updatedAt: now,
+        resolvedAt: '',
+        resolvedOptionId: '',
+        resolvedOptionLabel: '',
+        resolvedCustomMessage: '',
+        dismissedBy: '',
+      }),
+      { nowIso: now },
+    );
 
-    if (!reg.decisions || typeof reg.decisions !== 'object') reg.decisions = {};
-    reg.decisions[id] = record;
     return {
-      ...record,
+      ...saved,
       ...(threadProjectSeq > 0 ? { threadProjectSeq } : {}),
       ...(threadLocalId ? { threadLocalId } : {}),
-      options: record.options.map((o) => ({ ...o })),
+      options: (saved.options || []).map((o) => ({ ...o })),
     };
   });
 }
@@ -14772,9 +16592,13 @@ function claimExplicitDecision(
   claimToken,
   { coordinatorId = '', conversationId = '', expectedScopeKey = '' } = {},
 ) {
-  return mutateRegistry((reg) => {
-    assertNotRetiredCoordinator(reg, { coordinatorId, conversationId });
-    const existing = reg.decisions?.[decisionId];
+  const db = openStoreDb();
+  return runInWriteTransaction(db, (txDb) => {
+    assertNotRetiredCoordinator(
+      { __isDbScopeContext: true, __db: txDb },
+      { coordinatorId, conversationId },
+    );
+    const existing = queryDecisionById(txDb, decisionId);
     if (!existing) {
       throw new Error(`Decision not found: ${decisionId}`);
     }
@@ -14787,33 +16611,22 @@ function claimExplicitDecision(
         `Cross-project access denied: decision "${existing.id}" belongs to a different project scope than "${expectedScopeKey}".`,
       );
     }
-    if (existing.status === 'resolved' || existing.status === 'dismissed') {
-      return {
-        claimed: false,
-        reason: 'already_resolved',
-        decision: cloneDecisionRecord(existing),
-      };
-    }
-    if (
-      existing.status === 'sending' &&
-      existing.sendingClaimToken &&
-      existing.sendingClaimToken !== claimToken &&
-      isDecisionClaimFresh(existing.sendingClaimedAt)
-    ) {
-      return {
-        claimed: false,
-        reason: 'in_progress',
-        decision: cloneDecisionRecord(existing),
-      };
-    }
     const now = new Date().toISOString();
-    existing.status = 'sending';
-    existing.sendingClaimToken = claimToken;
-    existing.sendingClaimedAt = now;
-    existing.updatedAt = now;
+    const claimRes = claimExplicitDecisionInDb(txDb, decisionId, {
+      token: claimToken,
+      nowIso: now,
+      staleMs: DECISION_CLAIM_STALE_MS,
+    });
+    if (!claimRes.ok) {
+      return {
+        claimed: false,
+        reason: claimRes.terminal ? 'already_resolved' : 'in_progress',
+        decision: cloneDecisionRecord(claimRes.decision || existing),
+      };
+    }
     return {
       claimed: true,
-      decision: cloneDecisionRecord(existing),
+      decision: cloneDecisionRecord(claimRes.decision),
     };
   });
 }
@@ -14821,16 +16634,7 @@ function claimExplicitDecision(
 function releaseExplicitDecisionClaim(decisionId, claimToken) {
   if (!decisionId || !claimToken) return;
   try {
-    mutateRegistry((reg) => {
-      const existing = reg.decisions?.[decisionId];
-      if (!existing) return;
-      if (existing.status === 'sending' && existing.sendingClaimToken === claimToken) {
-        existing.status = 'pending';
-        existing.sendingClaimToken = '';
-        existing.sendingClaimedAt = '';
-        existing.updatedAt = new Date().toISOString();
-      }
-    });
+    releaseExplicitDecisionClaimInDb(openStoreDb(), decisionId, { token: claimToken });
   } catch {
     // Non-fatal rollback error
   }
@@ -14841,11 +16645,13 @@ function claimAutoDecision(
   claimToken,
   { threadId = '', autoKind = '', lastCommit = '', coordinatorId = '', conversationId = '' } = {},
 ) {
-  return mutateRegistry((reg) => {
-    assertNotRetiredCoordinator(reg, { coordinatorId, conversationId });
+  const db = openStoreDb();
+  return runInWriteTransaction(db, (txDb) => {
+    const txCtx = { __isDbScopeContext: true, __db: txDb };
+    assertNotRetiredCoordinator(txCtx, { coordinatorId, conversationId });
     if (
       threadId &&
-      isAutoDecisionDismissed(reg, {
+      isAutoDecisionDismissed(txCtx, {
         threadId,
         autoKind,
         lastCommit,
@@ -14853,26 +16659,22 @@ function claimAutoDecision(
     ) {
       return { claimed: false, reason: 'already_resolved' };
     }
-    if (!reg.inFlightAutoDecisions || typeof reg.inFlightAutoDecisions !== 'object') {
-      reg.inFlightAutoDecisions = {};
-    }
-    const cur = reg.inFlightAutoDecisions[autoClaimKey];
-    if (
-      cur &&
-      cur.state === 'sending' &&
-      cur.token &&
-      cur.token !== claimToken &&
-      isDecisionClaimFresh(cur.claimedAt)
-    ) {
+    const nowMs = Date.now();
+    const res = claimInFlightLockInDb(txDb, {
+      lockKind: 'auto_decision',
+      lockKey: autoClaimKey,
+      ownerPid: process.pid,
+      claimToken,
+      state: 'sending',
+      meta: { updatedAt: new Date(nowMs).toISOString() },
+      nowMs,
+      ttlMs: DECISION_CLAIM_STALE_MS,
+      pidGraceMs: 0,
+      isPidAliveFn: () => true, // Match in-process timestamp lease semantics (isDecisionClaimFresh = 60s)
+    });
+    if (!res.claimed) {
       return { claimed: false, reason: 'in_progress' };
     }
-    const now = new Date().toISOString();
-    reg.inFlightAutoDecisions[autoClaimKey] = {
-      state: 'sending',
-      token: claimToken,
-      claimedAt: now,
-      updatedAt: now,
-    };
     return { claimed: true };
   });
 }
@@ -14880,17 +16682,11 @@ function claimAutoDecision(
 function releaseAutoDecisionClaim(autoClaimKey, claimToken) {
   if (!autoClaimKey || !claimToken) return;
   try {
-    mutateRegistry((reg) => {
-      const cur = reg.inFlightAutoDecisions?.[autoClaimKey];
-      if (cur && cur.state === 'sending' && cur.token === claimToken) {
-        const now = new Date().toISOString();
-        reg.inFlightAutoDecisions[autoClaimKey] = {
-          state: 'released',
-          token: '',
-          claimedAt: '',
-          updatedAt: now,
-        };
-      }
+    releaseInFlightLockInDb(openStoreDb(), {
+      lockKind: 'auto_decision',
+      lockKey: autoClaimKey,
+      claimToken,
+      preserveTombstone: true,
     });
   } catch {
     // Non-fatal rollback error
@@ -14909,12 +16705,14 @@ export function resolveDecision(idOrParams, extra = {}) {
     throw new Error('`decisionId` is required to resolve a decision.');
   }
 
-  return mutateRegistry((reg) => {
-    assertNotRetiredCoordinator(reg, {
+  const db = openStoreDb();
+  return runInWriteTransaction(db, (txDb) => {
+    const txCtx = { __isDbScopeContext: true, __db: txDb, coordinators: {} };
+    assertNotRetiredCoordinator(txCtx, {
       coordinatorId: opts.coordinatorId || '',
       conversationId: opts.conversationId || '',
     });
-    const existing = reg.decisions?.[decisionId];
+    const existing = queryDecisionById(txDb, decisionId);
     if (!existing) {
       throw new Error(`Decision not found: ${decisionId}`);
     }
@@ -14940,7 +16738,7 @@ export function resolveDecision(idOrParams, extra = {}) {
           conversationId: opts.conversationId || '',
           projectId: rawResolveProjId,
         },
-        reg,
+        txCtx,
       );
       const effectiveScopeKey = normalizeScopeKeyForMatch(
         (rawExpectedScope && rawExpectedScope !== '*' ? rawExpectedScope : '') ||
@@ -15006,7 +16804,7 @@ export function resolveDecision(idOrParams, extra = {}) {
     if (optionLabel) existing.resolvedOptionLabel = optionLabel;
     if (customMessage) existing.resolvedCustomMessage = customMessage;
     if (nextStatus === 'resolved' && existing.threadId) {
-      const linkedThread = findThreadInRegistry(reg, existing.threadId);
+      const linkedThread = findThreadInRegistry(txCtx, existing.threadId);
       const effectiveCommit = String(
         opts.threadLastCommit ||
           linkedThread?.git?.lastCommit ||
@@ -15019,7 +16817,8 @@ export function resolveDecision(idOrParams, extra = {}) {
       }
     }
 
-    return cloneDecisionRecord(existing);
+    const saved = upsertDecisionInDb(txDb, existing);
+    return cloneDecisionRecord(saved || existing);
   });
 }
 
@@ -15219,7 +17018,9 @@ export function dismissDecision(decisionIdOrAutoKey, opts = {}) {
     .trim()
     .slice(0, 120);
 
-  return mutateRegistry((reg) => {
+  const db = openStoreDb();
+  return runInWriteTransaction(db, (txDb) => {
+    const reg = { __isDbScopeContext: true, __db: txDb, coordinators: {} };
     assertNotRetiredCoordinator(reg, {
       coordinatorId: callerCoordId,
       conversationId: callerConvId,
@@ -15250,8 +17051,9 @@ export function dismissDecision(decisionIdOrAutoKey, opts = {}) {
       throw new Error('Unable to resolve project scope for decision (fail-closed).');
     }
 
-    if (explicitCandidateId && reg.decisions?.[explicitCandidateId]) {
-      const existing = reg.decisions[explicitCandidateId];
+    const explicitCandidate = explicitCandidateId ? queryDecisionById(txDb, explicitCandidateId) : null;
+    if (explicitCandidateId && explicitCandidate) {
+      const existing = explicitCandidate;
       if (
         callerScopeKey &&
         existing.workspaceKey &&
@@ -15298,11 +17100,12 @@ export function dismissDecision(decisionIdOrAutoKey, opts = {}) {
       existing.dismissedBy = auditDismissedBy || existing.dismissedBy || 'direct_dismiss';
       if (auditOptionId) existing.resolvedOptionId = auditOptionId;
       if (auditOptionLabel) existing.resolvedOptionLabel = auditOptionLabel;
+      const saved = upsertDecisionInDb(txDb, existing);
       return {
         ok: true,
         source: 'explicit',
         decisionId: explicitCandidateId,
-        decision: cloneDecisionRecord(existing),
+        decision: cloneDecisionRecord(saved || existing),
       };
     }
 
@@ -15377,15 +17180,58 @@ export function dismissDecision(decisionIdOrAutoKey, opts = {}) {
       ...(resolution ? { resolution } : {}),
       ...(customMessage ? { customMessage } : {}),
     };
-    if (!reg.dismissedAutoDecisions || typeof reg.dismissedAutoDecisions !== 'object') {
-      reg.dismissedAutoDecisions = {};
-    }
-    reg.dismissedAutoDecisions[storeKey] = entry;
+    upsertDismissedAutoDecisionInDb(txDb, storeKey, entry);
     if (!resolution && parsed.autoKind === 'watchdog_stalled' && parsed.workspaceKey && parsed.threadId) {
-      snoozeThreadWatchdogInReg(reg, {
-        workspaceKey: parsed.workspaceKey,
-        threadId: parsed.threadId,
-      });
+      mutateWatchdogThreadInDb(
+        txDb,
+        parsed.workspaceKey,
+        parsed.threadId,
+        (cur) => {
+          const base = cur || {
+            state: 'snoozed',
+            stalled: false,
+            stallReason: '',
+            stallFingerprint: '',
+            stalledSinceAt: '',
+            stalledDurationMs: 0,
+            mismatchSinceAt: '',
+            lastProgressAt: '',
+            lastObservedUpdatedAt: '',
+            lastObservedStepCount: 0,
+            lastObservedTranscriptSize: 0,
+            lastObservedTranscriptMtimeMs: 0,
+            alertCount: 0,
+            lastAlertFingerprint: '',
+            lastAlertAt: '',
+            lastAlertCoordinatorId: '',
+            nextAlertEligibleAt: '',
+            pendingDelivery: false,
+            pendingDeliveryReason: '',
+            pendingDeliveryPayload: null,
+            deliveryState: '',
+            deliveryClaimToken: '',
+            deliveryClaimedAt: '',
+            deliveryClaimOwner: '',
+            snoozedUntil: '',
+            snoozedFingerprint: '',
+            updatedAt: now,
+          };
+          const regShim = {
+            watchdogState: {
+              [parsed.workspaceKey]: {
+                scopeKey: parsed.workspaceKey,
+                threads: cur ? { [parsed.threadId]: base } : {},
+              },
+            },
+          };
+          snoozeThreadWatchdogInReg(regShim, {
+            workspaceKey: parsed.workspaceKey,
+            threadId: parsed.threadId,
+          });
+          return regShim.watchdogState[parsed.workspaceKey]?.threads?.[parsed.threadId] || null;
+        },
+        { createScopeIfMissing: true, nowIso: now },
+      );
     }
     return {
       ok: true,
@@ -15397,9 +17243,29 @@ export function dismissDecision(decisionIdOrAutoKey, opts = {}) {
 }
 
 function isAutoDecisionDismissed(reg, { threadId, autoKind, lastCommit }) {
-  const map = reg?.dismissedAutoDecisions;
-  if (!map || typeof map !== 'object' || !threadId) return false;
+  if (!threadId) return false;
   const commitStamp = String(lastCommit || '').trim() || '__no_commit__';
+  if (
+    !reg ||
+    (reg.__isDbScopeContext &&
+      (!reg.dismissedAutoDecisions || Object.keys(reg.dismissedAutoDecisions).length === 0))
+  ) {
+    const db = reg?.__db || openStoreDb();
+    const rows = queryDismissedAutoDecisionsByThreadKind(db, threadId);
+    const keysToCheck = new Set([
+      `${threadId}:${autoKind}`,
+      `${threadId}:*`,
+      `${threadId}:${commitStamp}`,
+    ]);
+    return rows.some(
+      (entry) =>
+        entry &&
+        keysToCheck.has(entry.key) &&
+        String(entry.lastCommit || '__no_commit__') === commitStamp,
+    );
+  }
+  const map = reg?.dismissedAutoDecisions;
+  if (!map || typeof map !== 'object') return false;
   const keysToCheck = [
     `${threadId}:${autoKind}`,
     `${threadId}:*`,
@@ -15627,6 +17493,14 @@ function hasResolvedExplicitDecisionForCommit(reg, { scopeKey = '', threadId = '
   const tid = String(threadId || '').trim();
   const commitStamp = String(lastCommit || '').trim();
   if (!tid || !commitStamp || commitStamp === '__no_commit__') return false;
+  if (!reg || reg.__isDbScopeContext) {
+    const matched = queryResolvedExplicitDecisionForCommit(reg?.__db || openStoreDb(), {
+      threadId: tid,
+      commit: commitStamp,
+    });
+    if (!matched) return false;
+    return !scopeKey || !matched.workspaceKey || isSameScopeKey(matched.workspaceKey, scopeKey);
+  }
   for (const d of Object.values(reg?.decisions || {})) {
     if (!d || typeof d !== 'object') continue;
     if (d.status !== 'resolved') continue;
@@ -15674,17 +17548,28 @@ export function isArchivableWorktreeThread(t) {
  * aligned with buildBoardDecisions(). Fails closed when scope cannot be resolved or is '*'.
  */
 export function listArchivableWorktreeThreads(scope = {}, threads = null, opts = {}) {
-  const reg = opts?.reg || loadRegistry();
+  const db = opts?.reg?.__db || openStoreDb();
+  const baseCtx = opts?.reg || { __isDbScopeContext: true, __db: db, coordinators: {} };
   const scopeObj =
     typeof scope === 'string'
       ? { workspaceKey: scope }
       : scope && typeof scope === 'object'
         ? scope
         : {};
-  const resolved = resolveDecisionScopeSync(scopeObj, reg);
+  const resolved = resolveDecisionScopeSync(scopeObj, baseCtx);
   if (!resolved.scopeKey) {
     return [];
   }
+  const reg = opts?.reg
+    ? opts.reg
+    : loadScopeContextFromDb(resolved.scopeKey, {
+        db,
+        includeActiveThreads: !Array.isArray(threads),
+        includeTasks: true,
+        includePendingDecisions: true,
+        includeWatchdog: true,
+        includeTaskPrompt: false,
+      });
 
   const explicitList = listDecisions(
     { ...scopeObj, scopeKey: resolved.scopeKey, includeResolved: false },
@@ -15721,7 +17606,8 @@ export function listArchivableWorktreeThreads(scope = {}, threads = null, opts =
 }
 
 export function buildBoardDecisions(scope = {}, threads = null, opts = {}) {
-  const reg = opts?.reg || loadRegistry({ bypassCache: true });
+  const db = opts?.reg?.__db || openStoreDb();
+  const baseCtx = opts?.reg || { __isDbScopeContext: true, __db: db, coordinators: {} };
   const locale = opts?.locale || resolveAppLocale();
   const scopeObj =
     typeof scope === 'string'
@@ -15729,7 +17615,21 @@ export function buildBoardDecisions(scope = {}, threads = null, opts = {}) {
       : scope && typeof scope === 'object'
         ? scope
         : {};
-  const resolved = resolveDecisionScopeSync(scopeObj, reg);
+  const resolved = resolveDecisionScopeSync(scopeObj, baseCtx);
+  const reg = opts?.reg
+    ? opts.reg
+    : resolved.scopeKey
+      ? loadScopeContextFromDb(resolved.scopeKey, {
+          db,
+          includeActiveThreads: !Array.isArray(threads),
+          includeTasks: true,
+          includePendingDecisions: true,
+          includeDismissedAuto: true,
+          includeWatchdog: true,
+          includeInFlightAuto: true,
+          includeTaskPrompt: false,
+        })
+      : baseCtx;
 
   const explicitList = listDecisions(
     { ...scopeObj, scopeKey: resolved.scopeKey, includeResolved: false },
@@ -15753,7 +17653,7 @@ export function buildBoardDecisions(scope = {}, threads = null, opts = {}) {
 
   const autoList = [];
   for (const t of threadList) {
-    if (!t || t.archived) continue;
+    if (!t || t.archived || isTaskDossierRefreshThread(t)) continue;
     if (resolved.scopeKey && t.workspaceKey && !isSameScopeKey(t.workspaceKey, resolved.scopeKey)) {
       continue;
     }
@@ -15851,13 +17751,14 @@ export async function executeDecisionAction(params = {}) {
     callerWsPath || callerWsKey || callerCoordId || callerConvId || rawCallerProjId,
   );
 
-  const reg = loadRegistry();
+  const db = openStoreDb();
+  const reg = { __isDbScopeContext: true, __db: db, coordinators: {} };
   assertNotRetiredCoordinator(reg, {
     coordinatorId: callerCoordId,
     conversationId: callerConvId,
   });
 
-  const explicitDec = decisionId && reg.decisions?.[decisionId] ? reg.decisions[decisionId] : null;
+  const explicitDec = decisionId ? queryDecisionById(db, decisionId) : null;
   if (decisionId && /^dec-\d+$/i.test(decisionId) && !explicitDec) {
     throw new Error(`Decision not found: ${decisionId}`);
   }
@@ -16216,12 +18117,19 @@ export async function executeDecisionAction(params = {}) {
   const effectiveAutoCommit = String(
     requestedLastCommit || parsedAuto?.lastCommit || threadRec?.git?.lastCommit || '',
   ).trim();
+  const wdScopeForDecision =
+    !explicitDec && threadRec && resolvedAutoKind === 'watchdog_stalled'
+      ? queryWatchdogStateByScope(db, effectiveScopeKey || threadRec.workspaceKey || '')
+      : null;
+  const wdCtx = wdScopeForDecision
+    ? { watchdogState: { [wdScopeForDecision.scopeKey]: wdScopeForDecision } }
+    : reg;
   const autoFallback =
     !explicitDec && threadRec && VALID_AUTO_KINDS.has(resolvedAutoKind)
       ? resolvedAutoKind === 'watchdog_stalled'
         ? buildAutoWatchdogDecisionItem(
             threadRec,
-            getThreadWatchdogSummary(reg, effectiveScopeKey || threadRec.workspaceKey || '', threadRec.threadId) || {
+            getThreadWatchdogSummary(wdCtx, effectiveScopeKey || threadRec.workspaceKey || '', threadRec.threadId) || {
               stallFingerprint: effectiveAutoCommit,
               stallReason: 'no_progress_running',
               stalledDurationMs: 0,
@@ -16653,7 +18561,16 @@ export async function finalizeAuthorizedCoordinatorScope({
   rejectWorkerTarget = false,
   actionLabel = 'this operation',
 } = {}) {
-  const activeReg = reg || loadRegistry({ bypassCache: true });
+  const activeReg =
+    reg || {
+      __isDbScopeContext: true,
+      __db: openStoreDb(),
+      coordinators: {},
+      threads: {},
+      tasks: {},
+    };
+  const isDbCtx = Boolean(activeReg?.__isDbScopeContext);
+  const db = isDbCtx ? activeReg.__db || openStoreDb() : null;
   assertNotRetiredCoordinator(activeReg, {
     coordinatorId: rawCoordId,
     conversationId: rawConvId,
@@ -16670,12 +18587,7 @@ export async function finalizeAuthorizedCoordinatorScope({
     }));
 
   if (!resolvedScope.scopeKey && rawWsKey) {
-    const matchedCoord =
-      (Object.hasOwn(activeReg.coordinators || {}, rawWsKey)
-        ? activeReg.coordinators[rawWsKey]
-        : null) ||
-      Object.values(activeReg.coordinators || {}).find((c) => isSameScopeKey(c?.key, rawWsKey)) ||
-      null;
+    const matchedCoord = lookupCoordinatorForScope(activeReg, { scopeKey: rawWsKey });
     if (matchedCoord) {
       resolvedScope = await resolveProjectScope({
         workspacePath: matchedCoord.repoRoot || matchedCoord.workspacePath || '',
@@ -16704,9 +18616,9 @@ export async function finalizeAuthorizedCoordinatorScope({
     conversationId: rawConvId,
   });
   if (rawConvId) {
-    const convThread = Object.values(activeReg.threads || {}).find(
-      (t) => t?.conversationId === rawConvId,
-    );
+    const convThread = isDbCtx
+      ? queryThreadByConversationId(db, rawConvId, { includeTaskPrompt: false })
+      : Object.values(activeReg.threads || {}).find((t) => t?.conversationId === rawConvId);
     if (convThread?.workspaceKey && !isSameScopeKey(convThread.workspaceKey, resolvedScope.scopeKey)) {
       throw new Error(
         `Cross-project access denied: conversation "${rawConvId}" belongs to a different project scope than "${resolvedScope.scopeKey}".`,
@@ -16714,30 +18626,36 @@ export async function finalizeAuthorizedCoordinatorScope({
     }
   }
   if (rawProjId) {
-    const projCoord = Object.values(activeReg.coordinators || {}).find(
-      (c) => c?.projectId === rawProjId && c?.key,
-    );
+    const projCoord = isDbCtx
+      ? queryCoordinatorByProjectId(db, rawProjId)?.coordinator || null
+      : Object.values(activeReg.coordinators || {}).find(
+          (c) => c?.projectId === rawProjId && c?.key,
+        );
     if (projCoord?.key && !isSameScopeKey(projCoord.key, resolvedScope.scopeKey)) {
       throw new Error(
         `Cross-project access denied: project "${rawProjId}" belongs to a different scope than "${resolvedScope.scopeKey}".`,
       );
     }
     if (!projCoord) {
-      const foreignThread = Object.values(activeReg.threads || {}).find(
-        (t) =>
-          t?.projectId === rawProjId &&
-          t.workspaceKey &&
-          !isSameScopeKey(t.workspaceKey, resolvedScope.scopeKey),
-      );
-      const foreignTask = !foreignThread
-        ? Object.values(activeReg.tasks || {}).find(
-            (tk) =>
-              tk?.projectId === rawProjId &&
-              tk.workspaceKey &&
-              !isSameScopeKey(tk.workspaceKey, resolvedScope.scopeKey),
+      const hasForeignScope = isDbCtx
+        ? queryDistinctScopesByProjectIdInDb(db, rawProjId).some(
+            (wk) => wk && !isSameScopeKey(wk, resolvedScope.scopeKey),
           )
-        : null;
-      if (foreignThread || foreignTask) {
+        : Boolean(
+            Object.values(activeReg.threads || {}).find(
+              (t) =>
+                t?.projectId === rawProjId &&
+                t.workspaceKey &&
+                !isSameScopeKey(t.workspaceKey, resolvedScope.scopeKey),
+            ) ||
+              Object.values(activeReg.tasks || {}).find(
+                (tk) =>
+                  tk?.projectId === rawProjId &&
+                  tk.workspaceKey &&
+                  !isSameScopeKey(tk.workspaceKey, resolvedScope.scopeKey),
+              ),
+          );
+      if (hasForeignScope) {
         throw new Error(
           `Cross-project access denied: project "${rawProjId}" belongs to a different scope than "${resolvedScope.scopeKey}".`,
         );
@@ -16777,7 +18695,9 @@ export async function finalizeAuthorizedCoordinatorScope({
   }
   if (
     rejectWorkerTarget &&
-    Object.values(activeReg.threads || {}).some((t) => t?.conversationId === registeredCoordId)
+    (isDbCtx
+      ? Boolean(queryThreadByConversationId(db, registeredCoordId, { includeTaskPrompt: false }))
+      : Object.values(activeReg.threads || {}).some((t) => t?.conversationId === registeredCoordId))
   ) {
     throw new Error(
       actionLabel === 'batch worktree archiving'
@@ -17687,12 +19607,7 @@ function buildSummaryFromExternalArchiveSnapshot(entry) {
   };
 }
 
-/**
- * Lists read-only external native Codex CLI sessions (`~/.codex/sessions`) scoped strictly
- * to the resolved project (`repoRoot` + its managed/Git worktrees), excluding managed `thr-NNN` sessions,
- * and applying APT-local per-scope soft-archive state (`view=active|archived|all`).
- */
-export function listExternalCodexSessions({
+function prepareExternalCodexListParams({
   workspacePath = '',
   workspace = '',
   workspaceKey = '',
@@ -17700,14 +19615,10 @@ export function listExternalCodexSessions({
   coordinatorId = '',
   conversationId = '',
   projectId = '',
-  refresh = false,
   view = 'active',
   includeArchived = false,
   limit = undefined,
   offset = 0,
-  sessionsDir = '',
-  codexHome = '',
-  stateDir = '',
 } = {}) {
   const rawView = String(view || 'active').trim().toLowerCase();
   const normalizedView =
@@ -17731,11 +19642,33 @@ export function listExternalCodexSessions({
   if (!ctx.ok) {
     if (ctx.errorCode === 'scope_required' || ctx.errorCode === 'git_repo_required') {
       return {
-        ok: true,
-        scoped: false,
-        hasGitRepo: ctx.errorCode !== 'git_repo_required',
-        errorCode: ctx.errorCode,
-        scopeKey: '',
+        ok: false,
+        result: {
+          ok: true,
+          scoped: false,
+          hasGitRepo: ctx.errorCode !== 'git_repo_required',
+          errorCode: ctx.errorCode,
+          scopeKey: '',
+          view: normalizedView,
+          sessions: [],
+          ...(wantArchivedPayload ? { archivedSessions: [] } : {}),
+          activeCount: 0,
+          archivedCount: 0,
+          totalCount: 0,
+          offset: parsedOffset,
+          ...(parsedLimit > 0 ? { limit: parsedLimit } : {}),
+          hasMore: false,
+          locale: resolveAppLocale(),
+        },
+      };
+    }
+    return {
+      ok: false,
+      result: {
+        ok: false,
+        statusCode: ctx.statusCode || 403,
+        errorCode: ctx.errorCode || 'forbidden_cross_project',
+        error: ctx.error,
         view: normalizedView,
         sessions: [],
         ...(wantArchivedPayload ? { archivedSessions: [] } : {}),
@@ -17746,36 +19679,22 @@ export function listExternalCodexSessions({
         ...(parsedLimit > 0 ? { limit: parsedLimit } : {}),
         hasMore: false,
         locale: resolveAppLocale(),
-      };
-    }
-    return {
-      ok: false,
-      statusCode: ctx.statusCode || 403,
-      errorCode: ctx.errorCode || 'forbidden_cross_project',
-      error: ctx.error,
-      view: normalizedView,
-      sessions: [],
-      ...(wantArchivedPayload ? { archivedSessions: [] } : {}),
-      activeCount: 0,
-      archivedCount: 0,
-      totalCount: 0,
-      offset: parsedOffset,
-      ...(parsedLimit > 0 ? { limit: parsedLimit } : {}),
-      hasMore: false,
-      locale: resolveAppLocale(),
+      },
     };
   }
 
-  const res = discoverExternalCodexSessions({
-    sessionsDir,
-    codexHome,
-    repoRoot: ctx.repoRoot,
-    worktreePaths: ctx.worktreePaths,
-    autoCollectWorktrees: false,
-    managedSessionIds: ctx.managedSessionIds,
-    forceRefresh: Boolean(refresh),
-  });
+  return { ok: true, ctx, normalizedView, parsedOffset, parsedLimit, wantArchivedPayload };
+}
 
+function finalizeExternalCodexListResult({
+  ctx,
+  res,
+  normalizedView,
+  wantArchivedPayload,
+  parsedOffset,
+  parsedLimit,
+  stateDir = '',
+}) {
   const archivedMap = listArchivedExternalCodexSessions(ctx.scopeKey, {
     stateDir,
     excludeSessionIds: ctx.managedSessionIds,
@@ -17869,6 +19788,104 @@ export function listExternalCodexSessions({
 }
 
 /**
+ * Lists read-only external native Codex CLI sessions (`~/.codex/sessions`) scoped strictly
+ * to the resolved project (`repoRoot` + its managed/Git worktrees), excluding managed `thr-NNN` sessions,
+ * and applying APT-local per-scope soft-archive state (`view=active|archived|all`).
+ */
+export function listExternalCodexSessions(params = {}) {
+  const prep = prepareExternalCodexListParams(params);
+  if (!prep.ok) return prep.result;
+
+  const { ctx, normalizedView, parsedOffset, parsedLimit, wantArchivedPayload } = prep;
+  const { refresh = false, sessionsDir = '', codexHome = '', stateDir = '' } = params;
+  const res = discoverExternalCodexSessions({
+    sessionsDir,
+    codexHome,
+    repoRoot: ctx.repoRoot,
+    worktreePaths: ctx.worktreePaths,
+    autoCollectWorktrees: false,
+    managedSessionIds: ctx.managedSessionIds,
+    forceRefresh: Boolean(refresh),
+  });
+
+  return finalizeExternalCodexListResult({
+    ctx,
+    res,
+    normalizedView,
+    wantArchivedPayload,
+    parsedOffset,
+    parsedLimit,
+    stateDir,
+  });
+}
+
+/**
+ * Asynchronous counterpart to `listExternalCodexSessions`.
+ */
+export async function listExternalCodexSessionsAsync(params = {}) {
+  const prep = prepareExternalCodexListParams(params);
+  if (!prep.ok) return prep.result;
+
+  const { ctx, normalizedView, parsedOffset, parsedLimit, wantArchivedPayload } = prep;
+  const { refresh = false, sessionsDir = '', codexHome = '', stateDir = '' } = params;
+  const res = await discoverExternalCodexSessionsAsync({
+    sessionsDir,
+    codexHome,
+    repoRoot: ctx.repoRoot,
+    worktreePaths: ctx.worktreePaths,
+    autoCollectWorktrees: false,
+    managedSessionIds: ctx.managedSessionIds,
+    forceRefresh: Boolean(refresh),
+  });
+
+  return finalizeExternalCodexListResult({
+    ctx,
+    res,
+    normalizedView,
+    wantArchivedPayload,
+    parsedOffset,
+    parsedLimit,
+    stateDir,
+  });
+}
+
+function finalizeExternalCodexDetailResult({ ctx, detail, sessionId, stateDir = '' }) {
+  if (!detail.ok) {
+    return {
+      ...detail,
+      scopeKey: ctx.scopeKey,
+      locale: resolveAppLocale(),
+    };
+  }
+
+  const sidLower = String(sessionId || '').trim().toLowerCase();
+  const archivedMap = listArchivedExternalCodexSessions(ctx.scopeKey, {
+    stateDir,
+    excludeSessionIds: ctx.managedSessionIds,
+  });
+  const archEntry = sidLower ? archivedMap.get(sidLower) || null : null;
+  const archived = Boolean(archEntry);
+  const archivedAt = archEntry?.archivedAt || '';
+
+  return {
+    ...detail,
+    ...(detail.session
+      ? {
+          session: {
+            ...detail.session,
+            archived,
+            archivedAt,
+          },
+        }
+      : {}),
+    archived,
+    archivedAt,
+    scopeKey: ctx.scopeKey,
+    locale: resolveAppLocale(),
+  };
+}
+
+/**
  * Loads the read-only timeline detail for a single external native Codex session ID,
  * enforcing fail-closed `CODEX_SESSION_ID_RE` validation, `stamp` short-circuit,
  * archive state decoration, and cross-project `cwd` isolation.
@@ -17918,48 +19935,16 @@ export function getExternalCodexSessionDetail({
     managedSessionIds: ctx.managedSessionIds,
   });
 
-  if (!detail.ok) {
-    return {
-      ...detail,
-      scopeKey: ctx.scopeKey,
-      locale: resolveAppLocale(),
-    };
-  }
-
-  const sidLower = String(sessionId || '').trim().toLowerCase();
-  const archivedMap = listArchivedExternalCodexSessions(ctx.scopeKey, {
-    stateDir,
-    excludeSessionIds: ctx.managedSessionIds,
-  });
-  const archEntry = sidLower ? archivedMap.get(sidLower) || null : null;
-  const archived = Boolean(archEntry);
-  const archivedAt = archEntry?.archivedAt || '';
-
-  return {
-    ...detail,
-    ...(detail.session
-      ? {
-          session: {
-            ...detail.session,
-            archived,
-            archivedAt,
-          },
-        }
-      : {}),
-    archived,
-    archivedAt,
-    scopeKey: ctx.scopeKey,
-    locale: resolveAppLocale(),
-  };
+  return finalizeExternalCodexDetailResult({ ctx, detail, sessionId, stateDir });
 }
 
 /**
- * Soft-archives one or more external native Codex sessions for the resolved project scope
- * inside APT's own atomic state store (never modifying `~/.codex/`).
+ * Asynchronous counterpart to `getExternalCodexSessionDetail`.
  */
-export function archiveExternalCodexSessions({
+export async function getExternalCodexSessionDetailAsync({
   sessionId = '',
-  sessionIds = undefined,
+  clientStamp = '',
+  stamp = '',
   workspacePath = '',
   workspace = '',
   workspaceKey = '',
@@ -17983,33 +19968,16 @@ export function archiveExternalCodexSessions({
   if (!ctx.ok) {
     return {
       ok: false,
-      action: 'external_codex_archive',
       statusCode: ctx.statusCode || 403,
       errorCode: ctx.errorCode || 'scope_required',
       error: ctx.error,
-      archivedIds: [],
-      archivedCount: 0,
       locale: resolveAppLocale(),
     };
   }
 
-  const parsed = parseExternalCodexArchiveSessionIds({ sessionId, sessionIds });
-  if (!parsed.ok) {
-    return {
-      ok: false,
-      action: 'external_codex_archive',
-      statusCode: parsed.statusCode,
-      errorCode: parsed.errorCode,
-      error: parsed.error,
-      archivedIds: [],
-      archivedCount: 0,
-      scopeKey: ctx.scopeKey,
-      locale: resolveAppLocale(),
-    };
-  }
-
-  const verified = resolveExternalCodexSessionSummariesByIds({
-    sessionIds: parsed.ids,
+  const detail = await loadExternalCodexSessionDetailAsync({
+    sessionId,
+    clientStamp: clientStamp || stamp || '',
     sessionsDir,
     codexHome,
     repoRoot: ctx.repoRoot,
@@ -18017,6 +19985,70 @@ export function archiveExternalCodexSessions({
     autoCollectWorktrees: false,
     managedSessionIds: ctx.managedSessionIds,
   });
+
+  return finalizeExternalCodexDetailResult({ ctx, detail, sessionId, stateDir });
+}
+
+function prepareExternalCodexMutationInputs({
+  action,
+  idsField,
+  sessionId = '',
+  sessionIds = undefined,
+  workspacePath = '',
+  workspace = '',
+  workspaceKey = '',
+  scopeKey = '',
+  coordinatorId = '',
+  conversationId = '',
+  projectId = '',
+}) {
+  const ctx = resolveExternalCodexScopeContext({
+    workspacePath,
+    workspace,
+    workspaceKey,
+    scopeKey,
+    coordinatorId,
+    conversationId,
+    projectId,
+  });
+  if (!ctx.ok) {
+    return {
+      ok: false,
+      errorResult: {
+        ok: false,
+        action,
+        statusCode: ctx.statusCode || 403,
+        errorCode: ctx.errorCode || 'scope_required',
+        error: ctx.error,
+        [idsField]: [],
+        archivedCount: 0,
+        locale: resolveAppLocale(),
+      },
+    };
+  }
+
+  const parsed = parseExternalCodexArchiveSessionIds({ sessionId, sessionIds });
+  if (!parsed.ok) {
+    return {
+      ok: false,
+      errorResult: {
+        ok: false,
+        action,
+        statusCode: parsed.statusCode,
+        errorCode: parsed.errorCode,
+        error: parsed.error,
+        [idsField]: [],
+        archivedCount: 0,
+        scopeKey: ctx.scopeKey,
+        locale: resolveAppLocale(),
+      },
+    };
+  }
+
+  return { ok: true, ctx, parsed };
+}
+
+function finalizeExternalCodexArchiveWrite({ ctx, verified, stateDir = '' }) {
   if (!verified.ok) {
     return {
       ok: false,
@@ -18098,10 +20130,10 @@ export function archiveExternalCodexSessions({
 }
 
 /**
- * Losslessly restores (unarchives) one or more soft-archived external native Codex sessions
- * for the resolved project scope, enforcing fail-closed scope and ownership verification.
+ * Soft-archives one or more external native Codex sessions for the resolved project scope
+ * inside APT's own atomic state store (never modifying `~/.codex/`).
  */
-export function unarchiveExternalCodexSessions({
+export function archiveExternalCodexSessions({
   sessionId = '',
   sessionIds = undefined,
   workspacePath = '',
@@ -18115,7 +20147,11 @@ export function unarchiveExternalCodexSessions({
   codexHome = '',
   stateDir = '',
 } = {}) {
-  const ctx = resolveExternalCodexScopeContext({
+  const prep = prepareExternalCodexMutationInputs({
+    action: 'external_codex_archive',
+    idsField: 'archivedIds',
+    sessionId,
+    sessionIds,
     workspacePath,
     workspace,
     workspaceKey,
@@ -18124,34 +20160,9 @@ export function unarchiveExternalCodexSessions({
     conversationId,
     projectId,
   });
-  if (!ctx.ok) {
-    return {
-      ok: false,
-      action: 'external_codex_unarchive',
-      statusCode: ctx.statusCode || 403,
-      errorCode: ctx.errorCode || 'scope_required',
-      error: ctx.error,
-      unarchivedIds: [],
-      archivedCount: 0,
-      locale: resolveAppLocale(),
-    };
-  }
+  if (!prep.ok) return prep.errorResult;
 
-  const parsed = parseExternalCodexArchiveSessionIds({ sessionId, sessionIds });
-  if (!parsed.ok) {
-    return {
-      ok: false,
-      action: 'external_codex_unarchive',
-      statusCode: parsed.statusCode,
-      errorCode: parsed.errorCode,
-      error: parsed.error,
-      unarchivedIds: [],
-      archivedCount: 0,
-      scopeKey: ctx.scopeKey,
-      locale: resolveAppLocale(),
-    };
-  }
-
+  const { ctx, parsed } = prep;
   const verified = resolveExternalCodexSessionSummariesByIds({
     sessionIds: parsed.ids,
     sessionsDir,
@@ -18161,6 +20172,57 @@ export function unarchiveExternalCodexSessions({
     autoCollectWorktrees: false,
     managedSessionIds: ctx.managedSessionIds,
   });
+
+  return finalizeExternalCodexArchiveWrite({ ctx, verified, stateDir });
+}
+
+/**
+ * Asynchronous counterpart to `archiveExternalCodexSessions`.
+ */
+export async function archiveExternalCodexSessionsAsync({
+  sessionId = '',
+  sessionIds = undefined,
+  workspacePath = '',
+  workspace = '',
+  workspaceKey = '',
+  scopeKey = '',
+  coordinatorId = '',
+  conversationId = '',
+  projectId = '',
+  sessionsDir = '',
+  codexHome = '',
+  stateDir = '',
+} = {}) {
+  const prep = prepareExternalCodexMutationInputs({
+    action: 'external_codex_archive',
+    idsField: 'archivedIds',
+    sessionId,
+    sessionIds,
+    workspacePath,
+    workspace,
+    workspaceKey,
+    scopeKey,
+    coordinatorId,
+    conversationId,
+    projectId,
+  });
+  if (!prep.ok) return prep.errorResult;
+
+  const { ctx, parsed } = prep;
+  const verified = await resolveExternalCodexSessionSummariesByIdsAsync({
+    sessionIds: parsed.ids,
+    sessionsDir,
+    codexHome,
+    repoRoot: ctx.repoRoot,
+    worktreePaths: ctx.worktreePaths,
+    autoCollectWorktrees: false,
+    managedSessionIds: ctx.managedSessionIds,
+  });
+
+  return finalizeExternalCodexArchiveWrite({ ctx, verified, stateDir });
+}
+
+function finalizeExternalCodexUnarchiveWrite({ ctx, verified, parsed, stateDir = '' }) {
   if (!verified.ok) {
     return {
       ok: false,
@@ -18264,10 +20326,241 @@ export function unarchiveExternalCodexSessions({
   };
 }
 
+/**
+ * Losslessly restores (unarchives) one or more soft-archived external native Codex sessions
+ * for the resolved project scope, enforcing fail-closed scope and ownership verification.
+ */
+export function unarchiveExternalCodexSessions({
+  sessionId = '',
+  sessionIds = undefined,
+  workspacePath = '',
+  workspace = '',
+  workspaceKey = '',
+  scopeKey = '',
+  coordinatorId = '',
+  conversationId = '',
+  projectId = '',
+  sessionsDir = '',
+  codexHome = '',
+  stateDir = '',
+} = {}) {
+  const prep = prepareExternalCodexMutationInputs({
+    action: 'external_codex_unarchive',
+    idsField: 'unarchivedIds',
+    sessionId,
+    sessionIds,
+    workspacePath,
+    workspace,
+    workspaceKey,
+    scopeKey,
+    coordinatorId,
+    conversationId,
+    projectId,
+  });
+  if (!prep.ok) return prep.errorResult;
+
+  const { ctx, parsed } = prep;
+  const verified = resolveExternalCodexSessionSummariesByIds({
+    sessionIds: parsed.ids,
+    sessionsDir,
+    codexHome,
+    repoRoot: ctx.repoRoot,
+    worktreePaths: ctx.worktreePaths,
+    autoCollectWorktrees: false,
+    managedSessionIds: ctx.managedSessionIds,
+  });
+
+  return finalizeExternalCodexUnarchiveWrite({ ctx, verified, parsed, stateDir });
+}
+
+/**
+ * Asynchronous counterpart to `unarchiveExternalCodexSessions`.
+ */
+export async function unarchiveExternalCodexSessionsAsync({
+  sessionId = '',
+  sessionIds = undefined,
+  workspacePath = '',
+  workspace = '',
+  workspaceKey = '',
+  scopeKey = '',
+  coordinatorId = '',
+  conversationId = '',
+  projectId = '',
+  sessionsDir = '',
+  codexHome = '',
+  stateDir = '',
+} = {}) {
+  const prep = prepareExternalCodexMutationInputs({
+    action: 'external_codex_unarchive',
+    idsField: 'unarchivedIds',
+    sessionId,
+    sessionIds,
+    workspacePath,
+    workspace,
+    workspaceKey,
+    scopeKey,
+    coordinatorId,
+    conversationId,
+    projectId,
+  });
+  if (!prep.ok) return prep.errorResult;
+
+  const { ctx, parsed } = prep;
+  const verified = await resolveExternalCodexSessionSummariesByIdsAsync({
+    sessionIds: parsed.ids,
+    sessionsDir,
+    codexHome,
+    repoRoot: ctx.repoRoot,
+    worktreePaths: ctx.worktreePaths,
+    autoCollectWorktrees: false,
+    managedSessionIds: ctx.managedSessionIds,
+  });
+
+  return finalizeExternalCodexUnarchiveWrite({ ctx, verified, parsed, stateDir });
+}
+
+/**
+ * Inspect whether a task-linked thread is currently active/running or has pending background work
+ * before safely archiving idle threads alongside a Coordinator task.
+ */
+async function inspectThreadForTaskArchive(threadRecord, { reg = null } = {}) {
+  const isDbCtx = !reg || Boolean(reg.__isDbScopeContext);
+  const t = isDbCtx
+    ? (threadRecord?.threadId
+        ? queryThreadById(reg?.__db || openStoreDb(), threadRecord.threadId, { includeTaskPrompt: false })
+        : null) ||
+      threadRecord ||
+      null
+    : reg.threads?.[threadRecord?.threadId] || threadRecord || null;
+  if (!t) {
+    return { exists: false, archived: false, running: false, thread: null };
+  }
+  if (t.archived) {
+    return { exists: true, archived: true, running: false, thread: t };
+  }
+  if (
+    t.runState === 'RUN_STATE_RUNNING' ||
+    t.bucket === 'working' ||
+    Boolean(t.hasPendingBgTask)
+  ) {
+    return { exists: true, archived: false, running: true, thread: t };
+  }
+
+  const isCodex = getThreadEngineType(t) === 'codex';
+  if (isCodex) {
+    const codexAdapter = getDefaultCodexAdapter();
+    const cloneT = { ...t, ...(t.codex ? { codex: { ...t.codex } } : {}) };
+    const syncOut = codexAdapter.syncStatus(cloneT);
+    const codexRunning =
+      codexSendInFlightThreads.has(t.threadId) ||
+      isCodexThreadProcessRunning(t) ||
+      cloneT.runState === 'RUN_STATE_RUNNING' ||
+      cloneT.bucket === 'working' ||
+      Boolean(cloneT.hasPendingBgTask);
+    const clearedCancel = Boolean(
+      t.canceledAt &&
+        (hasNewUserTurnAfterCancel(t, syncOut?.liveAct) || hasPendingUserAfterCancel(t)),
+    );
+    if (codexRunning && (!t.canceledAt || clearedCancel)) {
+      return { exists: true, archived: false, running: true, thread: t };
+    }
+    return { exists: true, archived: false, running: false, thread: t };
+  }
+
+  // [P1-2] Resolve live LS runState BEFORE peekLiveActivity() so we never pass a stale cached
+  // RUN_STATE_IDLE that would trigger clearOnFinalSummary: true or pollute activityCache.
+  const hasLiveLs = Boolean(resolveLsEndpoint());
+  let liveConv = null;
+  let liveRunState = String(t.runState || '').trim();
+  if (hasLiveLs && t.conversationId) {
+    let liveRes = null;
+    let liveErr = null;
+    try {
+      liveRes = await getConversation(t.conversationId, 1500);
+    } catch (err) {
+      liveErr = err;
+    }
+    if (liveErr) {
+      if (!isConversationNotFoundError(liveErr)) {
+        return {
+          exists: true,
+          archived: false,
+          running: true,
+          probeError: liveErr?.message || 'Live conversation probe failed',
+          thread: t,
+        };
+      }
+      liveRunState = 'RUN_STATE_IDLE';
+    } else {
+      const conv = liveRes?.conversation || liveRes;
+      liveConv = conv;
+      if (conv?.annotations?.archived === true) {
+        liveRunState = 'RUN_STATE_IDLE';
+      } else {
+        const lsRunState = String(conv?.state?.runState || '').trim();
+        if (lsRunState !== 'RUN_STATE_IDLE' && lsRunState !== 'RUN_STATE_RUNNING') {
+          return {
+            exists: true,
+            archived: false,
+            running: true,
+            probeError: `Live LS returned unverifiable runState "${lsRunState || 'missing'}"`,
+            thread: t,
+          };
+        }
+        liveRunState = lsRunState;
+      }
+    }
+  }
+
+  const liveAct = peekLiveActivity(t.conversationId, {
+    runState: liveRunState,
+    canceledAt: t.canceledAt || '',
+    bgTasksKilledAt: t.bgTasksKilledAt || '',
+  });
+  if (Boolean(liveAct?.hasPendingBgTask)) {
+    return { exists: true, archived: false, running: true, thread: t };
+  }
+
+  const rawPending = Array.isArray(t.pendingUserMessages) ? t.pendingUserMessages : [];
+  const relevantPending = t.canceledAt
+    ? rawPending.filter((pm) => {
+        if (!pm?.createdAt) return false;
+        const canceledMs = Date.parse(t.canceledAt);
+        const pmMs = Date.parse(pm.createdAt);
+        return Number.isFinite(pmMs) && Number.isFinite(canceledMs)
+          ? pmMs > canceledMs
+          : String(pm.createdAt) > String(t.canceledAt);
+      })
+    : rawPending;
+  const hasUnconsumedPending =
+    relevantPending.length > 0 &&
+    (relevantPending.some((pm) => pm && !pm.text) ||
+      parseThreadTranscript(t.conversationId, relevantPending, {
+        bgTasksKilledAt: t.bgTasksKilledAt || '',
+      }).items.some((it) => it.pending));
+  if (hasUnconsumedPending) {
+    return { exists: true, archived: false, running: true, thread: t };
+  }
+
+  if (liveRunState === 'RUN_STATE_RUNNING') {
+    const cancelCleared =
+      !t.canceledAt ||
+      (liveConv
+        ? shouldClearManualCancelOnLiveRunning(t, liveConv, liveAct)
+        : hasNewUserTurnAfterCancel(t, liveAct));
+    if (cancelCleared) {
+      return { exists: true, archived: false, running: true, thread: t };
+    }
+  }
+
+  return { exists: true, archived: false, running: false, thread: t };
+}
+
 const taskService = createTaskService({
   loadRegistry,
   mutateRegistry,
   resolveProjectScope,
+  resolveFastKnownScopeSync: resolveFastKnownDecisionScopeSync,
   resolveScopedThreadTarget,
   assertNotRetiredCoordinator,
   decorateThreadRecord,
@@ -18279,9 +20572,27 @@ const taskService = createTaskService({
   assertValidConversationIdFormat,
   lookupCoordinatorForScope,
   inferScopeKeyFromRegistry,
+  archiveThread,
+  cancelThread,
+  dispatchThread,
+  extractSideThreadRawOutput,
+  finalizeTaskDossierRefreshThread,
+  inspectThreadRunningState: inspectThreadForTaskArchive,
+  invokeAgentApiSend,
+  isProcessAlive,
+  probeTaskDossierRefreshThread,
+  resolveAppLocale,
+  useSqliteDirect: true,
 });
 
-export const { manageTasks, listTasksForScope, executeTaskAction } = taskService;
+export const {
+  manageTasks,
+  listTasksForScope,
+  executeTaskAction,
+  getTaskDossierForScope,
+  readTaskDossierDocForScope,
+  executeTaskDossierAction,
+} = taskService;
 
 /**
  * Build the compact `/api/state` tasks payload for `scopeKey` with live thread count overlay.

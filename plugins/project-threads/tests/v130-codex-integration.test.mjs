@@ -4,22 +4,22 @@ import { createServer } from 'node:http';
 import {
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { buildTestChildEnv, makeTestTempDir, removeTestTempDir } from './helpers/test-tmp.mjs';
+import { closeStoreDb, openStoreDb, writeRegistrySnapshotToDb } from '../lib/db.mjs';
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = resolve(import.meta.dirname, '..');
 
 function makeEnv(prefix = 'pt-codex-integ-') {
-  const root = mkdtempSync(join(tmpdir(), prefix));
+  const root = makeTestTempDir(prefix);
   const geminiDir = join(root, '.gemini');
   const appDataDir = join(geminiDir, 'antigravity');
   const stateDir = join(appDataDir, 'apt');
@@ -29,6 +29,15 @@ function makeEnv(prefix = 'pt-codex-integ-') {
   mkdirSync(brainDir, { recursive: true });
   mkdirSync(repoDir, { recursive: true });
   return { root, geminiDir, appDataDir, stateDir, brainDir, repoDir };
+}
+
+function seedSqliteRegistry(stateDir, reg) {
+  const db = openStoreDb(stateDir);
+  try {
+    writeRegistrySnapshotToDb(db, reg, { countPerf: false });
+  } finally {
+    closeStoreDb(stateDir);
+  }
 }
 
 function writeCodexEvents(stateDir, threadId, events) {
@@ -58,7 +67,7 @@ function initGitRepoWithBranch(repoDir, baseBranch = 'dev') {
 
 test('v1.3.0 Codex Integration (#27+#18+#19+#25+#28): rev 15, 20 capabilities, drift watch on lib/engines/*, compact payload, cache isolation, and archived digest', async (t) => {
   const env = makeEnv('pt-codex-integ1-');
-  t.after(() => rmSync(env.root, { recursive: true, force: true }));
+  t.after(() => removeTestTempDir(env.root));
 
   const { createDriftMonitor, DEFAULT_DRIFT_WATCH_FILES } = await import(
     pathToFileURL(join(REPO_ROOT, 'lib', 'version-drift.mjs')).href
@@ -218,7 +227,7 @@ test('v1.3.0 Codex Integration (#27+#18+#19+#25+#28): rev 15, 20 capabilities, d
     },
     decisions: {},
   };
-  writeFileSync(join(env.stateDir, 'registry.json'), JSON.stringify(reg, null, 2), 'utf8');
+  seedSqliteRegistry(env.stateDir, reg);
 
   const mainUrl = pathToFileURL(join(REPO_ROOT, 'sidecars', 'threads', 'main.mjs')).href;
   const storeUrl = pathToFileURL(join(REPO_ROOT, 'lib', 'store.mjs')).href;
@@ -286,20 +295,22 @@ test('v1.3.0 Codex Integration (#27+#18+#19+#25+#28): rev 15, 20 capabilities, d
   `;
 
   const { stdout } = await execFileAsync(process.execPath, ['--input-type=module', '-e', probeScript], {
-    env: {
-      ...process.env,
-      ANTIGRAVITY_GEMINI_DIR: env.geminiDir,
-      ANTIGRAVITY_APP_DATA_DIR: env.appDataDir,
-      PROJECT_THREADS_PLUGIN_ROOT: REPO_ROOT,
-    },
+    env: buildTestChildEnv(
+      {
+        ANTIGRAVITY_GEMINI_DIR: env.geminiDir,
+        ANTIGRAVITY_APP_DATA_DIR: env.appDataDir,
+        PROJECT_THREADS_PLUGIN_ROOT: REPO_ROOT,
+      },
+      { tempRoot: env.root },
+    ),
     maxBuffer: 8 * 1024 * 1024,
   });
 
   const out = JSON.parse(stdout.trim());
 
-  // rev 20 + all 26 capabilities
-  assert.equal(out.beforeCompact.serverInfo?.apiRevision, 20);
-  assert.equal(out.beforeCompact.serverInfo?.capabilities?.length, 26);
+  // rev 23 + all 29 capabilities
+  assert.equal(out.beforeCompact.serverInfo?.apiRevision, 23);
+  assert.equal(out.beforeCompact.serverInfo?.capabilities?.length, 29);
   for (const cap of [
     'slash_commands',
     'version_drift_details',
@@ -355,7 +366,7 @@ test('v1.3.0 Codex Integration (#27+#18+#19+#25+#28): rev 15, 20 capabilities, d
 
 test('v1.3.0 Codex Integration (#27+#24): refreshArchivableCandidateState routes Codex by engine without LS GetConversation and excludes running Codex worktrees', async (t) => {
   const env = makeEnv('pt-codex-integ2-');
-  t.after(() => rmSync(env.root, { recursive: true, force: true }));
+  t.after(() => removeTestTempDir(env.root));
 
   const git = initGitRepoWithBranch(env.repoDir, 'dev');
   const scopeKey =
@@ -531,7 +542,7 @@ process.exit(0);
     },
     decisions: {},
   };
-  writeFileSync(join(env.stateDir, 'registry.json'), JSON.stringify(reg, null, 2), 'utf8');
+  seedSqliteRegistry(env.stateDir, reg);
 
   const runnerScript = `
     import { pathToFileURL } from 'node:url';
@@ -544,14 +555,16 @@ process.exit(0);
     console.log(JSON.stringify(res));
   `;
   const { stdout } = await execFileAsync(process.execPath, ['--input-type=module', '-e', runnerScript], {
-    env: {
-      ...process.env,
-      ANTIGRAVITY_GEMINI_DIR: env.geminiDir,
-      ANTIGRAVITY_APP_DATA_DIR: env.appDataDir,
-      ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`,
-      ANTIGRAVITY_CSRF_TOKEN: 'test-token',
-      ANTIGRAVITY_AGENTAPI_EXE: mockAgentExe,
-    },
+    env: buildTestChildEnv(
+      {
+        ANTIGRAVITY_GEMINI_DIR: env.geminiDir,
+        ANTIGRAVITY_APP_DATA_DIR: env.appDataDir,
+        ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`,
+        ANTIGRAVITY_CSRF_TOKEN: 'test-token',
+        ANTIGRAVITY_AGENTAPI_EXE: mockAgentExe,
+      },
+      { tempRoot: env.root },
+    ),
     maxBuffer: 4 * 1024 * 1024,
   });
 
@@ -586,15 +599,15 @@ process.exit(0);
 
 test('v1.3.0 Codex Integration (#27+#19+#25): bypassCache:true contracts, getThreadMessages, cancelThread, and archiveThread freeze Codex duration cleanly', async (t) => {
   const env = makeEnv('pt-codex-integ3-');
-  t.after(() => rmSync(env.root, { recursive: true, force: true }));
+  t.after(() => removeTestTempDir(env.root));
 
   const storeSrc = readFileSync(join(REPO_ROOT, 'lib', 'store.mjs'), 'utf8');
-  for (const fnMarker of [
-    'export async function sendThreadMessage',
-    'export async function installCodexFromScope',
-    'async function handleCodexTurnExit',
-    'export async function migrateProjectMemory',
-    'export async function requestBatchArchiveWorktreesToCoordinator',
+  for (const [fnMarker, expectedRe] of [
+    ['export async function sendThreadMessage', /queryThreadById\(/],
+    ['export async function installCodexFromScope', /loadRegistry\(\s*\{\s*bypassCache:\s*true\s*\}\s*\)/],
+    ['async function handleCodexTurnExit', /queryThreadById\(/],
+    ['export async function migrateProjectMemory', /loadRegistry\(\s*\{\s*bypassCache:\s*true\s*\}\s*\)/],
+    ['export async function requestBatchArchiveWorktreesToCoordinator', /loadRegistry\(\s*\{\s*bypassCache:\s*true\s*\}\s*\)/],
   ]) {
     const idx = storeSrc.indexOf(fnMarker);
     assert.notEqual(idx, -1, `Expected ${fnMarker} in lib/store.mjs`);
@@ -602,8 +615,8 @@ test('v1.3.0 Codex Integration (#27+#19+#25): bypassCache:true contracts, getThr
     const block = storeSrc.slice(idx, nextIdx > idx ? nextIdx : storeSrc.length);
     assert.match(
       block,
-      /loadRegistry\(\s*\{\s*bypassCache:\s*true\s*\}\s*\)/,
-      `${fnMarker} must call loadRegistry({ bypassCache: true })`,
+      expectedRe,
+      `${fnMarker} must bypass stale registry cache when reading live thread state`,
     );
   }
 
@@ -681,7 +694,7 @@ test('v1.3.0 Codex Integration (#27+#19+#25): bypassCache:true contracts, getThr
     },
     decisions: {},
   };
-  writeFileSync(join(env.stateDir, 'registry.json'), JSON.stringify(reg, null, 2), 'utf8');
+  seedSqliteRegistry(env.stateDir, reg);
 
   const script = `
     import { pathToFileURL } from 'node:url';
@@ -710,11 +723,13 @@ test('v1.3.0 Codex Integration (#27+#19+#25): bypassCache:true contracts, getThr
   `;
 
   const { stdout } = await execFileAsync(process.execPath, ['--input-type=module', '-e', script], {
-    env: {
-      ...process.env,
-      ANTIGRAVITY_GEMINI_DIR: env.geminiDir,
-      ANTIGRAVITY_APP_DATA_DIR: env.appDataDir,
-    },
+    env: buildTestChildEnv(
+      {
+        ANTIGRAVITY_GEMINI_DIR: env.geminiDir,
+        ANTIGRAVITY_APP_DATA_DIR: env.appDataDir,
+      },
+      { tempRoot: env.root },
+    ),
     maxBuffer: 4 * 1024 * 1024,
   });
 

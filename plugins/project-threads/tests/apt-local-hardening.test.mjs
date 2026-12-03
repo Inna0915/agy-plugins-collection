@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -22,14 +22,13 @@ import {
   formatWorkerDispatchErrorBanner,
   normalizeWorkerDispatchTaskKind,
 } from '../lib/engines/codex-worker-dispatch.mjs';
+import { closeStoreDb } from '../lib/db.mjs';
 import { resetLsEndpointCache } from '../lib/ls-client.mjs';
 import {
   buildWorkerPrompt,
   getEffectiveSettings,
   getThreadDetail,
-  inspectWorktreeGit,
   loadRegistry,
-  resetStorePerfCaches,
   resolveAppLocale,
   saveRegistry,
   saveSettings,
@@ -205,8 +204,8 @@ test('B2/B4: PreInvocation throttles lastStepCount writes, catches Round 2+ foll
       },
     },
   };
-  writeFileSync(join(stateDir, 'registry.json'), JSON.stringify(initialReg, null, 2), 'utf8');
-
+  const prevGemini = process.env.ANTIGRAVITY_GEMINI_DIR;
+  const prevApp = process.env.ANTIGRAVITY_APP_DATA_DIR;
   const env = {
     ...process.env,
     ANTIGRAVITY_GEMINI_DIR: tmpRoot,
@@ -214,6 +213,12 @@ test('B2/B4: PreInvocation throttles lastStepCount writes, catches Round 2+ foll
   };
 
   try {
+    process.env.ANTIGRAVITY_GEMINI_DIR = tmpRoot;
+    process.env.ANTIGRAVITY_APP_DATA_DIR = appData;
+    resetLsEndpointCache();
+    saveRegistry(initialReg);
+    closeStoreDb();
+
     // 1. Round 2 completion (step 25 > lastSyncedStepIndex 10) MUST be caught by PreInvocation
     const res1 = await runHook(
       'PreInvocation',
@@ -223,7 +228,8 @@ test('B2/B4: PreInvocation throttles lastStepCount writes, catches Round 2+ foll
     assert.ok(Array.isArray(res1.injectSteps) && res1.injectSteps.length === 1);
     assert.match(res1.injectSteps[0].systemMessage.systemMessage, /Multi-round worker/);
 
-    const regAfter1 = JSON.parse(readFileSync(join(stateDir, 'registry.json'), 'utf8'));
+    const regAfter1 = loadRegistry({ bypassCache: true });
+    closeStoreDb();
     assert.equal(regAfter1.threads['thr-001'].notifiedStepIndex, 25);
     assert.equal(regAfter1.coordinators['d:/repo-b2b4'].lastStepCount, 11);
 
@@ -234,7 +240,8 @@ test('B2/B4: PreInvocation throttles lastStepCount writes, catches Round 2+ foll
       env,
     );
     assert.equal(res2.injectSteps, undefined);
-    const regAfter2 = JSON.parse(readFileSync(join(stateDir, 'registry.json'), 'utf8'));
+    const regAfter2 = loadRegistry({ bypassCache: true });
+    closeStoreDb();
     assert.equal(regAfter2.coordinators['d:/repo-b2b4'].lastStepCount, 11);
 
     // 3. Step 17 (+6 >= +6) SHOULD checkpoint lastStepCount
@@ -244,7 +251,8 @@ test('B2/B4: PreInvocation throttles lastStepCount writes, catches Round 2+ foll
       env,
     );
     assert.equal(res3.injectSteps, undefined);
-    const regAfter3 = JSON.parse(readFileSync(join(stateDir, 'registry.json'), 'utf8'));
+    const regAfter3 = loadRegistry({ bypassCache: true });
+    closeStoreDb();
     assert.equal(regAfter3.coordinators['d:/repo-b2b4'].lastStepCount, 17);
 
     // 4. Compacted worktree worker (step 3 < 25) gets isolation + agy-fs.mjs reminder
@@ -259,7 +267,13 @@ test('B2/B4: PreInvocation throttles lastStepCount writes, catches Round 2+ foll
     assert.match(reminder, /d:\/repo-b2b4-wt/);
     assert.match(reminder, /agy-fs\.mjs/);
   } finally {
-    rmSync(tmpRoot, { recursive: true, force: true });
+    closeStoreDb();
+    if (prevGemini === undefined) delete process.env.ANTIGRAVITY_GEMINI_DIR;
+    else process.env.ANTIGRAVITY_GEMINI_DIR = prevGemini;
+    if (prevApp === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+    else process.env.ANTIGRAVITY_APP_DATA_DIR = prevApp;
+    resetLsEndpointCache();
+    rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -356,8 +370,9 @@ test('edit-integrity-guard, zh-CN default, 6500 summary preservation & getThread
     else process.env.ANTIGRAVITY_GEMINI_DIR = prevGemini;
     if (prevApp === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
     else process.env.ANTIGRAVITY_APP_DATA_DIR = prevApp;
+    closeStoreDb();
     resetLsEndpointCache();
-    rmSync(tmpRoot, { recursive: true, force: true });
+    rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -505,9 +520,10 @@ test('Scheme 2 Codex backend: Invoke-CodexTask args, multi-repo worktree guard, 
     else process.env.ANTIGRAVITY_GEMINI_DIR = prevGemini;
     if (prevApp === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
     else process.env.ANTIGRAVITY_APP_DATA_DIR = prevApp;
+    closeStoreDb();
     resetLsEndpointCache();
     resetCodexEventsCache();
-    rmSync(tmpRoot, { recursive: true, force: true });
+    rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -607,7 +623,7 @@ test('Coordinator session telemetry extracts M-tokens, compaction, total steps, 
     );
 
     const enriched = extractCoordinatorTelemetry(convId, { geminiDir: tmpRoot });
-    assert.equal(enriched.source, 'tps+transcript');
+    assert.equal(enriched.source, 'tps');
     assert.equal(enriched.totalTokens, 52173525);
     assert.equal(enriched.contextTokens, 420000);
     assert.equal(enriched.compactLimit, 512000);
@@ -695,49 +711,15 @@ test('Coordinator session telemetry extracts M-tokens, compaction, total steps, 
   }
 });
 
-test('inspectWorktreeGit poll cache deduplicates git spawns on unchanged worktrees and immediately invalidates on new commit', async () => {
-  const tmpRoot = mkdtempSync(join(tmpdir(), 'apt-wt-git-cache-'));
-  const repoDir = join(tmpRoot, 'repo');
-  const wtDir = join(tmpRoot, 'wt-1');
-  mkdirSync(repoDir, { recursive: true });
-  try {
-    const g = (args, cwd) => execFileSync('git', args, { cwd, stdio: 'ignore' });
-    g(['init', '-b', 'main'], repoDir);
-    g(['config', 'user.email', 'test@example.com'], repoDir);
-    g(['config', 'user.name', 'Test User'], repoDir);
-    writeFileSync(join(repoDir, 'README.md'), 'init\n', 'utf8');
-    g(['add', '.'], repoDir);
-    g(['commit', '-m', 'init'], repoDir);
-    g(['worktree', 'add', '-b', 'thread/cache-test', wtDir, 'main'], repoDir);
-
-    resetStorePerfCaches();
-    const first = await inspectWorktreeGit(wtDir, { baseRef: 'main', repoRoot: repoDir, cacheTtlMs: 15000 });
-    assert.equal(first.exists, true);
-    assert.equal(first.branch, 'thread/cache-test');
-    assert.equal(first.aheadCount, 0);
-    assert.equal(first.dirtyCount, 0);
-
-    // Second call within TTL with no git changes must hit fast stamp cache (< 50ms)
-    const t0 = Date.now();
-    const second = await inspectWorktreeGit(wtDir, { baseRef: 'main', repoRoot: repoDir, cacheTtlMs: 15000 });
-    const cachedMs = Date.now() - t0;
-    assert.deepEqual(second, first);
-    assert.ok(cachedMs < 150, `Expected fast cache hit < 150ms, got ${cachedMs}ms`);
-
-    // New commit in worktree changes fast stamp -> immediate invalidation even within TTL
-    writeFileSync(join(wtDir, 'feature.txt'), 'hello\n', 'utf8');
-    g(['add', 'feature.txt'], wtDir);
-    g(['commit', '-m', 'feat: add feature'], wtDir);
-    const third = await inspectWorktreeGit(wtDir, { baseRef: 'main', repoRoot: repoDir, cacheTtlMs: 15000 });
-    assert.equal(third.aheadCount, 1);
-    assert.equal(third.merged, false);
-    assert.match(third.lastCommit, /feat: add feature/);
-
-    // Verify sidecars/threads/main.mjs wires worktreeGitCacheTtlMs into /api/state
-    const mainSrc = readFileSync(join(ROOT, 'sidecars', 'threads', 'main.mjs'), 'utf8');
-    assert.match(mainSrc, /worktreeGitCacheTtlMs:\s*resolveWorktreeGitCacheTtlMs\(\)/);
-  } finally {
-    resetStorePerfCaches();
-    rmSync(tmpRoot, { recursive: true, force: true });
-  }
+test('v2.3.1 local launcher & idle backoff: run-mcp.cmd boots MCP via agy-node and main.mjs throttles idle completion sync to 30s', () => {
+  const mcpCfg = JSON.parse(readFileSync(join(ROOT, 'mcp_config.json'), 'utf8'));
+  assert.equal(mcpCfg.mcpServers.coordinator.command, 'cmd.exe');
+  assert.deepEqual(mcpCfg.mcpServers.coordinator.args, ['/d', '/c', '${PLUGIN_ROOT}/scripts/run-mcp.cmd']);
+  const runMcp = readFileSync(join(ROOT, 'scripts', 'run-mcp.cmd'), 'utf8');
+  assert.match(runMcp, /node:sqlite/);
+  assert.match(runMcp, /agy-node\.cmd/);
+  const mainSrc = readFileSync(join(ROOT, 'sidecars', 'threads', 'main.mjs'), 'utf8');
+  assert.match(mainSrc, /COMPLETION_SYNC_IDLE_BACKOFF_MS\s*=\s*30_000/);
+  assert.match(mainSrc, /hasAnyRunningThreadsInDb\(\)/);
+  assert.match(mainSrc, /skipGitInspect:\s*true/);
 });

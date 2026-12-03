@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
+import { makeTestTempDir, removeTestTempDir } from './helpers/test-tmp.mjs';
 
 // Import watchdog FIRST to also verify circular-safe ESM initialization order with store.mjs
 import {
@@ -17,7 +17,6 @@ import {
   evaluateThreadWatchdogState,
   getThreadWatchdogSummary,
   getWatchdogStatus,
-  mergeWatchdogStateMaps,
   normalizeWatchdogConfig,
   patrolProjectScope,
   resolveEffectiveWatchdogConfig,
@@ -43,7 +42,7 @@ import {
 import { resetModelConfigCache } from '../lib/ls-client.mjs';
 
 function createTempEnv(t, prefix = 'pt-wd-') {
-  const tempRoot = mkdtempSync(join(tmpdir(), prefix));
+  const tempRoot = makeTestTempDir(prefix);
   const geminiDir = join(tempRoot, '.gemini');
   const appDataDir = join(geminiDir, 'antigravity');
   const stateDir = join(appDataDir, 'apt');
@@ -69,7 +68,7 @@ function createTempEnv(t, prefix = 'pt-wd-') {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
-    rmSync(tempRoot, { recursive: true, force: true });
+    removeTestTempDir(tempRoot);
   });
 
   return { tempRoot, geminiDir, appDataDir, stateDir };
@@ -488,40 +487,16 @@ test('Issue #6: Real stall triggers alert, respects stepped cooldown (10m -> 30m
     'Auto stall decision card must clear once thread recovers',
   );
 
-  // 7. Tombstone merge invariant: stale disk stalled snapshot cannot resurrect newer cleared entry
-  const staleDisk = {
-    [wkA]: {
-      scopeKey: wkA,
-      coordinatorId: 'conv-coord-life',
-      updatedAt: '2026-11-28T11:00:00.000Z',
-      threads: {
-        'thr-stuck': {
-          state: 'stalled',
-          stalled: true,
-          stallReason: 'no_progress_running',
-          updatedAt: '2026-11-28T11:00:00.000Z',
-        },
-      },
-    },
-  };
-  const newerMem = {
-    [wkA]: {
-      scopeKey: wkA,
-      coordinatorId: 'conv-coord-life',
-      updatedAt: '2026-11-28T11:05:00.000Z',
-      threads: {
-        'thr-stuck': {
-          state: 'cleared',
-          stalled: false,
-          stallReason: '',
-          updatedAt: '2026-11-28T11:05:00.000Z',
-        },
-      },
-    },
-  };
-  const merged = mergeWatchdogStateMaps(newerMem, staleDisk, Date.parse('2026-11-28T11:06:00.000Z'));
-  assert.equal(merged[wkA].threads['thr-stuck'].state, 'cleared', 'Newer cleared tombstone must beat stale disk stalled state');
-  assert.equal(merged[wkA].threads['thr-stuck'].stalled, false);
+  // 7. SQLite cleared state invariant: once archived, cleared state stays cleared and patrol never resurrects stalled
+  await archiveThread('thr-stuck', { removeWorktree: false });
+  nowRef.ms += 5 * 60_000;
+  const rAfterArchive = await patrolProjectScope(wkA, {
+    deps: makeDeps('RUN_STATE_IDLE', nowRef.ms),
+  });
+  assert.equal(rAfterArchive.stalledCount, 0);
+  const afterArchiveWd = loadRegistry({ bypassCache: true }).watchdogState[wkA]?.threads?.['thr-stuck'];
+  assert.equal(afterArchiveWd?.state, 'cleared');
+  assert.equal(afterArchiveWd?.stalled, false);
 });
 
 test('Issue #6: State mismatch (IDLE + working without bg task) and silent exit detection work cleanly', async (t) => {
@@ -954,8 +929,8 @@ test('Issue #6: Sidecar API rev 8, watchdog_patrol + topic_memory + unified_loca
   const themeCss = readFileSync(new URL('../sidecars/threads/theme.css', import.meta.url), 'utf8');
   const hookMjs = readFileSync(new URL('../scripts/hook-handler.mjs', import.meta.url), 'utf8');
 
-  // 1. Backend routes, rev 20, capabilities union, lifecycle cleanup, and DIRECTIVE_VERSION=20 preserved
-  assert.match(mainMjs, /const\s+SERVER_API_REVISION\s*=\s*20\s*;/);
+  // 1. Backend routes, rev 23, capabilities union, lifecycle cleanup, and DIRECTIVE_VERSION=20 preserved
+  assert.match(mainMjs, /const\s+SERVER_API_REVISION\s*=\s*23\s*;/);
   assert.match(mainMjs, /['"]topic_memory['"]/);
   assert.match(mainMjs, /['"]watchdog_patrol['"]/);
   assert.match(mainMjs, /['"]unified_local_thread_id['"]/);
@@ -970,8 +945,8 @@ test('Issue #6: Sidecar API rev 8, watchdog_patrol + topic_memory + unified_loca
   assert.match(hookMjs, /const\s+DIRECTIVE_VERSION\s*=\s*20\s*;/);
   assert.match(hookMjs, /consumePendingWatchdogAlertsForPreInvocation/);
 
-  // 2. Frontend rev 20, capability gating, write-API safety (timeoutMs: 0, allowGetFallback: false, res.action verification)
-  assert.match(appJs, /const\s+EXPECTED_SERVER_API_REVISION\s*=\s*20\s*;/);
+  // 2. Frontend rev 23, capability gating, write-API safety (timeoutMs: 0, allowGetFallback: false, res.action verification)
+  assert.match(appJs, /const\s+EXPECTED_SERVER_API_REVISION\s*=\s*23\s*;/);
   assert.match(appJs, /function\s+supportsWatchdogPatrol\s*\(/);
   assert.match(appJs, /serverCapabilities\.has\(['"]watchdog_patrol['"]\)/);
   assert.match(

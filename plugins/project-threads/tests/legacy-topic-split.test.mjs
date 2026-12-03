@@ -3,19 +3,17 @@ import { execFileSync, spawn } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
-  rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import http from 'node:http';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
+import { buildTestChildEnv, makeTestTempDir, removeTestTempDir } from './helpers/test-tmp.mjs';
 
 import {
   archiveMemoryToLegacyTopic,
@@ -34,7 +32,7 @@ const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const MIDDLE_DOT = String.fromCharCode(0x00b7);
 
 function createTempEnv(t, prefix = 'pt-legacy-split-') {
-  const tempRoot = mkdtempSync(join(tmpdir(), prefix));
+  const tempRoot = makeTestTempDir(prefix);
   const geminiDir = join(tempRoot, 'gemini');
   const appDataDir = join(geminiDir, 'antigravity');
   mkdirSync(join(geminiDir, 'config'), { recursive: true });
@@ -59,11 +57,7 @@ function createTempEnv(t, prefix = 'pt-legacy-split-') {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
-    try {
-      rmSync(tempRoot, { recursive: true, force: true });
-    } catch {
-      // Ignore Windows transient cleanup lock
-    }
+    removeTestTempDir(tempRoot);
   });
 
   return { tempRoot, geminiDir, appDataDir };
@@ -260,14 +254,13 @@ process.on('SIGINT', shutdown);
 
   const child = spawn(process.execPath, [driverPath], {
     cwd: tempRoot,
-    env: {
-      ...process.env,
+    env: buildTestChildEnv({
       ANTIGRAVITY_GEMINI_DIR: geminiDir,
       ANTIGRAVITY_APP_DATA_DIR: appDataDir,
       ANTIGRAVITY_LS_ADDRESS: lsAddress,
       ANTIGRAVITY_CSRF_TOKEN: 'test-http-csrf',
       PROJECT_THREADS_PLUGIN_ROOT: pluginRoot,
-    },
+    }),
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   t.after(() => {
@@ -698,10 +691,10 @@ test('Issue #26 I18N & static checks: 3-locale archive modal warns zero-token lo
   const indexHtml = readFileSync(join(REPO_ROOT, 'sidecars/threads/index.html'), 'utf8');
   const storeMjs = readFileSync(join(REPO_ROOT, 'lib/store.mjs'), 'utf8');
 
-  assert.match(mainMjs, /const\s+SERVER_API_REVISION\s*=\s*20\s*;/);
+  assert.match(mainMjs, /const\s+SERVER_API_REVISION\s*=\s*23\s*;/);
   assert.match(mainMjs, /['"]legacy_topic_split['"]/);
   assert.match(mainMjs, /handleMigrateMemory[\s\S]*?topicId:\s*data\.topicId\s*\|\|\s*data\.topic\s*\|\|\s*''/);
-  assert.match(appJs, /const\s+EXPECTED_SERVER_API_REVISION\s*=\s*20\s*;/);
+  assert.match(appJs, /const\s+EXPECTED_SERVER_API_REVISION\s*=\s*23\s*;/);
   assert.equal(/\b(?:window\.)?(?:confirm|alert|prompt)\s*\(/.test(appJs), false);
   assert.match(
     appJs,
@@ -1219,7 +1212,7 @@ test('Issue #26 Sidecar HTTP routes: /api/state exposes rev 11 + legacy_topic_sp
   const client = await startSidecarMainBridge(t, env);
 
   const stateRes = await client.request(`/api/state?workspace=${encodeURIComponent(repoDir)}`);
-  assert.equal(stateRes.serverInfo?.apiRevision, 20);
+  assert.equal(stateRes.serverInfo?.apiRevision, 23);
   assert.ok(stateRes.serverInfo?.capabilities?.includes('legacy_topic_split'));
 
   const okRes = await client.request('/api/memory_migrate', {
@@ -1234,7 +1227,7 @@ test('Issue #26 Sidecar HTTP routes: /api/state exposes rev 11 + legacy_topic_sp
   assert.equal(okRes.action, 'split_legacy_topic');
   assert.equal(okRes.topicId, 'legacy');
   assert.equal(okRes.coordinatorId, 'coord-http-active');
-  assert.equal(okRes.serverInfo?.apiRevision, 20);
+  assert.equal(okRes.serverInfo?.apiRevision, 23);
   assert.equal(shim.readCalls().length, 1);
 
   const badRes = await client.request(
@@ -1243,7 +1236,7 @@ test('Issue #26 Sidecar HTTP routes: /api/state exposes rev 11 + legacy_topic_sp
   assert.equal(badRes.ok, false);
   assert.equal(badRes.action, 'split_legacy_topic', 'P2-2 error response must echo normalized action');
   assert.match(badRes.error, /Invalid legacy topic ID/);
-  assert.equal(badRes.serverInfo?.apiRevision, 20);
+  assert.equal(badRes.serverInfo?.apiRevision, 23);
   assert.equal(shim.readCalls().length, 1);
 
   const badPostRes = await client.request('/api/memory_migrate', {
@@ -1444,18 +1437,19 @@ test('Issue #26 P1-2: explicit projectId conflict checks and registry re-read be
   assert.equal(shim.readCalls().length, 1);
 
   // 2. Fallback retry re-reads registry: if coordinator rebounds/retires during first send failure, fallback retry is aborted fail-closed
-  const registryFile = join(appDataDir, 'apt', 'registry.json');
+  const storeUrl = new URL('../lib/store.mjs', import.meta.url).href;
   const mutatingLog = join(tempRoot, 'rebind-shim-calls.jsonl');
   const mutatingScript = join(tempRoot, 'rebind-mutating-agentapi.mjs');
   writeFileSync(
     mutatingScript,
-    `import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+    `import { appendFileSync } from 'node:fs';
+import { mutateRegistry } from ${JSON.stringify(storeUrl)};
 appendFileSync(${JSON.stringify(mutatingLog)}, JSON.stringify(process.argv.slice(2)) + '\\n', 'utf8');
-const reg = JSON.parse(readFileSync(${JSON.stringify(registryFile)}, 'utf8'));
-const rec = reg.coordinators[${JSON.stringify(keyA)}];
-rec.retiredCoordinatorIds = ['coord-a-1'];
-rec.conversationId = 'coord-a-2-rebound';
-writeFileSync(${JSON.stringify(registryFile)}, JSON.stringify(reg, null, 2), 'utf8');
+mutateRegistry((reg) => {
+  const rec = reg.coordinators[${JSON.stringify(keyA)}];
+  rec.retiredCoordinatorIds = ['coord-a-1'];
+  rec.conversationId = 'coord-a-2-rebound';
+});
 process.stderr.write('transient projectId error');
 process.exit(1);
 `,

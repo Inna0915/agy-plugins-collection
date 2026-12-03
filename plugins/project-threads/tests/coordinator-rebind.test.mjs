@@ -4,20 +4,24 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
 import http from 'node:http';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import vm from 'node:vm';
+import { buildTestChildEnv, makeTestTempDir, removeTestTempDir } from './helpers/test-tmp.mjs';
 
+import {
+  claimCompletionSyncLocksInDb,
+  openStoreDb,
+  queryCompletionSyncLocksByThread,
+} from '../lib/db.mjs';
 import { createConversation, resetModelConfigCache } from '../lib/ls-client.mjs';
 import {
   addDecision,
@@ -50,7 +54,7 @@ const execFileAsync = promisify(execFile);
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 function createTempEnv(t, prefix = 'pt-rebind-') {
-  const tempRoot = mkdtempSync(join(tmpdir(), prefix));
+  const tempRoot = makeTestTempDir(prefix);
   const geminiDir = join(tempRoot, '.gemini');
   const appDataDir = join(geminiDir, 'antigravity');
   const stateDir = join(appDataDir, 'apt');
@@ -78,7 +82,7 @@ function createTempEnv(t, prefix = 'pt-rebind-') {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
-    rmSync(tempRoot, { recursive: true, force: true });
+    removeTestTempDir(tempRoot);
   });
 
   return { tempRoot, geminiDir, appDataDir, stateDir };
@@ -121,11 +125,10 @@ function createMockAgentApi(dir, name = 'agentapi', { extraScript = '' } = {}) {
 function runHook(event, payload, env) {
   const res = spawnSync(process.execPath, ['scripts/hook-handler.mjs', event], {
     cwd: REPO_ROOT,
-    env: {
-      ...process.env,
+    env: buildTestChildEnv({
       ANTIGRAVITY_GEMINI_DIR: env.geminiDir,
       ANTIGRAVITY_APP_DATA_DIR: env.appDataDir,
-    },
+    }),
     input: JSON.stringify({ hookEventName: event, ...payload }),
     encoding: 'utf8',
   });
@@ -269,15 +272,6 @@ test('P0-1 & core rebind: migrates active threads, uses independent baseline ONL
     { step_index: 2, type: 'PLANNER_RESPONSE', content: '### 线程总结\n已有活跃 claim 锁的线程。' },
   ]);
 
-  // Create active .claim file for thr-006
-  const claimsDir = join(stateDir, 'sync-claims');
-  mkdirSync(claimsDir, { recursive: true });
-  writeFileSync(
-    join(claimsDir, 'thr-006-step-2.claim'),
-    JSON.stringify({ pid: process.pid, at: new Date().toISOString() }),
-    'utf8',
-  );
-
   const reg = loadRegistry();
   reg.coordinators[keyA] = {
     key: keyA,
@@ -391,6 +385,18 @@ test('P0-1 & core rebind: migrates active threads, uses independent baseline ONL
     updatedAt: recentIso,
   };
   saveRegistry(reg);
+
+  // Seed active SQLite sync_claim lock for thr-006 in in_flight_locks
+  const claimSeedRes = claimCompletionSyncLocksInDb(openStoreDb(), {
+    keys: ['thr-006:step:2'],
+    threadId: 'thr-006',
+    stepIndex: 2,
+    ownerPid: process.pid,
+    claimToken: 'tok-rebind-thr006',
+    nowMs: Date.now(),
+    ttlMs: 30_000,
+  });
+  assert.equal(claimSeedRes.claimed, true);
 
   const decA = addDecision({
     workspacePath: repoA,
@@ -589,7 +595,7 @@ test('P1-2 & conv: scope: initCoordinator rejects retired hijack while rebindCoo
   );
 });
 
-test('concurrent stale saveRegistry, markThreadRead (including concurrent RUN_STATE_RUNNING restart), and archiveThread preserve integrity', async (t) => {
+test('concurrent syncThreads, markThreadRead (including concurrent RUN_STATE_RUNNING restart), and archiveThread preserve rebind integrity', async (t) => {
   const { tempRoot } = createTempEnv(t, 'pt-rebind-race-');
   const repoA = join(tempRoot, 'race-repo');
   mkdirSync(repoA, { recursive: true });
@@ -651,15 +657,13 @@ test('concurrent stale saveRegistry, markThreadRead (including concurrent RUN_ST
   };
   saveRegistry(seed);
 
-  const staleBeforeRebind = loadRegistry();
-
   await rebindCoordinator({
     workspacePath: repoA,
     newCoordinatorId: 'conv-race-new',
   });
 
-  // Stale writer calls saveRegistry(staleBeforeRebind) -> must NOT revert coordinator or thread bindings
-  saveRegistry(staleBeforeRebind);
+  // SQLite syncThreads() immediately after rebind must preserve coordinatorId and retiredCoordinatorIds
+  await syncThreads({ workspacePath: repoA, coordinatorId: 'conv-race-new' });
 
   let current = loadRegistry();
   assert.equal(current.coordinators[keyA].conversationId, 'conv-race-new');
@@ -706,23 +710,24 @@ test('P0-1 & P1-1 syncCompletionToCoordinator: suppresses stale baseline, delive
   execFileSync('git', ['commit', '-m', 'init'], { cwd: repoA });
 
   const keyA = normalizeKey(repoA);
-  const regPath = join(stateDir, 'registry.json');
+  const storeUrl = pathToFileURL(join(REPO_ROOT, 'lib', 'store.mjs')).href;
   const triggerFile = join(tempRoot, 'trigger-mid-delivery-rebind.flag');
 
   // Mock agentapi that simulates a concurrent coordinator rebind DURING delivery when triggerFile exists
   const midDeliveryRebindCode = `
     if (existsSync(${JSON.stringify(triggerFile)})) {
-      const r = JSON.parse(readFileSync(${JSON.stringify(regPath)}, "utf8"));
-      const c = r.coordinators[${JSON.stringify(keyA)}];
-      if (c && c.conversationId === "conv-sync-coord-new") {
-        c.retiredCoordinatorIds = [...(c.retiredCoordinatorIds || []), "conv-sync-coord-new"];
-        c.conversationId = "conv-sync-coord-v3";
-        c.rebindSeq = (Number(c.rebindSeq) || 0) + 1;
-        if (r.threads["thr-044"]) {
-          r.threads["thr-044"].coordinatorId = "conv-sync-coord-v3";
+      const { mutateRegistry } = await import(${JSON.stringify(storeUrl)});
+      mutateRegistry((r) => {
+        const c = r.coordinators[${JSON.stringify(keyA)}];
+        if (c && c.conversationId === "conv-sync-coord-new") {
+          c.retiredCoordinatorIds = [...(c.retiredCoordinatorIds || []), "conv-sync-coord-new"];
+          c.conversationId = "conv-sync-coord-v3";
+          c.rebindSeq = (Number(c.rebindSeq) || 0) + 1;
+          if (r.threads["thr-044"]) {
+            r.threads["thr-044"].coordinatorId = "conv-sync-coord-v3";
+          }
         }
-        writeFileSync(${JSON.stringify(regPath)}, JSON.stringify(r, null, 2) + "\\n", "utf8");
-      }
+      });
     }
   `;
   const mockApi = createMockAgentApi(tempRoot, 'agentapi', { extraScript: midDeliveryRebindCode });
@@ -843,16 +848,20 @@ test('P0-1 & P1-1 syncCompletionToCoordinator: suppresses stale baseline, delive
   assert.equal(midDeliveryRes.deliveredCoordinatorId, 'conv-sync-coord-new');
   assert.equal(midDeliveryRes.coordinatorId, 'conv-sync-coord-v3');
 
-  // Delivery markers MUST NOT be written and .claim files MUST be released!
+  // Delivery markers MUST NOT be written and SQLite sync_claim locks MUST be released (zero .claim files)!
   const afterMid = loadRegistry();
   assert.equal(afterMid.threads['thr-044'].lastSyncedStepIndex, undefined);
   assert.equal(afterMid.threads['thr-044'].notifiedCoordinatorAt || '', '');
   assert.equal(afterMid.threads['thr-044'].pushedToCoordinatorAt || '', '');
+  const activeSqlLocks = queryCompletionSyncLocksByThread(openStoreDb(), 'thr-044').filter(
+    (r) => r.state === 'active',
+  );
+  assert.deepEqual(activeSqlLocks, [], 'SQLite sync_claim locks must be released after mid-delivery rebind');
   const claimsDir = join(stateDir, 'sync-claims');
   const remainingThr044Claims = existsSync(claimsDir)
     ? readdirSync(claimsDir).filter((f) => f.startsWith('thr-044-'))
     : [];
-  assert.deepEqual(remainingThr044Claims, [], 'claims must be released after mid-delivery rebind');
+  assert.deepEqual(remainingThr044Claims, [], 'Stage 2 must not leave .claim files on disk');
 
   // Retry immediately delivers cleanly to conv-sync-coord-v3 and persists markers
   rmSync(triggerFile, { force: true });
@@ -1307,7 +1316,7 @@ test('Sidecar API, UI rebind modal, 3-locale I18N, P1-4 coordinator button visib
   assert.match(mainMjs, /registerDualApi\(['"]\/api\/rebind_coordinator['"]/);
   assert.match(mainMjs, /app\.api\(['"]\/api\/create_and_rebind_coordinator['"]\s*,\s*handleCreateAndRebindCoordinator\s*,\s*['"]POST['"]\)/);
   assert.match(mainMjs, /registerDualApi\(['"]\/api\/coordinator_candidates['"]/);
-  assert.match(mainMjs, /const\s+SERVER_API_REVISION\s*=\s*20\s*;/);
+  assert.match(mainMjs, /const\s+SERVER_API_REVISION\s*=\s*23\s*;/);
   assert.match(mainMjs, /['"]rebind_coordinator['"]/);
   assert.match(mainMjs, /['"]create_and_rebind_coordinator['"]/);
   assert.match(mainMjs, /['"]coordinator_candidates['"]/);
@@ -1320,7 +1329,7 @@ test('Sidecar API, UI rebind modal, 3-locale I18N, P1-4 coordinator button visib
   assert.match(mainMjs, /handleCreateAndRebindCoordinator[\s\S]*?serverInfo:\s*buildServerInfo\(\)/);
   assert.match(mainMjs, /handleCoordinatorCandidates[\s\S]*?serverInfo:\s*buildServerInfo\(\)/);
   assert.equal(/execFileSync/.test(mainMjs), false, 'sidecars/threads/main.mjs must never use execFileSync');
-  assert.match(appJs, /const\s+EXPECTED_SERVER_API_REVISION\s*=\s*20\s*;/);
+  assert.match(appJs, /const\s+EXPECTED_SERVER_API_REVISION\s*=\s*23\s*;/);
   assert.match(appJs, /function\s+supportsCreateAndRebindCoordinator\s*\(/);
   assert.match(appJs, /fetchJsonWithTimeout\(\s*`\/api\/coordinator_candidates\?\$\{qs\}`/);
   assert.match(
@@ -1894,21 +1903,20 @@ process.exit(0);
   );
 
   const { stdout } = await execFileAsync(process.execPath, [driverPath], {
-    env: {
-      ...process.env,
+    env: buildTestChildEnv({
       ANTIGRAVITY_GEMINI_DIR: env.geminiDir,
       ANTIGRAVITY_APP_DATA_DIR: env.appDataDir,
       APT_PLUGIN_ROOT: REPO_ROOT,
-    },
+    }),
     encoding: 'utf8',
   });
   const probe = JSON.parse(stdout);
 
   // Route is strictly POST-only
   assert.deepEqual(probe.createRoutes, ['POST']);
-  assert.equal(probe.stateBefore.serverInfo.apiRevision, 20);
+  assert.equal(probe.stateBefore.serverInfo.apiRevision, 23);
   assert.equal(probe.stateBefore.serverInfo.capabilities.includes('create_and_rebind_coordinator'), true);
-  assert.equal(probe.stateBefore.serverInfo.capabilities.length, 26);
+  assert.equal(probe.stateBefore.serverInfo.capabilities.length, 29);
   assert.equal(probe.stateBefore.migrationNotice.visible, true);
 
   // Rejections fail closed before hitting CreateConversation

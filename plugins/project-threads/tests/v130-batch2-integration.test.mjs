@@ -2,22 +2,22 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import {
   mkdirSync,
-  mkdtempSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { buildTestChildEnv, makeTestTempDir, removeTestTempDir } from './helpers/test-tmp.mjs';
+import { closeStoreDb, openStoreDb, writeRegistrySnapshotToDb } from '../lib/db.mjs';
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = resolve(import.meta.dirname, '..');
 
 function makeEnv(prefix = 'pt-batch2-') {
-  const root = mkdtempSync(join(tmpdir(), prefix));
+  const root = makeTestTempDir(prefix);
   const geminiDir = join(root, '.gemini');
   const appDataDir = join(geminiDir, 'antigravity');
   const stateDir = join(appDataDir, 'apt');
@@ -146,9 +146,14 @@ test('v1.3.0 Batch 2 integration (#18+#19+#24+#25+#26+#28): sidecar /api/state p
         archivedAt: '2026-11-29T02:05:00.000Z',
       },
     },
-    decisions: [],
+    decisions: {},
   };
-  writeFileSync(join(env.stateDir, 'registry.json'), JSON.stringify(reg, null, 2), 'utf8');
+  const seedDb = openStoreDb(env.stateDir);
+  try {
+    writeRegistrySnapshotToDb(seedDb, reg, { countPerf: false });
+  } finally {
+    closeStoreDb(env.stateDir);
+  }
 
   writeTranscript(env.brainDir, 'conv-b2-active', [
     { step_index: 0, type: 'USER_INPUT', content: 'Run check', created_at: '2026-11-29T01:00:00.000Z' },
@@ -226,18 +231,20 @@ test('v1.3.0 Batch 2 integration (#18+#19+#24+#25+#26+#28): sidecar /api/state p
 
   try {
     const { stdout } = await execFileAsync(process.execPath, ['--input-type=module', '-e', probeScript], {
-      env: {
-        ...process.env,
-        ANTIGRAVITY_GEMINI_DIR: env.geminiDir,
-        ANTIGRAVITY_APP_DATA_DIR: env.appDataDir,
-        PROJECT_THREADS_PLUGIN_ROOT: REPO_ROOT,
-      },
+      env: buildTestChildEnv(
+        {
+          ANTIGRAVITY_GEMINI_DIR: env.geminiDir,
+          ANTIGRAVITY_APP_DATA_DIR: env.appDataDir,
+          PROJECT_THREADS_PLUGIN_ROOT: REPO_ROOT,
+        },
+        { tempRoot: env.root },
+      ),
       maxBuffer: 8 * 1024 * 1024,
     });
     const out = JSON.parse(stdout.trim());
 
-    // 1. Server API revision 20 & all Batch 1/2 capabilities exposed
-    assert.equal(out.beforeCompact.serverInfo?.apiRevision, 20);
+    // 1. Server API revision 21 & all Batch 1/2 capabilities exposed
+    assert.equal(out.beforeCompact.serverInfo?.apiRevision, 23);
     for (const cap of [
       'slash_commands',
       'version_drift_details',
@@ -283,7 +290,7 @@ test('v1.3.0 Batch 2 integration (#18+#19+#24+#25+#26+#28): sidecar /api/state p
     assert.equal(wtAfter.git?.exists, false, 'archivedOnly=1 must reflect git.exists=false after external deletion');
     assert.equal(wtAfter.duration?.totalMs, 42_000);
   } finally {
-    rmSync(env.root, { recursive: true, force: true });
+    removeTestTempDir(env.root);
   }
 });
 
@@ -302,7 +309,7 @@ test('v1.3.0 Batch 2 static contracts: bypassCache:true on #24/#26 write paths, 
   }
 
   const appSrc = readFileSync(join(REPO_ROOT, 'sidecars', 'threads', 'app.js'), 'utf8');
-  assert.match(appSrc, /const EXPECTED_SERVER_API_REVISION = 20;/);
+  assert.match(appSrc, /const EXPECTED_SERVER_API_REVISION = 23;/);
 
   for (const rel of [
     'lib/store.mjs',
