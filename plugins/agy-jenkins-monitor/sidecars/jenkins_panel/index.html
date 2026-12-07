@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="frame-src 'none'; child-src 'none'">
+  <title>Jenkins</title>
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="shell" id="app-shell">
+    <!-- Sticky Header -->
+    <header class="topbar">
+      <div class="topbar-row">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 18 18" fill="none">
+              <path d="M4.2 5.2H9.2C10.9 5.2 12 6.3 12 8V10C12 11.7 13.1 12.8 14.5 12.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+              <path d="M4.2 12.8H9.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" opacity="0.65"/>
+              <circle cx="4.2" cy="5.2" r="1.9" fill="currentColor"/>
+              <circle cx="4.2" cy="12.8" r="1.9" fill="currentColor" opacity="0.78"/>
+              <circle cx="14.2" cy="12.8" r="2.1" fill="currentColor"/>
+            </svg>
+          </span>
+          <h1 class="title">Jenkins 构建</h1>
+          <span class="sync-indicator" id="sync-indicator" title="同步状态">
+            <span class="sync-dot" id="sync-dot" aria-hidden="true"></span>
+            <span class="sync-label" id="sync-label">连接中</span>
+          </span>
+        </div>
+
+        <div class="top-actions">
+          <button
+            type="button"
+            id="btn-open-home"
+            class="icon-btn"
+            aria-label="打开 Jenkins"
+            title="在浏览器打开 Jenkins 构建总览"
+          >
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M9.5 2.75H13.25V6.5" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M13 3L7.25 8.75" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/>
+              <path d="M11.75 9.25V12C11.75 12.69 11.19 13.25 10.5 13.25H4C3.31 13.25 2.75 12.69 2.75 12V5.5C2.75 4.81 3.31 4.25 4 4.25H6.75" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/>
+            </svg>
+          </button>
+          <button
+            type="button"
+            id="btn-search-toggle"
+            class="icon-btn"
+            aria-label="筛选任务"
+            aria-expanded="false"
+            title="按任务名、分支或构建号筛选 (/)"
+          >
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <circle cx="7.25" cy="7.25" r="4.5" stroke="currentColor" stroke-width="1.45"/>
+              <path d="M10.7 10.7L13.75 13.75" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/>
+            </svg>
+          </button>
+          <button
+            type="button"
+            id="btn-refresh"
+            class="icon-btn"
+            aria-label="立即刷新"
+            title="立即拉取 Jenkins 最新构建状态 (r)"
+          >
+            <svg class="refresh-svg" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M13.25 8a5.25 5.25 0 11-1.38-3.55" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/>
+              <path d="M12.2 2.4v2.65H9.55" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+          <button
+            type="button"
+            id="btn-settings-toggle"
+            class="icon-btn"
+            aria-label="连接配置"
+            aria-expanded="false"
+            title="查看或修改 Jenkins 连接配置"
+          >
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <circle cx="8" cy="8" r="2.2" stroke="currentColor" stroke-width="1.4"/>
+              <path d="M8 2.2V3.5M8 12.5V13.8M2.2 8H3.5M12.5 8H13.8M3.9 3.9L4.85 4.85M11.15 11.15L12.1 12.1M12.1 3.9L11.15 4.85M4.85 11.15L3.9 12.1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- Live Summary Strip -->
+      <div class="summary-strip">
+        <span class="summary-text" id="summary-text">正在读取 Jenkins 构建状态…</span>
+        <span class="host-chip" id="host-chip" title="当前连接的 Jenkins 地址"></span>
+      </div>
+
+      <!-- Collapsible Search Row -->
+      <div class="search-row hidden" id="search-row">
+        <div class="search-box">
+          <svg class="search-box-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <circle cx="7.25" cy="7.25" r="4.3" stroke="currentColor" stroke-width="1.4"/>
+            <path d="M10.5 10.5L13.5 13.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+          </svg>
+          <input
+            type="text"
+            id="search-input"
+            class="search-input"
+            placeholder="搜索任务名、分支或 #编号…"
+            autocomplete="off"
+            spellcheck="false"
+          >
+          <button type="button" id="btn-search-clear" class="search-clear hidden" aria-label="清空搜索">✕</button>
+        </div>
+      </div>
+
+      <!-- Filter Tabs -->
+      <nav class="filter-tabs" id="filter-tabs" aria-label="按构建状态筛选">
+        <button type="button" class="filter-tab is-active" data-filter="all">
+          <span>全部</span>
+          <span class="tab-count" id="cnt-all">0</span>
+        </button>
+        <button type="button" class="filter-tab" data-filter="building">
+          <i class="dot dot-building" id="tab-dot-building"></i>
+          <span>构建中</span>
+          <span class="tab-count" id="cnt-building">0</span>
+        </button>
+        <button type="button" class="filter-tab" data-filter="failed">
+          <i class="dot dot-failure"></i>
+          <span>异常</span>
+          <span class="tab-count" id="cnt-failed">0</span>
+        </button>
+        <button type="button" class="filter-tab" data-filter="pinned">
+          <i class="star-mini" aria-hidden="true">★</i>
+          <span>收藏</span>
+          <span class="tab-count" id="cnt-pinned">0</span>
+        </button>
+      </nav>
+    </header>
+
+    <!-- Collapsible Settings Drawer -->
+    <section id="settings-drawer" class="settings-drawer hidden" aria-label="Jenkins 连接配置">
+      <div class="settings-head">
+        <div class="settings-title-group">
+          <strong>连接配置</strong>
+          <span class="config-source-badge" id="config-source-badge">复用 PackageTool</span>
+        </div>
+        <button type="button" id="btn-settings-close" class="settings-close" aria-label="关闭配置">✕</button>
+      </div>
+      <form id="settings-form" class="settings-form">
+        <label class="field">
+          <span class="field-label">Jenkins 地址（支持根地址或 /view/名称）</span>
+          <input type="url" id="input-jenkins-url" class="field-input" placeholder="http://172.18.10.25:9005" required autocomplete="off">
+        </label>
+        <div class="field-grid">
+          <label class="field">
+            <span class="field-label">用户名（可选）</span>
+            <input type="text" id="input-jenkins-user" class="field-input" placeholder="匿名访问留空" autocomplete="off">
+          </label>
+          <label class="field">
+            <span class="field-label">API Token（留空保留）</span>
+            <input type="password" id="input-jenkins-secret" class="field-input" placeholder="••••••••" autocomplete="new-password">
+          </label>
+        </div>
+        <div class="secret-row hidden" id="secret-row">
+          <span class="secret-badge">已保存加密凭据</span>
+          <label class="checkbox-label">
+            <input type="checkbox" id="input-clear-secret">
+            <span>清空已存凭据</span>
+          </label>
+        </div>
+        <div class="settings-error hidden" id="settings-error" role="alert"></div>
+        <div class="settings-actions">
+          <button type="submit" id="btn-settings-save" class="btn btn-primary">保存并测试</button>
+          <button type="button" id="btn-settings-reset" class="btn btn-ghost hidden">恢复复用 PackageTool</button>
+        </div>
+        <p class="settings-hint">纯只读模式，绝不提交构建；凭据仅在本机经 Windows DPAPI 加密保存，不回传前端。</p>
+      </form>
+    </section>
+
+    <!-- Inline Error Banner (keeps last known snapshot visible below) -->
+    <div id="error-banner" class="error-banner hidden" role="alert">
+      <span class="error-text" id="error-text"></span>
+      <div class="error-actions">
+        <button type="button" id="btn-error-settings" class="error-btn hidden">配置</button>
+        <button type="button" id="btn-retry" class="error-btn primary">重试</button>
+      </div>
+    </div>
+
+    <!-- Main Build List -->
+    <main id="list-root" class="list-root" aria-live="polite"></main>
+
+    <!-- Subtle Footer -->
+    <footer class="footer-bar">
+      <span class="footer-meta" id="footer-meta">每 5 秒自动刷新 · 隐藏时暂停</span>
+      <button type="button" id="btn-footer-open" class="footer-link">构建总览 ↗</button>
+    </footer>
+
+    <!-- Floating Toast -->
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

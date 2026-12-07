@@ -1,0 +1,6 @@
+{
+  "name": "jenkins_panel",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Read-only Jenkins live build monitor sidecar for Antigravity"
+}

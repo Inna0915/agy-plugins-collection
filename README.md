@@ -6,6 +6,7 @@ Antigravity（AGY 2.0）本机自研与定制插件的源码集合，目录结�
 
 | 目录 | 版本 | 类型 | 说明 | 外部依赖 / 关联 |
 | --- | --- | --- | --- | --- |
+| `plugins/agy-jenkins-monitor` | 1.0.0 | Sidecar Web UI | 右侧栏 Jenkins 实时发布与构建监控（只读）：构建中置顶与预计进度条、触发分支、搜索/筛选、常用任务收藏与配置管理 | 零外部依赖，默认复用 `%LOCALAPPDATA%/PackageTool/monitor/config.json` |
 | `plugins/agy-springboot-monitor` | 1.0.0 | Sidecar Web UI | 右侧栏 Spring Boot 本地服务实时监控、日志终端与一键启停/切库控制台 | 配合 `~/.agents/skills/springboot-ctl` 与全局 `sb` 命令 |
 | `plugins/agy-tps-monitor` | 3.0.0 | Sidecar Web UI + Hooks + CLI | 右侧栏当前会话 TPS 速率、Token 消耗、1M 上下文点阵与缓存保鲜监控 | 本地读取 `~/.gemini/antigravity/` 会话与 transcript |
 | `plugins/edit-integrity-guard` | 2.0.0 | PreToolUse Hook + Rules + Script | 兼容企业透明加密（+4096B 密文头）与 BOM/CRLF 保护的 `agy-fs.mjs` 单一写盘通道 | `hooks/guard.js` 内白名单引用了 `dsh-plugins-collection/skills/*` 派单脚本 |

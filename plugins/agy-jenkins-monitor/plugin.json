@@ -1,0 +1,12 @@
+{
+  "name": "agy-jenkins-monitor",
+  "displayName": "Jenkins",
+  "version": "1.0.0",
+  "description": "Antigravity 右侧边栏 Jenkins 发布与构建实时监控面板（只读）：自动复用 PackageTool Jenkins 配置，支持构建中置顶、预计进度条、触发分支展示、搜索与状态筛选、常用任务收藏置顶及一键直达 Jenkins。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开右侧 Jenkins 构建监控面板查看当前发布状态",
+    "查看 Jenkins 现在有没有正在构建或失败的任务",
+    "检查 fms 和 wms 最近的 Jenkins 构建情况"
+  ]
+}

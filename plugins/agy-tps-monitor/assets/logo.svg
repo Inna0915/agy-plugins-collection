@@ -1,12 +1,31 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
-  <rect x="28" y="28" width="200" height="200" rx="44" fill="#0F172A" stroke="#38BDF8" stroke-width="10"/>
-  <!-- Gauge Arc -->
-  <path d="M68 158A68 68 0 1 1 188 158" stroke="#334155" stroke-width="14" stroke-linecap="round"/>
-  <path d="M68 158A68 68 0 0 1 174 84" stroke="#38BDF8" stroke-width="14" stroke-linecap="round"/>
-  <path d="M174 84A68 68 0 0 1 188 158" stroke="#34D399" stroke-width="14" stroke-linecap="round"/>
-  <!-- Needle -->
-  <line x1="128" y1="150" x2="164" y2="98" stroke="#F8FAFC" stroke-width="8" stroke-linecap="round"/>
-  <circle cx="128" cy="150" r="11" fill="#38BDF8"/>
-  <!-- Pulse Bar -->
-  <path d="M76 190H106L118 174L134 202L146 184H180" stroke="#34D399" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none" role="img" aria-label="Session Logo">
+  <defs>
+    <linearGradient id="ss-bg" x1="10" y1="8" x2="118" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B132B"/>
+      <stop offset="55%" stop-color="#0F2942"/>
+      <stop offset="100%" stop-color="#064E3B"/>
+    </linearGradient>
+    <linearGradient id="ss-rim" x1="12" y1="10" x2="116" y2="118" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.78"/>
+      <stop offset="100%" stop-color="#34D399" stop-opacity="0.72"/>
+    </linearGradient>
+    <linearGradient id="ss-arc" x1="32" y1="82" x2="98" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="55%" stop-color="#2DD4BF"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <radialGradient id="ss-glow" cx="64" cy="68" r="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#ss-bg)"/>
+  <rect x="9.5" y="9.5" width="109" height="109" rx="26.5" stroke="url(#ss-rim)" stroke-width="3"/>
+  <circle cx="64" cy="68" r="36" fill="url(#ss-glow)"/>
+  <path d="M34.56 85 A34 34 0 1 1 93.44 85" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="11" stroke-linecap="round"/>
+  <path d="M34.56 85 A34 34 0 1 1 95.95 56.37" stroke="url(#ss-arc)" stroke-width="11" stroke-linecap="round"/>
+  <line x1="64" y1="68" x2="84" y2="52" stroke="#F8FAFC" stroke-width="8" stroke-linecap="round"/>
+  <circle cx="64" cy="68" r="9.5" fill="#38BDF8"/>
+  <circle cx="64" cy="68" r="4.2" fill="#FFFFFF"/>
+  <rect x="44" y="94" width="40" height="7" rx="3.5" fill="url(#ss-arc)" opacity="0.9"/>
 </svg>
