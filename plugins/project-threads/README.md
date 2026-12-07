@@ -8,7 +8,7 @@
   </p>
 
   <p>
-    <img src="https://img.shields.io/badge/version-v2.3.1-38BDF8?style=flat-square" alt="Version v2.3.1" />
+    <img src="https://img.shields.io/badge/version-v2.5.1-38BDF8?style=flat-square" alt="Version v2.5.1" />
     <img src="https://img.shields.io/badge/dependencies-zero%20(Node.js%20ESM)-34D399?style=flat-square" alt="Zero Dependencies" />
     <img src="https://img.shields.io/badge/platform-Antigravity%202.0-818CF8?style=flat-square" alt="Antigravity 2.0" />
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-C084FC?style=flat-square" alt="MIT License" /></a>
@@ -50,7 +50,19 @@ https://github.com/user-attachments/assets/cb8a6e1f-eb79-4ec9-bb1b-42531a631f74
 
 ## Quick Start
 
-> Zero external dependencies—requires Node.js >= 22.13.0 for native `node:sqlite` WAL (`apt.db`), with automatic `agy-node` hook wrapper fallback (`run-hook.{sh,cmd}`) and no `npm install`.
+> Zero external dependencies—APT plugin runtime requires Node.js >= 22.13.0 for native `node:sqlite` WAL (`apt.db`), with automatic `agy-node` hook wrapper fallback (`run-hook.{sh,cmd}`) and no `npm install`.
+
+**Option 1: One-click `npx` install (Recommended)** — Clones full `.git` history into `~/.gemini/config/plugins/apt`, preserving the built-in dual-channel hot updater with zero runtime `node_modules`.
+
+```bash
+npx @agy-tools/apt                 # Stable channel (default main branch)
+npx @agy-tools/apt --channel dev   # Pre-release channel (dev branch)
+npx @agy-tools/apt doctor          # Non-destructive diagnostics (git, Node >= 22.13.0 / agy-node, guard)
+npx @agy-tools/apt status          # Read-only status (version, branch, updateChannel)
+```
+
+<details>
+<summary><strong>Option 2: Manual <code>git clone</code></strong></summary>
 
 ```bash
 # macOS / Linux (stable main branch)
@@ -61,6 +73,8 @@ mkdir -p ~/.gemini/config/plugins && git clone https://github.com/agy-plugins/AP
 # Windows PowerShell (stable main branch)
 New-Item -ItemType Directory -Force "$HOME\.gemini\config\plugins" | Out-Null; git clone https://github.com/agy-plugins/APT.git "$HOME\.gemini\config\plugins\apt"
 ```
+
+</details>
 
 | 1️⃣ Enable Plugin | 2️⃣ Pin Coordinator | 3️⃣ Open the Board |
 | :---: | :---: | :---: |
@@ -97,7 +111,7 @@ New-Item -ItemType Directory -Force "$HOME\.gemini\config\plugins" | Out-Null; g
 ### Architecture & Workflow Mechanics
 
 - **Protocol `v20`, Atomic Migration & Dual-Install Guard (`#33`)**: Guarded by `PreInvocation` / `PreToolUse` / `Stop` hooks. `lib/migration.mjs` performs cross-process atomic lossless migration from `project-threads` state to `apt` with staging verification, rollback on corrupt state, and runtime self-healing in `loadRegistry()` / `codex-events.mjs`. `lib/install-guard.mjs` scans `~/.gemini/config/plugins/` to distinguish clean single installs, benign `legacy_dir_inplace`, and conflicting `dual_install` copies without auto-deleting files, while legacy Coordinators receive a one-time `apt_coordinator` notice and dismissible board transition card (`POST /api/migration_notice_dismiss`).
-- **Coordinator Tasks & Grouped Board (`#39`)**: Project-scoped `tsk-NNN` task management (`lib/tasks.mjs` and the 9th MCP tool `manage_tasks`) supports `create`, `update`, `list`, `link_thread` / `unlink_thread`, `complete`, and `archive` backed by native `node:sqlite` WAL atomic transactions (`lib/db.mjs`). Sidecar `API rev 23` (`29` capabilities including `coordinator_tasks` and `coordinator_task_archive_threads`, `coordinator_task_dossier`, `task_dossier_background_refresh`) adds grouped/flat board views, dispatch drawer `taskId` linking, task modals, on-demand loading of archived linked threads, and a dual-button archive modal (**`Archive Task Only`** vs **`Archive Task & Threads (N)`**) backed by fail-closed live `GetConversation` `runState` checks (bounded concurrency, `archive_thread` `forceWorktree: false`) to safely remove clean merged Worktrees while preserving dirty, unmerged, or running ones. The **Task Dossier** drawer (`#49`, SQLite `v2` schema + `.agents/tasks/<localId>.md`) provides a 3-tab view (Overview / Timeline / Docs) with interactive roadmap checkboxes, thread timeline navigation, and safe workspace-bound inline Markdown doc previews. Non-blocking background read-only side-session dossier refresh (`#52`) auto-writes updates with optimistic conflict guards and silent archiving without interrupting the main Coordinator.
+- **Coordinator Tasks & Grouped Board (`#39`)**: Project-scoped `tsk-NNN` task management (`lib/tasks.mjs` and the 9th MCP tool `manage_tasks`) supports `create`, `update`, `list`, `link_thread` / `unlink_thread`, `complete`, and `archive` backed by native `node:sqlite` WAL atomic transactions (`lib/db.mjs`). Sidecar `API rev 26` (`36` capabilities including `coordinator_tasks`, `coordinator_task_archive_threads`, `coordinator_task_dossier`, `task_dossier_background_refresh`, `task_dossier_todo_edit`, `task_dossier_todo_advance`, `task_dossier_todo_reorder`, `thread_context_detail`, `thread_message_quotes`, `thread_attachments`, `thread_worktree_merge_request`) adds grouped/flat board views, dispatch drawer `taskId` linking, task modals, on-demand loading of archived linked threads, and a dual-button archive modal (**`Archive Task Only`** vs **`Archive Task & Threads (N)`**) backed by fail-closed live `GetConversation` `runState` checks (bounded concurrency, `archive_thread` `forceWorktree: false`) to safely remove clean merged Worktrees while preserving dirty, unmerged, or running ones. The **Task Dossier** drawer (`#49`, SQLite `v2` schema + `.agents/tasks/<localId>.md`) provides a 3-tab view (Overview / Timeline / Docs) with interactive roadmap checkboxes, thread timeline navigation, and safe workspace-bound inline Markdown doc previews. Non-blocking background read-only side-session dossier refresh (`#52`) auto-writes updates with optimistic conflict guards and silent archiving without interrupting the main Coordinator. Interactive View D todo editing and single/multi-select `[BOARD_TODO_ADVANCE]` coordination (`#57`) let users toggle, add, edit, and delete roadmap items with optimistic SHA/line-hash conflict recovery and push pending todos directly to the Project Coordinator, while two-layer task dossier auto-update (`#58`) combines zero-token idempotent timeline sync on thread/task milestones with throttled background AI dossier refreshes (atomic single-TX project concurrency lock, anti-recursion, user-edit protection, and Global/Project settings with `lastDossierAutoSync` visibility). View B thread preview parity (`#54`) adds a live context window ring with 9-group breakdown popover & `tok/s`, selection floating quotes (`Ctrl+L` / native `item.textBlock`), dual-engine attachments (`+` menu, paste, drag-drop, Worktree files, safe media preview), a Worktree Merge request button, clickable file-path/line pills, and an Archived External Codex sub-switcher with collapsible top-tasks layout. Building on `#54` for `v2.4.0`, APT also introduces the 6-skin `#goal-companion` Coordinator mood widget with full-card atmosphere, inline atomic quote chips, automatic multi-level collapsible locate from decision badges, 21 unified collapsible components with orthogonal motion preference (`normal` / `soft` / `off`), plus Codex non-fatal `item.error` isolation (`#55`) and Coordinator checkpoint re-injection & repo edit guardrails (`#56`).
 - **Mode-Aware Archiving, Batch Cleanup & Decisions**: Read-only and Review threads can archive autonomously after reporting; Worktree threads remain open until user acceptance and recognize both regular merges and `cherry-pick` commits before removing clean Worktrees under `../.worktrees/<repo>/<thread-slug>`. A coordinator-level **`Archive Ready`** header button re-verifies clean, merged Worktrees on the server and dispatches a structured `[BOARD_ACTION]` batch archive request via `#pt-modal`, while the Archived card adds an **`All / Pending Worktree`** filter pill with live counts (zero LS/Git subprocess overhead for archived threads). Explicit decision cards support `send_coordinator`, `archive_thread`, `dismiss`, and inline `custom_reply` (with idempotent claiming, dismissal audit `dismissReason` / `dismissSource`, and post-resolve `merge_ready` suppression), deduplicated against automatic Worktree hints.
 - **Two-Tier Shared Project Memory & AI Splitting**: Keeps `.agents/rules/project-memory.md` as a concise thin index (`<= 60` lines / `~4KB`) with module details in on-demand `.agents/memory/<topic>.md` files matched by keywords on dispatch. Supports lossless one-click migration of legacy flat memory (preserving a verified `legacy` archive with atomic rollback and a clarified local-only archive modal), a **`Split with AI`** action on `legacy` topic cards (`[LEGACY_TOPIC_SPLIT_REQUEST]`) to decompose into semantic topics and clean up `legacy`, managed merge/archive conventions, and per-repo file locks.
 - **Fail-Closed Isolation, Watchdog & `update_steps` Unlock (`#40`)**: Scopes threads, bindings, decisions, and memory via live `GetConversation` metadata and the Git repository root (`get_thread_detail`, `send_thread_message`, and `archive_thread` require project scope unless passing `scope: "*"`; project-local `thr-NNN` and legacy `#N` lookups are strictly scoped to the project). A per-project non-blocking background watchdog (`lib/watchdog.mjs`) patrols stalled runs, long background `run_command` tasks, and state mismatches with snooze, cooldown, and atomic claim dedup. On `dispatch_thread` and follow-up turns, `SendUserCascadeMessage` attaches `customAgentSpec` (`AGENT_SURFACE_CLI`) alongside concrete `plannerConfig` (with fail-open retry if rejected by LS) to unlock live `update_steps` progress checklists exclusively for Worker threads without polluting Coordinators.
@@ -112,10 +126,13 @@ New-Item -ItemType Directory -Force "$HOME\.gemini\config\plugins" | Out-Null; g
 
 ### Development & Pre-Release Channel (`dev`)
 
-You can switch between **`stable`** and **`dev`** inside Sidecar **Settings → Version & Updates** (for clean Git installs), or use Git directly:
+You can switch between **`stable`** and **`dev`** inside Sidecar **Settings → Version & Updates** (for clean Git installs), or use the CLI / Git directly:
 
 ```bash
-# Clone dev branch directly
+# One-click install of dev channel
+npx @agy-tools/apt --channel dev
+
+# Or clone dev branch directly
 git clone -b dev https://github.com/agy-plugins/APT.git ~/.gemini/config/plugins/apt
 
 # Or switch an existing install to dev
@@ -164,7 +181,7 @@ apt/
 ├── sidecars/threads/
 │   ├── sidecar.json                        # Auxiliary Pane Sidecar manifest (APT)
 │   ├── package.json
-│   ├── main.mjs                            # Local API server (rev 23), compact state, install guard & rebind routes
+│   ├── main.mjs                            # Local API server (rev 26), compact state, install guard & rebind routes
 │   ├── index.html                          # Swarm-styled APT board, conflict/migration banners, settings & preview
 │   ├── theme.css                           # --pt-* scoped design tokens (light & dark themes)
 │   └── app.js                              # Live polling, slash menu, draft model, Codex & migration transition UI

@@ -827,6 +827,7 @@ function attachRealisticBoardLayout(doc, { overviewTopHeightFn = null } = {}) {
     if (el.classList.contains('qrow')) return 60;
     if (el.classList.contains('ext-codex-card')) return 100;
     if (el.classList.contains('wt-card')) return 90;
+    if (el.id === 'archived-subtabs') return el.hidden ? 0 : 38;
     if (el.id === 'archived-card') {
       if (el.hidden) return 0;
       const rows = el.querySelectorAll('#archived-list .qrow').length;
@@ -1036,6 +1037,8 @@ async function bootScrollBoardSandbox({
       `    renderArchivedTasksSection,\n` +
       `    renderDecisionsPanel,\n` +
       `    renderExternalCodexSection,\n` +
+      `    loadExternalCodexSessions,\n` +
+      `    applyExternalCodexArchiveLocalState,\n` +
       `    switchBoardTab,\n` +
       `    openThreadDrawer,\n` +
       `    closeThreadDrawer,\n` +
@@ -1317,7 +1320,7 @@ function makeGroupedBoardSnap({
     serverInfo: {
       startedVersion: '2.1.1',
       diskVersion: '2.1.1',
-      apiRevision: 23,
+      apiRevision: 24,
       capabilities: [
         'compact_state_payload',
         'coordinator_tasks',
@@ -1340,7 +1343,7 @@ test('Static CSS & frontend hygiene: dynamic board regions enforce overflow-anch
   assert.equal(appSrc.includes('\u00B7'), false, 'app.js must not contain U+00B7');
   assert.equal(cssSrc.includes('\u00B7'), false, 'theme.css must not contain U+00B7');
   assert.doesNotMatch(appSrc, /\b(?:window\.)?(?:confirm|alert|prompt)\s*\(/);
-  assert.match(appSrc, /const EXPECTED_SERVER_API_REVISION = 23;/);
+  assert.match(appSrc, /const EXPECTED_SERVER_API_REVISION = 26;/);
   assert.match(cssSrc, /\.o2-time\s*\{\s*color:\s*var\(--pt-dim\);/);
 
   // 1. Scroll container & all dynamic board regions must enforce overflow-anchor: none
@@ -1850,24 +1853,25 @@ test('Precision scroll invariants: 12px above bottom is not pulled down, capture
     await hooks.refreshBoard(false);
     assert.equal(boardBody.scrollTop, savedBeforePoll);
 
-    // [P1-4] .ext-codex-card[data-ext-sid] acts as stable leaf anchor when #o2-overview-top grows above
-    doc.getElementById('btn-ext-codex-toggle').click();
+    // [P1-4] .ext-codex-card[data-ext-sid] acts as stable leaf anchor in Archived -> External Codex subtab when an earlier session is archived
+    hooks.switchBoardTab('archived');
+    doc.getElementById('btn-archived-subtab-ext').click();
     await new Promise((r) => setTimeout(r, 20));
-    const targetExt = doc.querySelector('.ext-codex-card[data-ext-sid="codex-sess-0002"]');
-    assert.ok(targetExt, 'Expected .ext-codex-card[data-ext-sid] after expanding External Codex');
+    const targetExt = doc.querySelector('.ext-codex-card[data-ext-sid="codex-sess-0003"]');
+    assert.ok(targetExt, 'Expected .ext-codex-card[data-ext-sid] after switching to External Codex subtab');
     boardBody.clientHeight = 360;
     const extTopOffsetInBoard = targetExt.getBoundingClientRect().top - boardBody.getBoundingClientRect().top + boardBody.scrollTop;
     boardBody.scrollTop = Math.max(0, extTopOffsetInBoard - 60);
     const extOffsetBefore = targetExt.getBoundingClientRect().top - boardBody.getBoundingClientRect().top;
     assert.ok(extOffsetBefore >= 0 && extOffsetBefore < boardBody.clientHeight);
 
-    // Grow #o2-overview-top above (+92px when workingCount grows from 1 -> 3)
-    curSnap = makeGroupedBoardSnap({ toolTick: 6, workingCount: 3, totalThreads: 6, archivedCount: 4 });
-    await hooks.refreshBoard(false);
+    // Archive codex-sess-0001 above codex-sess-0003 (-100px above): leaf anchor keeps codex-sess-0003 at exact same viewport offset
+    hooks.applyExternalCodexArchiveLocalState(['codex-sess-0001']);
     const extOffsetAfter =
-      doc.querySelector('.ext-codex-card[data-ext-sid="codex-sess-0002"]').getBoundingClientRect().top -
+      doc.querySelector('.ext-codex-card[data-ext-sid="codex-sess-0003"]').getBoundingClientRect().top -
       boardBody.getBoundingClientRect().top;
     assert.equal(extOffsetAfter, extOffsetBefore, '.ext-codex-card[data-ext-sid] must preserve visual offset');
+    doc.getElementById('btn-archived-subtab-threads').click();
 
     // [P1-4] .wt-card[data-wt-card] stamps threadId cleanly & acts as leaf anchor in Library tab
     for (let i = 0; i < 6; i += 1) {
@@ -1982,5 +1986,153 @@ test('View switches enforce symmetric boardScrollTop save/restore across Thread 
     assert.equal(boardBody.scrollTop, 0);
   } finally {
     envNoWs.cleanup();
+  }
+});
+
+test('Issue #63 P0-2 / P1-3: in-place reconciliation preserves svg.row-spinner, .o2-thd.running, and .o2-ti.running DOM identity across polling renders', async () => {
+  let stepTick = 1;
+  let toolName = 'read_file';
+  const buildSnap = () => ({
+    ok: true,
+    scopeKey: '/repo-spinner-keep',
+    projectName: 'SpinnerKeep',
+    currentBranch: 'dev',
+    coordinator: { conversationId: 'conv-spin', title: '[Coordinator] Spin' },
+    threads: [
+      {
+        threadId: 'thr-spin-1',
+        localId: 'thr-001',
+        title: 'Active Worker',
+        bucket: 'working',
+        archived: false,
+        activeTool: toolName,
+        activeToolObj: { category: 'run', target: `${toolName}-${stepTick}` },
+        stepsProgress: { done: stepTick, total: 5 },
+        stepsList: [
+          { title: 'Step one', status: 'done' },
+          { title: `Live step v${stepTick}`, status: 'in_progress' },
+          { title: 'Step three', status: 'pending' },
+        ],
+        updatedAt: new Date(Date.now() - 5000).toISOString(),
+        createdAt: new Date(Date.now() - 60000).toISOString(),
+      },
+    ],
+    decisions: [],
+    tasks: [],
+  });
+
+  let curSnap = buildSnap();
+  const env = await bootScrollBoardSandbox({ getStateSnap: () => curSnap });
+  try {
+    const { doc, hooks } = env;
+    hooks.renderBoard(curSnap);
+
+    const topEl = doc.getElementById('o2-overview-top');
+    const listEl = doc.getElementById('o2-threads-list');
+    const qrow0 = topEl.querySelector('.qrow[data-tid="thr-spin-1"]');
+    const rowSpinner0 = qrow0.querySelector('svg.row-spinner');
+    const thCard0 = listEl.querySelector('.o2-th[data-th-card="thr-spin-1"]');
+    const thDot0 = thCard0.querySelector('.o2-thd.running');
+    const thStepSpin0 = thCard0.querySelector('.o2-ti.running');
+    assert.ok(qrow0 && rowSpinner0 && thCard0 && thDot0 && thStepSpin0);
+
+    // Next poll changes activeTool, stepsProgress (1/5 -> 2/5), and live step title without changing bucket:
+    // Running spinners and status dot must stay === identical DOM nodes (zero CSS rotation reset)
+    stepTick = 2;
+    toolName = 'edit_file';
+    curSnap = buildSnap();
+    hooks.renderBoard(curSnap);
+
+    assert.equal(topEl.querySelector('.qrow[data-tid="thr-spin-1"]'), qrow0);
+    assert.equal(qrow0.querySelector('svg.row-spinner'), rowSpinner0, '.qrow svg.row-spinner must keep DOM identity across tool/step polls');
+    // Plan A unified Title-Header card transitions:
+    // running-only (static header, no chevron/divider) -> both collapsed (no divider, row-spinner preserved)
+    // -> both expanded (divider mounts, row-spinner preserved) -> poll while expanded (row-spinner preserved)
+    // -> collapse (divider unmounts, row-spinner preserved) -> ready-only (#tasks-progress-card preserved)
+    const staticHdr0 = topEl.querySelector('.overview-live-hdr');
+    assert.ok(staticHdr0, 'running-only card must still mount unified top title header');
+    assert.equal(staticHdr0.classList.contains('is-static'), true);
+    assert.equal(staticHdr0.getAttribute('data-action'), null);
+    assert.equal(staticHdr0.getAttribute('aria-expanded'), null);
+    assert.equal(staticHdr0.querySelector('.tasks-chev'), null);
+    assert.equal(topEl.querySelectorAll('.overview-live-card').length, 1);
+    assert.equal(topEl.querySelector('.overview-live-divider'), null, 'running-only unified card omits divider');
+    assert.equal(topEl.querySelector('#tasks-progress-card'), null, 'running-only unified card omits empty ready section');
+    assert.equal(listEl.querySelector('.o2-th[data-th-card="thr-spin-1"]'), thCard0);
+    assert.equal(thCard0.querySelector('.o2-thd.running'), thDot0, '.o2-thd.running dot must keep DOM identity across tool/step polls');
+    assert.equal(thCard0.querySelector('.o2-ti.running'), thStepSpin0, '.o2-ti.running step spinner must keep DOM identity across live step updates');
+    assert.match(thCard0.outerHTML, /Live step v2/);
+
+    const readyThread = {
+      threadId: 'thr-ready-1',
+      localId: 'thr-ready-1',
+      projectSeq: 2,
+      title: 'Ready Worker',
+      bucket: 'idle',
+      archived: false,
+      updatedAt: new Date(Date.now() - 4000).toISOString(),
+      createdAt: new Date(Date.now() - 50000).toISOString(),
+    };
+    const snapBoth = buildSnap();
+    snapBoth.threads = [...snapBoth.threads, readyThread];
+    curSnap = snapBoth;
+    hooks.renderBoard(curSnap);
+    const liveCard = topEl.querySelector('.overview-live-card');
+    const tasksSec0 = topEl.querySelector('#tasks-progress-card');
+    const toggleHdr0 = liveCard.querySelector('.overview-live-hdr[data-action="toggle-tasks"]');
+    assert.ok(liveCard && tasksSec0 && toggleHdr0);
+    assert.equal(toggleHdr0.getAttribute('aria-expanded'), 'false');
+    assert.ok(toggleHdr0.querySelector('.tasks-chev'), 'collapsible header shows chevron once non-running thread exists');
+    assert.equal(liveCard.classList.contains('has-running'), true);
+    assert.equal(liveCard.classList.contains('is-tasks-collapsed'), true);
+    assert.equal(tasksSec0.hidden, true);
+    assert.equal(topEl.querySelectorAll('.overview-live-card').length, 1, 'both sections stay in one unified card');
+    assert.equal(liveCard.querySelector('.overview-live-divider'), null, 'collapsed tasks must not mount divider below running section');
+    assert.equal(topEl.querySelector('.qrow[data-tid="thr-spin-1"]'), qrow0);
+    assert.equal(qrow0.querySelector('svg.row-spinner'), rowSpinner0, 'svg.row-spinner keeps DOM identity when non-running section mounts');
+
+    // Expand non-running section -> divider mounts, #tasks-progress-card reveals, svg.row-spinner stays identical
+    toggleHdr0.click();
+    assert.equal(toggleHdr0.getAttribute('aria-expanded'), 'true');
+    assert.equal(liveCard.classList.contains('is-tasks-expanded'), true);
+    assert.equal(tasksSec0.hidden, false);
+    assert.equal(liveCard.querySelectorAll('.overview-live-divider').length, 1, 'divider appears when both running and expanded tasks exist');
+    assert.equal(qrow0.querySelector('svg.row-spinner'), rowSpinner0, 'svg.row-spinner keeps DOM identity on tasks expand toggle');
+
+    // Polling while expanded preserves svg.row-spinner & subsec:normal
+    const normalSubExpanded = tasksSec0.querySelector('.tasks-body .tasks-subsec');
+    assert.ok(normalSubExpanded);
+    stepTick = 3;
+    toolName = 'run_command';
+    curSnap = { ...buildSnap(), threads: [...buildSnap().threads, readyThread] };
+    hooks.renderBoard(curSnap);
+    assert.equal(topEl.querySelector('.overview-live-card'), liveCard);
+    assert.equal(qrow0.querySelector('svg.row-spinner'), rowSpinner0, 'svg.row-spinner keeps DOM identity across poll while expanded');
+    assert.equal(tasksSec0.querySelector('.tasks-body .tasks-subsec'), normalSubExpanded, 'subsec:normal keeps DOM identity across poll while expanded');
+    assert.equal(liveCard.querySelectorAll('.overview-live-divider').length, 1);
+
+    // Collapse back -> divider unmounts, svg.row-spinner keeps DOM identity
+    liveCard.querySelector('.overview-live-hdr[data-action="toggle-tasks"]').click();
+    assert.equal(liveCard.querySelector('.overview-live-divider'), null);
+    assert.equal(tasksSec0.hidden, true);
+    assert.equal(qrow0.querySelector('svg.row-spinner'), rowSpinner0, 'svg.row-spinner keeps DOM identity on tasks collapse toggle');
+
+    // Running finishes -> ready-only preserves unified card & #tasks-progress-card DOM identity
+    curSnap = { ...snapBoth, threads: [readyThread] };
+    hooks.renderBoard(curSnap);
+    assert.equal(topEl.querySelector('.overview-live-card'), liveCard, 'unified card container preserves DOM identity');
+    assert.equal(topEl.querySelector('#tasks-progress-card'), tasksSec0, '#tasks-progress-card keeps DOM identity when running section finishes');
+    assert.equal(liveCard.querySelector('.running-card'), null);
+    assert.equal(liveCard.querySelector('.overview-live-divider'), null, 'ready-only unified card removes divider');
+    assert.equal(liveCard.classList.contains('has-running'), false);
+    assert.equal(liveCard.classList.contains('is-tasks-collapsed'), true);
+
+    // Expand ready-only card -> single header + body, zero divider
+    liveCard.querySelector('.overview-live-hdr[data-action="toggle-tasks"]').click();
+    assert.equal(liveCard.classList.contains('is-tasks-expanded'), true);
+    assert.equal(tasksSec0.hidden, false);
+    assert.equal(liveCard.querySelector('.overview-live-divider'), null);
+  } finally {
+    env.cleanup();
   }
 });

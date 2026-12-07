@@ -178,7 +178,7 @@ test('B2/B4: PreInvocation throttles lastStepCount writes, catches Round 2+ foll
         title: '[Coordinator] test',
         workspacePath: 'd:/repo-b2b4',
         repoRoot: 'd:/repo-b2b4',
-        directiveVersion: 20,
+        directiveVersion: 22,
         lastStepCount: 10,
       },
     },

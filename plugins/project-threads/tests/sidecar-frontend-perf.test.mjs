@@ -642,8 +642,8 @@ test('Issue #36 Part 2 static hygiene: API rev 23 aligned, content-visibility CS
   assert.equal(cssSrc.includes('\u00B7'), false, 'theme.css must contain zero U+00B7');
   assert.equal(selfRaw.includes('\u00B7'), false, 'test file must contain zero U+00B7');
 
-  // Aligned with backend API rev 23
-  assert.match(appSrc, /const EXPECTED_SERVER_API_REVISION = 23;/);
+  // Aligned with backend API rev 26
+  assert.match(appSrc, /const EXPECTED_SERVER_API_REVISION = 26;/);
 
   // Zero native dialogs in app.js
   assert.doesNotMatch(appSrc, /\b(?:window\.)?(?:confirm|alert|prompt)\s*\(/);
@@ -1153,15 +1153,27 @@ test('Issue #36 End-to-End Frontend VM: 30s timeBucket elimination, closed-drawe
     'Tab round-trip after arch-load-more with unchanged digest must not rebuild #archived-list',
   );
 
-  // 7. Switching back to Threads tab + External Codex split header, pagination (120 -> 40/80/120), debounce & in-flight reuse
+  // 7. Threads tab stays clean (0 external Codex scans), while Archived -> External Codex subtab renders & paginates (120 -> 40/80/120) with debounce & in-flight reuse
   hooks.switchBoardTab('threads');
   await new Promise((r) => setTimeout(r, 15));
+  assert.equal(extSectionEl.hidden, true, 'Threads tab must keep #external-codex-section hidden');
+  assert.equal(
+    fetchCalls.some((u) => u.startsWith('/api/external_codex_sessions')),
+    false,
+    'Threads tab and Archived->Threads subtab must perform ZERO external Codex scans',
+  );
+
+  hooks.switchBoardTab('archived');
+  doc.getElementById('btn-archived-subtab-ext').click();
+  await new Promise((r) => setTimeout(r, 20));
   const hdrEl = extSectionEl.querySelector('.ext-codex-hdr');
-  assert.ok(hdrEl, 'External Codex split header rendered');
-  doc.getElementById('btn-ext-codex-toggle').click();
-  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(hdrEl, 'External Codex split header rendered in Archived -> External Codex subtab');
+  assert.equal(hooks.getState().externalCodexExpanded, true, 'Switching to External Codex subtab auto-expands list');
   assert.equal(extSectionEl.querySelectorAll('.ext-codex-card').length, 40, 'Initial external Codex batch limited to 40');
-  assert.equal(extSectionEl.querySelector('.ext-codex-hdr'), hdrEl, 'Expanding body preserves .ext-codex-hdr DOM element');
+  doc.getElementById('btn-ext-codex-toggle').click();
+  doc.getElementById('btn-ext-codex-toggle').click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(extSectionEl.querySelector('.ext-codex-hdr'), hdrEl, 'Toggling body preserves .ext-codex-hdr DOM element');
 
   // In-flight reuse + 800ms rapid refresh debounce collapse duplicate scans to 1 request
   const extCallsBeforeRapid = fetchCalls.filter((u) => u.startsWith('/api/external_codex_sessions')).length;
@@ -1177,6 +1189,8 @@ test('Issue #36 End-to-End Frontend VM: 30s timeBucket elimination, closed-drawe
     extSectionEl.querySelector('#btn-ext-codex-load-more').click();
   }
   assert.equal(extSectionEl.querySelectorAll('.ext-codex-card').length, 120);
+  doc.getElementById('btn-archived-subtab-threads').click();
+  hooks.switchBoardTab('threads');
 
   // 8. Preview drawer incremental reconciliation on Load earlier + container delegation + in-place .msg-foot-time update
   await hooks.openThreadDrawer('pt-001');
@@ -1765,12 +1779,18 @@ test('Issue #36 supplement: working threads section collapse/expand toggle, loca
     assert.equal(cardsEl.querySelector('#btn-threads-toggle').querySelector('em').textContent, '2', 'Header count updates in-place while collapsed');
     assert.equal(cardsEl.querySelector('#btn-batch-archive-worktrees').disabled, false, 'Batch archive button state updates in-place while collapsed');
 
-    // Top overview (.running-card & #tasks-progress-card) stays live while collapsed
+    // Top overview (.overview-live-card containing top .overview-live-hdr + .running-card + collapsed #tasks-progress-card) stays live while collapsed
+    assert.equal(topElRef.querySelectorAll('.overview-live-card').length, 1, 'Top overview must render single unified .overview-live-card');
+    assert.equal(topElRef.querySelector('.overview-live-divider'), null, 'Collapsed ready section omits divider under running section');
+    const liveCardRef = topElRef.querySelector('.overview-live-card');
+    const liveHdr = liveCardRef.querySelector('.overview-live-hdr');
+    assert.ok(liveHdr, '.overview-live-hdr must render at top of unified card');
+    assert.equal(liveHdr.getAttribute('aria-expanded'), 'false');
     const runningCard = topElRef.querySelector('.running-card');
     assert.ok(runningCard, '.running-card must appear live while working threads section is collapsed');
     assert.equal(runningCard.querySelector('.running-count').textContent, '1');
-    const tasksTitleEn = topElRef.querySelector('#tasks-progress-card').querySelector('.tasks-hdr-title').textContent;
-    assert.match(tasksTitleEn, /1 of 2/, '#tasks-progress-card progress count updates live while collapsed');
+    const tasksTitleEn = liveHdr.querySelector('.tasks-hdr-title').textContent;
+    assert.match(tasksTitleEn, /1 of 2/, 'Top overview header progress count updates live while collapsed');
 
     // Clicking .qrow[data-tid] inside .running-card opens #thread-screen preview cleanly
     const runningRow = runningCard.querySelector('.qrow[data-tid="pt-fold-2"]');
@@ -1790,7 +1810,17 @@ test('Issue #36 supplement: working threads section collapse/expand toggle, loca
     );
     hooks.applyLocale('zh-CN');
     assert.equal(topElRef.querySelector('.running-card').querySelector('.running-title').textContent, '执行中');
-    assert.match(topElRef.querySelector('#tasks-progress-card').querySelector('.tasks-hdr-title').textContent, /1 \/ 2/);
+    assert.match(topElRef.querySelector('.overview-live-hdr').querySelector('.tasks-hdr-title').textContent, /1 \/ 2/);
+
+    // Clicking .overview-live-hdr expands ready section and mounts single divider while preserving .running-card
+    const zhLiveHdr = topElRef.querySelector('.overview-live-hdr');
+    zhLiveHdr.click();
+    assert.equal(zhLiveHdr.getAttribute('aria-expanded'), 'true');
+    assert.ok(topElRef.querySelector('.overview-live-divider'), 'Expanding ready section mounts divider under running section');
+    assert.equal(topElRef.querySelector('.running-card'), runningCard, 'Expanding ready section preserves .running-card');
+    zhLiveHdr.click();
+    assert.equal(zhLiveHdr.getAttribute('aria-expanded'), 'false');
+    assert.equal(topElRef.querySelector('.overview-live-divider'), null, 'Collapsing ready section removes divider');
     assert.equal(cardsEl.querySelector('#btn-threads-toggle').querySelector('.o2-h-text').textContent, '工作线程');
     assert.equal(listElRef._innerHTMLWrites, listWritesWhileCollapsed, 'Locale switch while collapsed still skips #o2-threads-list rebuild');
     activeSnap = makeThreadsSnap(

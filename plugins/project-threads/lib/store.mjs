@@ -14,7 +14,13 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, delimiter, dirname, isAbsolute, join, normalize, resolve } from 'node:path';
+import {
+  lstat as lstatAsync,
+  readdir as readdirAsync,
+  readFile as readFileAsync,
+  realpath as realpathAsync,
+} from 'node:fs/promises';
+import { basename, delimiter, dirname, isAbsolute, join, normalize, posix, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   allocateAndInsertThreadInDb,
@@ -88,10 +94,16 @@ import {
   writeRegistrySnapshotToDb,
 } from './db.mjs';
 import {
+  assertAttachmentsSupportedByEngineAndModel,
   cancelCascadeInvocation,
   createConversation,
   deleteConversation,
+  deriveTextAndQuotesFromSegments,
+  detectAttachmentMagicMime,
   forceStopCascadeTree,
+  formatQuotesAsMarkdown,
+  formatSegmentsAsMarkdown,
+  formatWorkspaceFileAttachmentsBlock,
   getAppDataDir,
   getCachedModelConfigLookup,
   getCascadeModelCatalog,
@@ -101,20 +113,30 @@ import {
   getProjectMetadata,
   getSelectableModels,
   getStateDir,
+  getThreadContextDetail,
   getThreadGeneratorModel,
   isCascadeNotRunningError,
   isConcreteModelEnum,
   isEmptyPromptRejectionError,
   isExplicitEmptyPromptRejectionError,
+  isForbiddenHostStateDirGuardActive,
   isModelRejectionError,
   listConversations,
+  normalizeMessageQuotes,
+  normalizeMessageSegments,
+  normalizeThreadAttachmentMetadata,
   resolveAgentApiExe,
   resolveAgentApiShimTargetFile,
   resolveLsEndpoint,
   resolveModelLabelFromLookup,
   resolveProjectName,
+  sanitizeAttachmentName,
   sendUserCascadeMessage,
+  THREAD_ATTACHMENT_MAX_COUNT,
+  THREAD_MEDIA_MAX_SERVE_BYTES,
   updateConversation,
+  validateMessageSegmentsInput,
+  validateThreadAttachments,
   WORKER_UPDATE_STEPS_AGENT_SPEC,
 } from './ls-client.mjs';
 import { remapLegacyStatePath } from './migration.mjs';
@@ -212,6 +234,7 @@ import {
   createCodexEngineAdapter,
   discoverExternalCodexSessions,
   discoverExternalCodexSessionsAsync,
+  formatCodexModelDisplay,
   formatWorkerDispatchErrorBanner,
   getDefaultCodexAdapter,
   getEngineCapabilities,
@@ -235,28 +258,41 @@ import {
   CODEX_MODEL_SLUG_RE,
   CODEX_SANDBOX_MODE_SET,
   CODEX_SESSION_ID_RE,
+  getCodexHome,
+  readCodexConfigSummary,
+  validateCodexModelSlug,
 } from './engines/codex-client.mjs';
 import {
   extractCodexThreadCompletion,
   getCodexEventsPath,
+  getCodexRunDir,
+  loadCodexEvents,
   peekCodexLiveActivity,
   readCodexTurnStderrTail,
 } from './engines/codex-events.mjs';
+import { loadCodexRolloutUsageBySessionIdAsync } from './engines/codex-external-sessions.mjs';
 import {
+  appendDeterministicDossierTimelineEvent,
   buildStateTasksPayload as buildStateTasksPayloadCore,
   cloneTasksMap,
   computeDossierContentSha256,
   createTaskService,
+  DOSSIER_AUTO_REFRESH_DEFAULTS,
+  DOSSIER_AUTO_REFRESH_LIMITS,
+  DOSSIER_AUTO_REFRESH_MODES,
   extractDossierBlockFromText,
   formatLocalTaskId,
   getTaskDisplayId,
+  hasDossierAutoRefreshOverrides,
   isFilesystemPathKey,
   isSameScopeKey,
   isTaskDossierRefreshThread,
   isUnifiedLocalTaskId,
   linkDispatchedThreadInReg,
   mapWithConcurrency,
+  mergeDossierAutoRefreshPatch,
   nextIsoAfter,
+  normalizeDossierAutoRefreshConfig,
   normalizeKey,
   normalizeScopeKeyForMatch,
   normalizeTaskBriefPath,
@@ -267,6 +303,7 @@ import {
   normalizeTaskSeqsMap,
   parseStrictWorkspaceInput,
   parseUnifiedLocalTaskSeq,
+  resolveEffectiveDossierAutoRefreshConfig,
   resolveSafeWorkspaceFilePath,
   resolveScopedTaskTarget,
   resolveTaskDossierLocation,
@@ -328,13 +365,20 @@ export {
   probeCodexEnvironment,
   resetCodexProbeCache,
   resetExternalCodexSessionsCache,
+  appendDeterministicDossierTimelineEvent,
+  DOSSIER_AUTO_REFRESH_DEFAULTS,
+  DOSSIER_AUTO_REFRESH_LIMITS,
+  DOSSIER_AUTO_REFRESH_MODES,
   formatLocalTaskId,
   getTaskDisplayId,
+  hasDossierAutoRefreshOverrides,
   isSameScopeKey,
   isTaskDossierRefreshThread,
   isUnifiedLocalTaskId,
+  normalizeDossierAutoRefreshConfig,
   normalizeKey,
   parseUnifiedLocalTaskSeq,
+  resolveEffectiveDossierAutoRefreshConfig,
   THREAD_PURPOSE_TASK_DOSSIER_REFRESH,
   uriToPath,
 };
@@ -970,7 +1014,24 @@ function cloneThreadRecordForCache(t) {
     ...(Array.isArray(t.pendingUserMessages)
       ? {
           pendingUserMessages: t.pendingUserMessages.map((p) =>
-            p && typeof p === 'object' ? { ...p } : p,
+            p && typeof p === 'object'
+              ? {
+                  ...p,
+                  ...(Array.isArray(p.quotes)
+                    ? { quotes: p.quotes.map((q) => (q && typeof q === 'object' ? { ...q } : q)) }
+                    : {}),
+                  ...(Array.isArray(p.segments)
+                    ? { segments: p.segments.map((s) => (s && typeof s === 'object' ? { ...s } : s)) }
+                    : {}),
+                  ...(Array.isArray(p.attachments)
+                    ? {
+                        attachments: p.attachments.map((a) =>
+                          a && typeof a === 'object' ? { ...a } : a,
+                        ),
+                      }
+                    : {}),
+                }
+              : p,
           ),
         }
       : {}),
@@ -1629,6 +1690,20 @@ function hasCodexSettingsOverrides(raw) {
   return Object.keys(norm).length > 0;
 }
 
+function resolveCodexLayerMode(cfg, mode) {
+  const mEntry = cfg?.modeModels?.[mode] || null;
+  if (mEntry?.model) {
+    return {
+      model: mEntry.model,
+      reasoningEffort: mEntry.reasoningEffort || '',
+    };
+  }
+  return {
+    model: cfg?.defaultModel || '',
+    reasoningEffort: mEntry?.reasoningEffort || cfg?.defaultReasoningEffort || '',
+  };
+}
+
 function resolveEffectiveCodexSettings(settings, scopeKey = '', workspacePath = '') {
   const globalCfg = normalizeCodexSettingsConfig(settings?.codex, { isProjectOverride: false });
   const projEntry = scopeKey
@@ -1643,23 +1718,10 @@ function resolveEffectiveCodexSettings(settings, scopeKey = '', workspacePath = 
       projectOverride.defaultReasoningEffort,
   );
   const hasRuntimeOverride = Boolean(projectOverride.worktreeSandboxMode || typeof projectOverride.fast === 'boolean');
-  const resolveLayerMode = (cfg, mode) => {
-    const mEntry = cfg?.modeModels?.[mode] || null;
-    if (mEntry?.model) {
-      return {
-        model: mEntry.model,
-        reasoningEffort: mEntry.reasoningEffort || '',
-      };
-    }
-    return {
-      model: cfg?.defaultModel || '',
-      reasoningEffort: mEntry?.reasoningEffort || cfg?.defaultReasoningEffort || '',
-    };
-  };
   const effectiveModeModels = {};
   for (const mode of ['worktree', 'readonly', 'review']) {
-    const gResolved = resolveLayerMode(globalCfg, mode);
-    const pResolved = resolveLayerMode(projectOverride, mode);
+    const gResolved = resolveCodexLayerMode(globalCfg, mode);
+    const pResolved = resolveCodexLayerMode(projectOverride, mode);
     effectiveModeModels[mode] = pResolved.model
       ? {
           model: pResolved.model,
@@ -1700,6 +1762,7 @@ function upsertProjectSettingsEntry(
   rev = '',
   watchdogRaw = null,
   codexRaw = null,
+  dossierAutoRefreshRaw = null,
 ) {
   const wd =
     watchdogRaw && typeof watchdogRaw === 'object'
@@ -1711,13 +1774,19 @@ function upsertProjectSettingsEntry(
       ? normalizeCodexSettingsConfig(codexRaw, { isProjectOverride: true })
       : {};
   const hasCx = hasCodexSettingsOverrides(cx);
-  if (wt || ro || rev || hasWd || hasCx) {
+  const dar =
+    dossierAutoRefreshRaw && typeof dossierAutoRefreshRaw === 'object'
+      ? normalizeDossierAutoRefreshConfig(dossierAutoRefreshRaw, { isProjectOverride: true })
+      : {};
+  const hasDar = hasDossierAutoRefreshOverrides(dar);
+  if (wt || ro || rev || hasWd || hasCx || hasDar) {
     projectsMap[key] = {
       worktreeModel: wt,
       readOnlyModel: ro,
       reviewModel: rev,
       ...(hasWd ? { watchdog: wd } : {}),
       ...(hasCx ? { codex: cx } : {}),
+      ...(hasDar ? { dossierAutoRefresh: dar } : {}),
     };
   } else {
     deleteProjectSettingsEntry(projectsMap, key);
@@ -1740,6 +1809,7 @@ function emptySettings() {
     },
     watchdog: normalizeWatchdogConfig({}, { isProjectOverride: false }),
     codex: normalizeCodexSettingsConfig({}, { isProjectOverride: false }),
+    dossierAutoRefresh: normalizeDossierAutoRefreshConfig({}, { isProjectOverride: false }),
     projects: {},
   };
 }
@@ -1755,6 +1825,9 @@ function normalizeSettingsDoc(parsed) {
   };
   base.watchdog = normalizeWatchdogConfig(parsed.watchdog, { isProjectOverride: false });
   base.codex = normalizeCodexSettingsConfig(parsed.codex, { isProjectOverride: false });
+  base.dossierAutoRefresh = normalizeDossierAutoRefreshConfig(parsed.dossierAutoRefresh, {
+    isProjectOverride: false,
+  });
   const rawProjects = parsed.projects && typeof parsed.projects === 'object' ? parsed.projects : {};
   for (const [k, entry] of Object.entries(rawProjects)) {
     const key = String(k || '').trim();
@@ -1770,13 +1843,18 @@ function normalizeSettingsDoc(parsed) {
       ? normalizeCodexSettingsConfig(entry.codex, { isProjectOverride: true })
       : {};
     const hasCx = hasCodexSettingsOverrides(cx);
-    if (wt || ro || rev || hasWd || hasCx) {
+    const dar = entry.dossierAutoRefresh
+      ? normalizeDossierAutoRefreshConfig(entry.dossierAutoRefresh, { isProjectOverride: true })
+      : {};
+    const hasDar = hasDossierAutoRefreshOverrides(dar);
+    if (wt || ro || rev || hasWd || hasCx || hasDar) {
       base.projects[key] = {
         worktreeModel: wt,
         readOnlyModel: ro,
         reviewModel: rev,
         ...(hasWd ? { watchdog: wd } : {}),
         ...(hasCx ? { codex: cx } : {}),
+        ...(hasDar ? { dossierAutoRefresh: dar } : {}),
       };
     }
   }
@@ -1788,6 +1866,112 @@ function normalizeSettingsDoc(parsed) {
   if (updateChannel) base.updateChannel = updateChannel;
   if (parsed.updatedAt) base.updatedAt = String(parsed.updatedAt);
   return base;
+}
+
+function readRawSettingsDoc() {
+  const file = SETTINGS_FILE();
+  if (!existsSync(file)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function buildDiskSettingsDoc(next, rawCurrent, input) {
+  const disk = {
+    ...next,
+    defaults: { ...(next.defaults || {}) },
+    codex: { ...(next.codex || {}) },
+  };
+  if (disk.codex.defaultEngines) {
+    disk.codex.defaultEngines = { ...disk.codex.defaultEngines };
+  }
+  const isFullReplace =
+    input.version !== undefined &&
+    input.defaults &&
+    typeof input.defaults === 'object' &&
+    input.projects &&
+    typeof input.projects === 'object';
+  if (isFullReplace) {
+    for (const k of ['worktreeModel', 'readOnlyModel', 'reviewModel']) {
+      if (!(k in input.defaults)) delete disk.defaults[k];
+    }
+    const inEngines =
+      input.codex && typeof input.codex === 'object' && input.codex.defaultEngines
+        ? input.codex.defaultEngines
+        : null;
+    if (!inEngines) {
+      delete disk.codex.defaultEngines;
+    } else {
+      for (const ek of ['worktree', 'readonly', 'review']) {
+        if (!(ek in inEngines) || !normalizeCodexEngineVal(inEngines[ek], true)) {
+          delete disk.codex.defaultEngines[ek];
+        }
+      }
+      if (Object.keys(disk.codex.defaultEngines).length === 0) {
+        delete disk.codex.defaultEngines;
+      }
+    }
+    return disk;
+  }
+
+  const isGlobalOrUnscoped = input.scope !== 'project';
+  const isReset = parseBoolLike(input.reset, false);
+  const section = String(input.section || '').trim().toLowerCase();
+  const resetDefaults =
+    isGlobalOrUnscoped && isReset && (!section || section === 'models' || section === 'all');
+  const resetEngines =
+    isGlobalOrUnscoped &&
+    isReset &&
+    (section === 'models' || section === 'codex' || section === 'all');
+
+  const prevRawDefaults =
+    rawCurrent?.defaults && typeof rawCurrent.defaults === 'object' ? rawCurrent.defaults : {};
+  for (const k of ['worktreeModel', 'readOnlyModel', 'reviewModel']) {
+    const explicitInScope =
+      (input.scope === 'global' && k in input) ||
+      (!input.scope &&
+        (k in input || (input.defaults && typeof input.defaults === 'object' && k in input.defaults)));
+    if (explicitInScope && (!isReset || !input.scope)) {
+      continue;
+    }
+    if (!resetDefaults && Object.prototype.hasOwnProperty.call(prevRawDefaults, k)) {
+      continue;
+    }
+    delete disk.defaults[k];
+  }
+
+  const prevRawEngines =
+    rawCurrent?.codex?.defaultEngines && typeof rawCurrent.codex.defaultEngines === 'object'
+      ? rawCurrent.codex.defaultEngines
+      : {};
+  const inputEngines =
+    isGlobalOrUnscoped &&
+    input.codex &&
+    typeof input.codex === 'object' &&
+    input.codex.defaultEngines &&
+    typeof input.codex.defaultEngines === 'object'
+      ? input.codex.defaultEngines
+      : null;
+  if (!disk.codex.defaultEngines) disk.codex.defaultEngines = {};
+  for (const ek of ['worktree', 'readonly', 'review']) {
+    const hasInputKey = Boolean(inputEngines && ek in inputEngines && (!isReset || !input.scope));
+    if (hasInputKey) {
+      const normIn = normalizeCodexEngineVal(inputEngines[ek], true);
+      if (!normIn) delete disk.codex.defaultEngines[ek];
+      continue;
+    }
+    if (!resetEngines && normalizeCodexEngineVal(prevRawEngines[ek], true)) {
+      continue;
+    }
+    delete disk.codex.defaultEngines[ek];
+  }
+  if (Object.keys(disk.codex.defaultEngines).length === 0) {
+    delete disk.codex.defaultEngines;
+  }
+  return disk;
 }
 
 export function loadSettings() {
@@ -1802,7 +1986,8 @@ export function loadSettings() {
 }
 
 export function saveSettings(patchOrFull = {}) {
-  const current = loadSettings();
+  const rawCurrent = readRawSettingsDoc();
+  const current = rawCurrent ? normalizeSettingsDoc(rawCurrent) : emptySettings();
   const input = patchOrFull && typeof patchOrFull === 'object' ? patchOrFull : {};
   let next;
 
@@ -1818,16 +2003,19 @@ export function saveSettings(patchOrFull = {}) {
           next.codex = normalizeCodexSettingsConfig({}, { isProjectOverride: false });
         } else if (section === 'codex_runtime') {
           next.codex = stripCodexRuntimeOverrides(next.codex, { isProjectOverride: false });
+        } else if (section === 'dossier_auto_refresh') {
+          next.dossierAutoRefresh = normalizeDossierAutoRefreshConfig({}, { isProjectOverride: false });
         } else if (section === 'all') {
           next.defaults = { worktreeModel: 'inherit', readOnlyModel: 'inherit', reviewModel: 'inherit' };
           next.watchdog = normalizeWatchdogConfig({}, { isProjectOverride: false });
           next.codex = normalizeCodexSettingsConfig({}, { isProjectOverride: false });
+          next.dossierAutoRefresh = normalizeDossierAutoRefreshConfig({}, { isProjectOverride: false });
         } else if (section === 'models') {
-          // Reset top unified card: defaults + per-mode Codex engines/models while preserving runtime binary/sandbox & watchdog
+          // Reset top unified card: defaults + per-mode Codex engines/models while preserving runtime binary/sandbox & watchdog & dossierAutoRefresh
           next.defaults = { worktreeModel: 'inherit', readOnlyModel: 'inherit', reviewModel: 'inherit' };
           next.codex = stripCodexModeOverrides(next.codex, { isProjectOverride: false });
         } else {
-          // Default (''): reset ONLY model defaults so legacy callers never wipe watchdog/codex config
+          // Default (''): reset ONLY model defaults so legacy callers never wipe watchdog/codex/dossierAutoRefresh config
           next.defaults = { worktreeModel: 'inherit', readOnlyModel: 'inherit', reviewModel: 'inherit' };
         }
       } else {
@@ -1851,6 +2039,17 @@ export function saveSettings(patchOrFull = {}) {
             isProjectOverride: false,
           });
         }
+        if (
+          'dossierAutoRefresh' in input &&
+          (input.dossierAutoRefresh === null ||
+            (input.dossierAutoRefresh && typeof input.dossierAutoRefresh === 'object'))
+        ) {
+          next.dossierAutoRefresh = mergeDossierAutoRefreshPatch(
+            next.dossierAutoRefresh,
+            input.dossierAutoRefresh,
+            { isProjectOverride: false },
+          );
+        }
       }
     } else {
       const wk = String(input.workspaceKey || '').trim();
@@ -1873,6 +2072,7 @@ export function saveSettings(patchOrFull = {}) {
             existingProj.reviewModel || '',
             null,
             existingProj.codex || null,
+            existingProj.dossierAutoRefresh || null,
           );
         } else if (section === 'codex') {
           upsertProjectSettingsEntry(
@@ -1883,6 +2083,7 @@ export function saveSettings(patchOrFull = {}) {
             existingProj.reviewModel || '',
             existingProj.watchdog || null,
             null,
+            existingProj.dossierAutoRefresh || null,
           );
         } else if (section === 'codex_runtime') {
           upsertProjectSettingsEntry(
@@ -1893,11 +2094,23 @@ export function saveSettings(patchOrFull = {}) {
             existingProj.reviewModel || '',
             existingProj.watchdog || null,
             stripCodexRuntimeOverrides(existingProj.codex, { isProjectOverride: true }),
+            existingProj.dossierAutoRefresh || null,
+          );
+        } else if (section === 'dossier_auto_refresh') {
+          upsertProjectSettingsEntry(
+            next.projects,
+            wk,
+            existingProj.worktreeModel || '',
+            existingProj.readOnlyModel || '',
+            existingProj.reviewModel || '',
+            existingProj.watchdog || null,
+            existingProj.codex || null,
+            null,
           );
         } else if (section === 'all') {
           deleteProjectSettingsEntry(next.projects, wk);
         } else if (section === 'models') {
-          // Clear model overrides AND per-mode Codex overrides while preserving project watchdog and codex runtime overrides
+          // Clear model overrides AND per-mode Codex overrides while preserving project watchdog, codex runtime, and dossierAutoRefresh overrides
           upsertProjectSettingsEntry(
             next.projects,
             wk,
@@ -1906,9 +2119,10 @@ export function saveSettings(patchOrFull = {}) {
             '',
             existingProj.watchdog || null,
             stripCodexModeOverrides(existingProj.codex, { isProjectOverride: true }),
+            existingProj.dossierAutoRefresh || null,
           );
         } else {
-          // Default (''): clear ONLY model overrides while preserving any project watchdog/codex override
+          // Default (''): clear ONLY model overrides while preserving any project watchdog/codex/dossierAutoRefresh override
           upsertProjectSettingsEntry(
             next.projects,
             wk,
@@ -1917,6 +2131,7 @@ export function saveSettings(patchOrFull = {}) {
             '',
             existingProj.watchdog || null,
             existingProj.codex || null,
+            existingProj.dossierAutoRefresh || null,
           );
         }
       } else {
@@ -1945,7 +2160,13 @@ export function saveSettings(patchOrFull = {}) {
           'codex' in input
             ? mergeCodexSettingsPatch(existingProj.codex, input.codex, { isProjectOverride: true })
             : existingProj.codex || null;
-        upsertProjectSettingsEntry(next.projects, wk, wt, ro, rev, wd, cx);
+        const dar =
+          'dossierAutoRefresh' in input
+            ? mergeDossierAutoRefreshPatch(existingProj.dossierAutoRefresh, input.dossierAutoRefresh, {
+                isProjectOverride: true,
+              })
+            : existingProj.dossierAutoRefresh || null;
+        upsertProjectSettingsEntry(next.projects, wk, wt, ro, rev, wd, cx, dar);
       }
     }
   } else if (
@@ -1973,6 +2194,7 @@ export function saveSettings(patchOrFull = {}) {
             proj?.reviewModel || '',
             proj?.watchdog || null,
             null,
+            proj?.dossierAutoRefresh || null,
           );
         }
       } else if (section === 'codex_runtime') {
@@ -1986,12 +2208,28 @@ export function saveSettings(patchOrFull = {}) {
             proj?.reviewModel || '',
             proj?.watchdog || null,
             stripCodexRuntimeOverrides(proj?.codex, { isProjectOverride: true }),
+            proj?.dossierAutoRefresh || null,
+          );
+        }
+      } else if (section === 'dossier_auto_refresh') {
+        next.dossierAutoRefresh = normalizeDossierAutoRefreshConfig({}, { isProjectOverride: false });
+        for (const [k, proj] of Object.entries({ ...next.projects })) {
+          upsertProjectSettingsEntry(
+            next.projects,
+            k,
+            proj?.worktreeModel || '',
+            proj?.readOnlyModel || '',
+            proj?.reviewModel || '',
+            proj?.watchdog || null,
+            proj?.codex || null,
+            null,
           );
         }
       } else if (section === 'all') {
         next.defaults = { worktreeModel: 'inherit', readOnlyModel: 'inherit', reviewModel: 'inherit' };
         next.watchdog = normalizeWatchdogConfig({}, { isProjectOverride: false });
         next.codex = normalizeCodexSettingsConfig({}, { isProjectOverride: false });
+        next.dossierAutoRefresh = normalizeDossierAutoRefreshConfig({}, { isProjectOverride: false });
         next.projects = {};
       } else if (section === 'models') {
         next.defaults = { worktreeModel: 'inherit', readOnlyModel: 'inherit', reviewModel: 'inherit' };
@@ -2005,15 +2243,17 @@ export function saveSettings(patchOrFull = {}) {
             '',
             proj?.watchdog || null,
             stripCodexModeOverrides(proj?.codex, { isProjectOverride: true }),
+            proj?.dossierAutoRefresh || null,
           );
         }
       } else {
-        // Default (''): reset model defaults and project model overrides while preserving watchdog/codex config
+        // Default (''): reset model defaults and project model overrides while preserving watchdog/codex/dossierAutoRefresh config
         next.defaults = { worktreeModel: 'inherit', readOnlyModel: 'inherit', reviewModel: 'inherit' };
         for (const [k, proj] of Object.entries({ ...next.projects })) {
           if (
             (proj?.watchdog && hasWatchdogOverrides(proj.watchdog)) ||
-            (proj?.codex && hasCodexSettingsOverrides(proj.codex))
+            (proj?.codex && hasCodexSettingsOverrides(proj.codex)) ||
+            (proj?.dossierAutoRefresh && hasDossierAutoRefreshOverrides(proj.dossierAutoRefresh))
           ) {
             upsertProjectSettingsEntry(
               next.projects,
@@ -2023,6 +2263,7 @@ export function saveSettings(patchOrFull = {}) {
               '',
               proj.watchdog || null,
               proj.codex || null,
+              proj.dossierAutoRefresh || null,
             );
           } else {
             deleteProjectSettingsEntry(next.projects, k);
@@ -2051,6 +2292,18 @@ export function saveSettings(patchOrFull = {}) {
       next.codex = mergeCodexSettingsPatch(next.codex, input.codex, {
         isProjectOverride: false,
       });
+    }
+    if (
+      'dossierAutoRefresh' in input &&
+      !input.scope &&
+      (input.dossierAutoRefresh === null ||
+        (input.dossierAutoRefresh && typeof input.dossierAutoRefresh === 'object'))
+    ) {
+      next.dossierAutoRefresh = mergeDossierAutoRefreshPatch(
+        next.dossierAutoRefresh,
+        input.dossierAutoRefresh,
+        { isProjectOverride: false },
+      );
     }
     if ('worktreeModel' in input && !input.scope) {
       next.defaults.worktreeModel = normalizeStoredModelValue(input.worktreeModel, 'inherit');
@@ -2102,7 +2355,15 @@ export function saveSettings(patchOrFull = {}) {
                 isProjectOverride: true,
               })
             : existingProj.codex || null;
-        upsertProjectSettingsEntry(next.projects, key, wt, ro, rev, wd, cx);
+        const dar =
+          'dossierAutoRefresh' in projPatch
+            ? mergeDossierAutoRefreshPatch(
+                existingProj.dossierAutoRefresh,
+                projPatch.dossierAutoRefresh,
+                { isProjectOverride: true },
+              )
+            : existingProj.dossierAutoRefresh || null;
+        upsertProjectSettingsEntry(next.projects, key, wt, ro, rev, wd, cx, dar);
       }
     }
   }
@@ -2122,7 +2383,8 @@ export function saveSettings(patchOrFull = {}) {
   }
 
   next.updatedAt = new Date().toISOString();
-  writeJsonFileAtomic(SETTINGS_FILE(), next);
+  const diskNext = buildDiskSettingsDoc(next, rawCurrent, input);
+  writeJsonFileAtomic(SETTINGS_FILE(), diskNext);
   return next;
 }
 
@@ -2544,6 +2806,7 @@ export function resetStorePerfCaches() {
   repoInfoCache.clear();
   threadModelCache.clear();
   convMetaCache.clear();
+  resetCoordinatorLiveCache();
   lastClaimsPruneAtByDir.clear();
   archivedDigestCache.clear();
   baseBranchRefCache.clear();
@@ -3547,6 +3810,11 @@ export function buildFallbackEffectiveSettings(
   const effRev = projReviewRaw ? projRev : globalRev;
   const effectiveWatchdog = resolveEffectiveWatchdogConfig(settings, cleanScopeKey, workspacePath);
   const effectiveCodex = resolveEffectiveCodexSettings(settings, cleanScopeKey, workspacePath);
+  const effectiveDossierAutoRefresh = resolveEffectiveDossierAutoRefreshConfig(
+    settings,
+    cleanScopeKey,
+    workspacePath,
+  );
 
   return {
     scopeKey: cleanScopeKey,
@@ -3556,8 +3824,10 @@ export function buildFallbackEffectiveSettings(
     hasProjectOverride: Boolean(projWorktreeRaw || projReadOnlyRaw || projReviewRaw),
     hasWatchdogProjectOverride: effectiveWatchdog.hasProjectOverride,
     hasCodexProjectOverride: effectiveCodex.hasProjectOverride,
+    hasDossierAutoRefreshProjectOverride: effectiveDossierAutoRefresh.hasProjectOverride,
     watchdog: effectiveWatchdog,
     codex: effectiveCodex,
+    dossierAutoRefresh: effectiveDossierAutoRefresh,
     coordinatorId: coord?.conversationId || '',
     coordinatorModel: coordCtx ? coordCtx.model : '',
     coordinatorModelDisplayName: coordCtx ? coordCtx.displayName : '',
@@ -3587,6 +3857,11 @@ export function buildFallbackEffectiveSettings(
       reviewModelLabel: projRev.label || '',
     },
   };
+}
+
+export function getEffectiveDossierAutoRefreshSettings(scopeKey = '', workspacePath = '') {
+  const settings = loadSettings();
+  return resolveEffectiveDossierAutoRefreshConfig(settings, scopeKey, workspacePath);
 }
 
 export async function getEffectiveSettings({
@@ -3741,6 +4016,11 @@ export async function getEffectiveSettings({
   const effRev = projReviewRaw ? projRev : globalRev;
   const effectiveWatchdog = resolveEffectiveWatchdogConfig(settings, scopeKey, workspacePath || scopeBaseDir);
   const effectiveCodex = resolveEffectiveCodexSettings(settings, scopeKey, workspacePath || scopeBaseDir);
+  const effectiveDossierAutoRefresh = resolveEffectiveDossierAutoRefreshConfig(
+    settings,
+    scopeKey,
+    workspacePath || scopeBaseDir,
+  );
 
   return {
     scopeKey,
@@ -3750,8 +4030,10 @@ export async function getEffectiveSettings({
     hasProjectOverride: Boolean(projWorktreeRaw || projReadOnlyRaw || projReviewRaw),
     hasWatchdogProjectOverride: effectiveWatchdog.hasProjectOverride,
     hasCodexProjectOverride: effectiveCodex.hasProjectOverride,
+    hasDossierAutoRefreshProjectOverride: effectiveDossierAutoRefresh.hasProjectOverride,
     watchdog: effectiveWatchdog,
     codex: effectiveCodex,
+    dossierAutoRefresh: effectiveDossierAutoRefresh,
     coordinatorId: coordResolved.coordinatorId || '',
     coordinatorModel,
     coordinatorModelDisplayName,
@@ -3934,6 +4216,19 @@ export async function saveSettingsWithFastResponse(
         patch.codex = parsedCx;
       }
     }
+    if ('dossierAutoRefresh' in data) {
+      let parsedDar = data.dossierAutoRefresh;
+      if (typeof parsedDar === 'string') {
+        try {
+          parsedDar = JSON.parse(parsedDar);
+        } catch {
+          parsedDar = null;
+        }
+      }
+      if (parsedDar === null || (parsedDar && typeof parsedDar === 'object')) {
+        patch.dossierAutoRefresh = parsedDar;
+      }
+    }
   }
 
   const settings = saveSettings(patch);
@@ -4021,7 +4316,20 @@ function isSameUsage(a, b) {
     a.compactLimit === b.compactLimit &&
     a.compactPercent === b.compactPercent &&
     a.compactCount === b.compactCount &&
-    a.source === b.source
+    a.source === b.source &&
+    (a.estimatedTokensUsed ?? 0) === (b.estimatedTokensUsed ?? 0) &&
+    (a.lastInputTokens ?? 0) === (b.lastInputTokens ?? 0) &&
+    (a.lastCacheReadTokens ?? 0) === (b.lastCacheReadTokens ?? 0) &&
+    (a.lastOutputTokens ?? 0) === (b.lastOutputTokens ?? 0) &&
+    (a.thinkingOutputTokens ?? 0) === (b.thinkingOutputTokens ?? 0) &&
+    (a.responseOutputTokens ?? 0) === (b.responseOutputTokens ?? 0) &&
+    (a.totalThinkingOutputTokens ?? 0) === (b.totalThinkingOutputTokens ?? 0) &&
+    (a.latestTokPerSec ?? 0) === (b.latestTokPerSec ?? 0) &&
+    (a.windowTokPerSec ?? 0) === (b.windowTokPerSec ?? 0) &&
+    (a.avgTokPerSec ?? 0) === (b.avgTokPerSec ?? 0) &&
+    (a.latestTtftMs ?? 0) === (b.latestTtftMs ?? 0) &&
+    (a.latestStreamingMs ?? 0) === (b.latestStreamingMs ?? 0) &&
+    (a.speedSampleCount ?? 0) === (b.speedSampleCount ?? 0)
   );
 }
 
@@ -4748,6 +5056,316 @@ export async function getConversationMetaCached(
   } catch (err) {
     return buildEmptyConversationMeta(isConversationNotFoundError(err));
   }
+}
+
+const COORDINATOR_LIVE_TTL_MS = 1200;
+const COORDINATOR_LIVE_STALE_MAX_MS = 15_000;
+const COORDINATOR_LIVE_TIMEOUT_MS = 450;
+const COORDINATOR_LIVE_CACHE_MAX = 64;
+const COORDINATOR_LIVE_TOOL_LABEL_MAX = 120;
+const COORDINATOR_LIVE_TIMEOUT_SENTINEL = Symbol('coordinator_live_timeout');
+const coordinatorLiveCache = new Map(); // `${appDataDir}\x00${coordId}` -> { checkedAt, state }
+const coordinatorLiveInFlight = new Map(); // `${appDataDir}\x00${coordId}` -> { promise, epoch }
+let coordinatorLiveCacheEpoch = 0;
+
+function resolveCoordinatorLiveStaleMaxMs(opts) {
+  const raw = opts?.staleMaxAgeMs;
+  if (raw === undefined || raw === null || raw === '') {
+    return COORDINATOR_LIVE_STALE_MAX_MS;
+  }
+  const num = Number(raw);
+  return Number.isFinite(num) && num >= 0 ? num : COORDINATOR_LIVE_STALE_MAX_MS;
+}
+
+function resolveCoordinatorLiveNowMs(opts) {
+  const raw = opts?.nowMs;
+  if (raw !== undefined && raw !== null && raw !== '' && Number.isFinite(Number(raw))) {
+    return { hasExplicitNow: true, nowMs: Number(raw) };
+  }
+  return { hasExplicitNow: false, nowMs: Date.now() };
+}
+
+const COORDINATOR_TOOL_VERB_MAP = {
+  en: {
+    read: 'Reading',
+    edit: 'Editing',
+    cmd: 'Running',
+    search: 'Searching',
+    mcp: 'Calling',
+    focus: '',
+    other: 'Using',
+  },
+  'zh-CN': {
+    read: '读取',
+    edit: '修改',
+    cmd: '执行',
+    search: '搜索',
+    mcp: '调用',
+    focus: '',
+    other: '运行',
+  },
+  'zh-TW': {
+    read: '讀取',
+    edit: '修改',
+    cmd: '執行',
+    search: '搜尋',
+    mcp: '呼叫',
+    focus: '',
+    other: '執行',
+  },
+};
+
+function buildCoordinatorLiveCacheKey(coordId) {
+  return `${getAppDataDir()}\x00${coordId}`;
+}
+
+function cloneCoordinatorLiveState(state) {
+  return state && typeof state === 'object' ? { ...state } : null;
+}
+
+function truncateCoordinatorToolLabel(text, maxLen = COORDINATOR_LIVE_TOOL_LABEL_MAX) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+function formatCoordinatorToolLabel(activeTool, activeToolObj) {
+  const cleanActiveTool = String(activeTool || '').replace(/\s+/g, ' ').trim();
+  const cleanTarget = String(activeToolObj?.target || cleanActiveTool || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleanTarget) return '';
+
+  const cat = String(activeToolObj?.category || '').trim();
+  const locRaw = resolveAppLocale();
+  const loc = locRaw === 'zh-CN' || locRaw === 'zh-TW' ? locRaw : 'en';
+  const verbs = COORDINATOR_TOOL_VERB_MAP[loc] || COORDINATOR_TOOL_VERB_MAP.en;
+  const verb = cat && Object.prototype.hasOwnProperty.call(verbs, cat) ? verbs[cat] : '';
+
+  let label = cleanTarget;
+  if (verb) {
+    const lowerTarget = cleanTarget.toLowerCase();
+    const lowerVerb = verb.toLowerCase();
+    if (!lowerTarget.startsWith(`${lowerVerb} `) && lowerTarget !== lowerVerb) {
+      label = `${verb} ${cleanTarget}`;
+    }
+  }
+  return truncateCoordinatorToolLabel(label, COORDINATOR_LIVE_TOOL_LABEL_MAX);
+}
+
+/**
+ * Synchronously reads the cached coordinator live state when still within the
+ * bounded staleness window (`COORDINATOR_LIVE_STALE_MAX_MS` = 15s); purges and
+ * returns `null` when expired or clock-rolled-back.
+ */
+export function getCachedCoordinatorLiveState(coordId, opts = {}) {
+  const cleanCoordId = String(coordId || '').trim();
+  if (!cleanCoordId) return null;
+  const options = opts && typeof opts === 'object' ? opts : {};
+  const effectiveStaleMaxMs = resolveCoordinatorLiveStaleMaxMs(options);
+  const { nowMs } = resolveCoordinatorLiveNowMs(options);
+  const cacheKey = buildCoordinatorLiveCacheKey(cleanCoordId);
+  const cached = coordinatorLiveCache.get(cacheKey);
+  if (!cached?.state) return null;
+  if (nowMs < cached.checkedAt || nowMs - cached.checkedAt > effectiveStaleMaxMs) {
+    coordinatorLiveCache.delete(cacheKey);
+    return null;
+  }
+  storeLruGet(coordinatorLiveCache, cacheKey);
+  return cloneCoordinatorLiveState(cached.state);
+}
+
+/**
+ * Clears in-memory coordinator live probe cache and detaches any pending in-flight coalescing.
+ */
+export function resetCoordinatorLiveCache() {
+  coordinatorLiveCache.clear();
+  coordinatorLiveInFlight.clear();
+  coordinatorLiveCacheEpoch += 1;
+}
+
+/**
+ * Lightweight, read-only coordinator live activity probe combining a soft-timed LS
+ * `GetConversation` check with incremental `peekLiveActivity()` transcript parsing.
+ * Never throws or writes SQLite; returns cached fallback within `staleMaxAgeMs`
+ * or `null` on timeout/failure.
+ */
+export async function probeCoordinatorLiveState(coordId, opts = {}) {
+  const cleanCoordId = String(coordId || '').trim();
+  if (!cleanCoordId) {
+    return null;
+  }
+
+  const options = opts && typeof opts === 'object' ? opts : {};
+  const forceRefresh = Boolean(options.forceRefresh);
+  const effectiveTtlMs =
+    options.ttlMs !== undefined &&
+    options.ttlMs !== null &&
+    options.ttlMs !== '' &&
+    Number.isFinite(Number(options.ttlMs)) &&
+    Number(options.ttlMs) >= 0
+      ? Number(options.ttlMs)
+      : COORDINATOR_LIVE_TTL_MS;
+  const effectiveStaleMaxMs = resolveCoordinatorLiveStaleMaxMs(options);
+  const effectiveTimeoutMs =
+    options.timeoutMs !== undefined &&
+    options.timeoutMs !== null &&
+    options.timeoutMs !== '' &&
+    Number.isFinite(Number(options.timeoutMs)) &&
+    Number(options.timeoutMs) > 0
+      ? Number(options.timeoutMs)
+      : COORDINATOR_LIVE_TIMEOUT_MS;
+  const { hasExplicitNow, nowMs } = resolveCoordinatorLiveNowMs(options);
+  const getConversationFn =
+    typeof options.getConversation === 'function' ? options.getConversation : getConversation;
+  const peekLiveActivityFn =
+    typeof options.peekLiveActivity === 'function' ? options.peekLiveActivity : peekLiveActivity;
+
+  const cacheKey = buildCoordinatorLiveCacheKey(cleanCoordId);
+  const cached = coordinatorLiveCache.get(cacheKey);
+  if (
+    !forceRefresh &&
+    cached?.state &&
+    nowMs >= cached.checkedAt &&
+    nowMs - cached.checkedAt < effectiveTtlMs
+  ) {
+    storeLruGet(coordinatorLiveCache, cacheKey);
+    return cloneCoordinatorLiveState(cached.state);
+  }
+
+  if (!forceRefresh) {
+    const existingFlight = coordinatorLiveInFlight.get(cacheKey);
+    if (existingFlight && existingFlight.epoch === coordinatorLiveCacheEpoch) {
+      return existingFlight.promise.then(cloneCoordinatorLiveState);
+    }
+  }
+
+  const startEpoch = coordinatorLiveCacheEpoch;
+  const resolveStaleFallbackOrEvict = () => {
+    const currentCached = coordinatorLiveCache.get(cacheKey);
+    if (!currentCached?.state) return null;
+    const checkNowMs = hasExplicitNow ? nowMs : Date.now();
+    if (
+      checkNowMs >= currentCached.checkedAt &&
+      checkNowMs - currentCached.checkedAt <= effectiveStaleMaxMs
+    ) {
+      return cloneCoordinatorLiveState(currentCached.state);
+    }
+    if (coordinatorLiveCacheEpoch === startEpoch) {
+      coordinatorLiveCache.delete(cacheKey);
+    }
+    return null;
+  };
+
+  let flightEntry = null;
+  const flightPromise = (async () => {
+    let probeErr = null;
+    const liveRes = await withSoftTimeout(
+      Promise.resolve()
+        .then(() => getConversationFn(cleanCoordId, effectiveTimeoutMs))
+        .catch((err) => {
+          probeErr = err || new Error('getConversation failed');
+          return null;
+        }),
+      effectiveTimeoutMs,
+      COORDINATOR_LIVE_TIMEOUT_SENTINEL,
+    );
+
+    if (liveRes === COORDINATOR_LIVE_TIMEOUT_SENTINEL) {
+      return resolveStaleFallbackOrEvict();
+    }
+    if (probeErr) {
+      if (isConversationNotFoundError(probeErr)) {
+        if (coordinatorLiveCacheEpoch === startEpoch) {
+          coordinatorLiveCache.delete(cacheKey);
+        }
+        return null;
+      }
+      return resolveStaleFallbackOrEvict();
+    }
+
+    const conv = liveRes?.conversation || liveRes;
+    if (!conv || typeof conv !== 'object' || Object.keys(conv).length === 0) {
+      return resolveStaleFallbackOrEvict();
+    }
+
+    const runState = String(conv?.state?.runState || '').trim();
+    let liveAct = null;
+    try {
+      liveAct = peekLiveActivityFn(cleanCoordId, { runState }) || null;
+    } catch {
+      liveAct = null;
+    }
+
+    const isRunning = runState === 'RUN_STATE_RUNNING' || Boolean(liveAct?.hasPendingBgTask);
+    const activeTool = isRunning
+      ? String(liveAct?.activeTool || '').replace(/\s+/g, ' ').trim()
+      : '';
+    const activeToolLabel = isRunning
+      ? formatCoordinatorToolLabel(activeTool, liveAct?.activeToolObj || null)
+      : '';
+
+    const rawStepsProgress =
+      liveAct?.stepsProgress && typeof liveAct.stepsProgress === 'object'
+        ? liveAct.stepsProgress
+        : null;
+    const stepsTotal = rawStepsProgress
+      ? Math.max(0, Math.floor(Number(rawStepsProgress.total) || 0))
+      : 0;
+    const stepsDone =
+      stepsTotal > 0
+        ? Math.max(0, Math.min(stepsTotal, Math.floor(Number(rawStepsProgress.done) || 0)))
+        : 0;
+    const stepsPercent =
+      stepsTotal > 0 ? Math.max(0, Math.min(100, Math.round((stepsDone / stepsTotal) * 100))) : null;
+    const currentStepTitle =
+      isRunning && rawStepsProgress?.currentTitle
+        ? String(rawStepsProgress.currentTitle).replace(/\s+/g, ' ').trim()
+        : '';
+
+    const rawUpdatedAt = String(conv?.state?.updateTime || conv?.lastModifiedTime || '').trim();
+    const settledNowMs = hasExplicitNow ? nowMs : Date.now();
+    const updatedAt =
+      rawUpdatedAt && Number.isFinite(Date.parse(rawUpdatedAt))
+        ? rawUpdatedAt
+        : new Date(settledNowMs).toISOString();
+
+    const result = {
+      conversationId: cleanCoordId,
+      runState,
+      isRunning,
+      activeTool,
+      activeToolLabel,
+      currentStepTitle,
+      stepsDone,
+      stepsTotal,
+      stepsPercent,
+      updatedAt,
+    };
+
+    if (coordinatorLiveCacheEpoch === startEpoch) {
+      storeLruSet(
+        coordinatorLiveCache,
+        cacheKey,
+        { checkedAt: settledNowMs, state: result },
+        COORDINATOR_LIVE_CACHE_MAX,
+      );
+    }
+    return result;
+  })()
+    .catch(() => resolveStaleFallbackOrEvict())
+    .finally(() => {
+      if (coordinatorLiveInFlight.get(cacheKey) === flightEntry) {
+        coordinatorLiveInFlight.delete(cacheKey);
+      }
+    });
+
+  flightEntry = { promise: flightPromise, epoch: startEpoch };
+  if (!forceRefresh) {
+    coordinatorLiveInFlight.set(cacheKey, flightEntry);
+  }
+  return flightPromise.then(cloneCoordinatorLiveState);
 }
 
 function readDirIdentityStamp(dirPath) {
@@ -5667,6 +6285,32 @@ function resolveGitDirsPureFs(gitCwd) {
   };
 }
 
+function readCurrentBranchPureFs(repoRoot) {
+  const cleanRoot = uriToPath(repoRoot);
+  if (!cleanRoot) return { foundHead: false, currentBranch: '' };
+  const gitDirs = resolveGitDirsPureFs(cleanRoot);
+  const headDir = gitDirs?.commonGitDir || '';
+  if (!headDir) return { foundHead: false, currentBranch: '' };
+  const headPath = join(headDir, 'HEAD');
+  try {
+    const lst = lstatSync(headPath);
+    if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 512) {
+      return { foundHead: false, currentBranch: '' };
+    }
+    const raw = readFileSync(headPath, 'utf8').trim();
+    if (raw.startsWith('ref: ')) {
+      const targetRef = raw.slice(5).trim();
+      if (targetRef.startsWith('refs/heads/')) {
+        return { foundHead: true, currentBranch: targetRef.slice('refs/heads/'.length).trim() };
+      }
+      return { foundHead: true, currentBranch: '' };
+    }
+    return { foundHead: true, currentBranch: '' };
+  } catch {
+    return { foundHead: false, currentBranch: '' };
+  }
+}
+
 function readPackedRefSha(commonGitDir, fullRef) {
   const packedPath = join(commonGitDir, 'packed-refs');
   const stamp = safeFileStamp(packedPath);
@@ -6008,6 +6652,7 @@ async function inspectWorktreeGitImpl({
         merged,
         mergeMethod,
         lastCommit,
+        baseRef: countRef || '',
       },
     };
   } catch {
@@ -6021,6 +6666,7 @@ async function inspectWorktreeGitImpl({
         merged: false,
         mergeMethod: '',
         lastCommit: '',
+        baseRef: '',
       },
     };
   }
@@ -6345,6 +6991,21 @@ function applyCoordinatorRebindInRegistry(
         : {}),
     ...(isSameConv && freshExisting?.lastStepCount
       ? { lastStepCount: freshExisting.lastStepCount }
+      : {}),
+    ...(isSameConv &&
+    Number.isInteger(freshExisting?.lastCheckpointStep) &&
+    freshExisting.lastCheckpointStep >= 0
+      ? { lastCheckpointStep: freshExisting.lastCheckpointStep }
+      : {}),
+    ...(isSameConv &&
+    Number.isInteger(freshExisting?.lastContextSummaryStep) &&
+    freshExisting.lastContextSummaryStep >= 0
+      ? { lastContextSummaryStep: freshExisting.lastContextSummaryStep }
+      : {}),
+    ...(isSameConv &&
+    freshExisting?.transcriptProbeState &&
+    typeof freshExisting.transcriptProbeState === 'object'
+      ? { transcriptProbeState: freshExisting.transcriptProbeState }
       : {}),
     key: scopeKey,
     conversationId: nextCoordId,
@@ -7450,7 +8111,7 @@ export function buildWorkerPrompt({
       sections.push(
         '## 工作区上下文（只读 / 共享检出）',
         `- **仓库路径**: \`${repoRoot}\``,
-        '- **重要提示**: 本线程未创建隔离 Git Worktree。请在上方仓库路径内进行只读代码排查与分析；除非用户在本线程中明确要求，否则不要修改或覆盖受跟踪的文件。',
+        '- **重要提示**: 本线程未创建隔离 Git Worktree（只读 / 共享检出）。默认请在上方仓库路径内进行只读代码排查与分析，不要修改或覆盖受跟踪的文件——除非用户在本线程中明确要求，或下方总控任务指令明确授权执行主仓集成、验证或发版操作。',
         '',
       );
     }
@@ -7514,7 +8175,7 @@ export function buildWorkerPrompt({
     sections.push(
       '## Workspace Context (Read-Only / Shared Checkout)',
       `- **Repository Path**: \`${repoRoot}\``,
-      '- **IMPORTANT**: No isolated Git worktree was created for this thread. Perform read-only code inspection and analysis inside the Repository Path above; do NOT edit or overwrite tracked files unless the user explicitly instructs you inside this thread.',
+      '- **IMPORTANT**: No isolated Git worktree was created for this thread (read-only / shared checkout). By default, perform read-only code inspection and analysis inside the Repository Path above and do NOT edit or overwrite tracked files — unless explicitly instructed by the user in this thread or explicitly authorized in the Coordinator Task Instructions below for main-repo integration, verification, or release execution.',
       '',
     );
   }
@@ -7618,6 +8279,69 @@ async function createWorkerConversationWithFallback({
     }
     throw createErr;
   }
+}
+
+function getAgyModelFieldForType(threadType) {
+  if (threadType === 'review') return 'reviewModel';
+  if (threadType === 'readonly') return 'readOnlyModel';
+  return 'worktreeModel';
+}
+
+function hasExplicitRawGlobalAgySlot(rawSettings, threadType) {
+  const field = getAgyModelFieldForType(threadType);
+  return Boolean(
+    rawSettings?.defaults &&
+      Object.prototype.hasOwnProperty.call(rawSettings.defaults, field) &&
+      String(rawSettings.defaults[field] || '').trim() !== '',
+  );
+}
+
+function isSameResolvedAgyModel(a, b) {
+  if (!a || !b) return false;
+  const aIds = [a.canonical, a.createModelArg, a.modelEnum]
+    .map((x) => String(x || '').trim().toLowerCase())
+    .filter(Boolean);
+  const bIds = new Set(
+    [b.canonical, b.createModelArg, b.modelEnum]
+      .map((x) => String(x || '').trim().toLowerCase())
+      .filter(Boolean),
+  );
+  return aIds.some((id) => bIds.has(id));
+}
+
+function resolveCodexBaselineFallbackInfo(effectiveCodexCfg, resolvedThreadType) {
+  const projResolved = resolveCodexLayerMode(effectiveCodexCfg?.project, resolvedThreadType);
+  if (projResolved.model) {
+    return {
+      model: projResolved.model,
+      reasoningEffort: projResolved.reasoningEffort || '',
+      source: 'settings_project',
+    };
+  }
+  const globalResolved = resolveCodexLayerMode(effectiveCodexCfg?.global, resolvedThreadType);
+  if (globalResolved.model) {
+    return {
+      model: globalResolved.model,
+      reasoningEffort: globalResolved.reasoningEffort || '',
+      source: 'settings_global',
+    };
+  }
+  try {
+    const cfg = readCodexConfigSummary({ codexHome: getCodexHome(process.env) });
+    const cfgModel = cfg?.model ? validateCodexModelSlug(cfg.model) : '';
+    if (cfgModel) {
+      return {
+        model: cfgModel,
+        reasoningEffort: CODEX_EFFORT_SET.has(cfg.model_reasoning_effort)
+          ? cfg.model_reasoning_effort
+          : '',
+        source: 'codex_config',
+      };
+    }
+  } catch {
+    // Non-fatal fallback
+  }
+  return { model: '', reasoningEffort: '', source: 'default_fallback' };
 }
 
 export async function dispatchThread({
@@ -7805,22 +8529,48 @@ export async function dispatchThread({
     };
   }
 
-  const currentSettingsSnapshot = loadSettings();
+  const rawSettingsSnapshot = readRawSettingsDoc();
+  const currentSettingsSnapshot = rawSettingsSnapshot
+    ? normalizeSettingsDoc(rawSettingsSnapshot)
+    : emptySettings();
   const effectiveCodexCfg = resolveEffectiveCodexSettings(
     currentSettingsSnapshot,
     key,
     workspacePath,
   );
   const rawRequestedEngine = String(engine || '').trim();
+  const projectDefaultEngine = normalizeCodexEngineVal(
+    effectiveCodexCfg.project?.defaultEngines?.[resolvedThreadType],
+    true,
+  );
+  const rawGlobalEngine = normalizeCodexEngineVal(
+    rawSettingsSnapshot?.codex?.defaultEngines?.[resolvedThreadType],
+    true,
+  );
+  const settingsDefaultEngineSource = projectDefaultEngine
+    ? 'settings_project'
+    : rawGlobalEngine
+      ? 'settings_global'
+      : 'default_fallback';
   const defaultEngineForType =
-    resolvedThreadType === 'review'
-      ? effectiveCodexCfg.defaultEngines?.review
-      : resolvedThreadType === 'readonly'
-        ? effectiveCodexCfg.defaultEngines?.readonly
-        : effectiveCodexCfg.defaultEngines?.worktree;
+    projectDefaultEngine ||
+    effectiveCodexCfg.global?.defaultEngines?.[resolvedThreadType] ||
+    'antigravity';
+  const settingsDefaultEngine = normalizeEngineType(defaultEngineForType);
   const resolvedEngine = normalizeEngineType(
     rawRequestedEngine || defaultEngineForType || 'antigravity',
   );
+  const engineSource = rawRequestedEngine ? 'caller_override' : settingsDefaultEngineSource;
+  const engineOverrodeSettings = Boolean(
+    engineSource === 'caller_override' && resolvedEngine !== settingsDefaultEngine,
+  );
+  const engineOverrideDetail = engineOverrodeSettings
+    ? {
+        overrideValue: resolvedEngine,
+        settingsValue: settingsDefaultEngine,
+        settingsSource: settingsDefaultEngineSource,
+      }
+    : null;
   const rawCallerModel = String(model || '').trim();
   if (
     resolvedEngine === 'antigravity' &&
@@ -8065,6 +8815,7 @@ export async function dispatchThread({
       });
     };
 
+    const codexCallerModel = isOmittedOrDefaultModel(rawCallerModel) ? '' : rawCallerModel;
     let codexDispatchOut = null;
     try {
       codexDispatchOut = await codexAdapter.dispatch({
@@ -8076,7 +8827,7 @@ export async function dispatchThread({
         workDir: codexWorkDir,
         isGitRepo: Boolean(scope.info?.isGitRepo || effectiveRepoRoot),
         fullPrompt,
-        model: rawCallerModel,
+        model: codexCallerModel,
         reasoningEffort,
         sandboxMode,
         fast: typeof fast === 'boolean' ? fast : null,
@@ -8092,10 +8843,105 @@ export async function dispatchThread({
       throw codexErr;
     }
 
+    const { _modelSourceMeta, ...codexDispatchFields } = codexDispatchOut;
+    const codexModelSource =
+      codexDispatchFields.modelSource || (codexCallerModel ? 'caller_override' : 'default_fallback');
+    let modelOverrideDetail = null;
+    if (codexModelSource === 'caller_override') {
+      if (settingsDefaultEngine === 'antigravity') {
+        const fbAgy = buildFallbackEffectiveSettings(currentSettingsSnapshot, {
+          scopeKey: key,
+          workspacePath,
+          reg,
+        });
+        const agySlotVal =
+          resolvedThreadType === 'review'
+            ? fbAgy.reviewModel
+            : resolvedThreadType === 'readonly'
+              ? fbAgy.readOnlyModel
+              : fbAgy.worktreeModel;
+        const agySlotScope =
+          resolvedThreadType === 'review'
+            ? fbAgy.reviewSource
+            : resolvedThreadType === 'readonly'
+              ? fbAgy.readOnlySource
+              : fbAgy.worktreeSource;
+        const agySlotLabel =
+          resolvedThreadType === 'review'
+            ? fbAgy.reviewModelLabel
+            : resolvedThreadType === 'readonly'
+              ? fbAgy.readOnlyModelLabel
+              : fbAgy.worktreeModelLabel;
+        const agyBaselineSource =
+          agySlotScope === 'project'
+            ? 'settings_project'
+            : !isInheritModel(agySlotVal)
+              ? 'settings_global'
+              : hasExplicitRawGlobalAgySlot(rawSettingsSnapshot, resolvedThreadType)
+                ? 'settings_global'
+                : 'default_fallback';
+        modelOverrideDetail = {
+          overrideValue: codexDispatchFields.model,
+          overrideDisplay: codexDispatchFields.modelDisplayName,
+          settingsValue: agySlotVal || 'inherit',
+          settingsDisplay: agySlotLabel || formatModelDisplay(agySlotVal || 'inherit'),
+          settingsSource: agyBaselineSource,
+          settingsEngine: 'antigravity',
+        };
+      } else if (_modelSourceMeta) {
+        const callerSlug = _modelSourceMeta.callerModel || '';
+        const baseSlug = _modelSourceMeta.baselineModel || '';
+        if (callerSlug && callerSlug !== baseSlug) {
+          modelOverrideDetail = {
+            overrideValue: codexDispatchFields.model,
+            overrideDisplay: codexDispatchFields.modelDisplayName,
+            settingsValue: baseSlug || '(default)',
+            settingsDisplay: baseSlug
+              ? formatCodexModelDisplay(
+                  baseSlug,
+                  _modelSourceMeta.baselineEffort,
+                  _modelSourceMeta.catalogModels,
+                )
+              : '(Codex CLI default)',
+            settingsSource: _modelSourceMeta.baselineSource || 'default_fallback',
+            settingsEngine: 'codex',
+          };
+        } else if (
+          _modelSourceMeta.callerEffort &&
+          _modelSourceMeta.baselineEffort &&
+          _modelSourceMeta.callerEffort !== _modelSourceMeta.baselineEffort
+        ) {
+          modelOverrideDetail = {
+            overrideValue: `${codexDispatchFields.model}@${_modelSourceMeta.callerEffort}`,
+            overrideDisplay: codexDispatchFields.modelDisplayName,
+            settingsValue: `${baseSlug}@${_modelSourceMeta.baselineEffort}`,
+            settingsDisplay: formatCodexModelDisplay(
+              baseSlug,
+              _modelSourceMeta.baselineEffort,
+              _modelSourceMeta.catalogModels,
+            ),
+            settingsSource: _modelSourceMeta.baselineSource || 'default_fallback',
+            settingsEngine: 'codex',
+          };
+        }
+      }
+    }
+    const settingsOverride =
+      engineOverrideDetail || modelOverrideDetail
+        ? {
+            engineOverridden: Boolean(engineOverrideDetail),
+            modelOverridden: Boolean(modelOverrideDetail),
+            ...(engineOverrideDetail ? { engine: engineOverrideDetail } : {}),
+            ...(modelOverrideDetail ? { model: modelOverrideDetail } : {}),
+          }
+        : null;
+
     const threadRecord = {
       ...draftThread,
-      ...codexDispatchOut,
+      ...codexDispatchFields,
       engine: 'codex',
+      engineSource,
+      modelSource: codexModelSource,
       duration: startActiveDurationTurn(null, now),
       archived: false,
       bucket: 'working',
@@ -8131,7 +8977,13 @@ export async function dispatchThread({
         }
       }
     });
-    return decorateThreadRecord(threadRecord, loadRegistry());
+    const decoratedCodex = decorateThreadRecord(threadRecord, loadRegistry());
+    return {
+      ...decoratedCodex,
+      engineSource,
+      modelSource: codexModelSource,
+      ...(settingsOverride ? { settingsOverride } : {}),
+    };
   }
 
   let catalogModels = [];
@@ -8142,9 +8994,17 @@ export async function dispatchThread({
   }
   const settingsLabels = currentSettingsSnapshot.labels || {};
 
+  const callerOmittedModel = isOmittedOrDefaultModel(rawCallerModel);
+  const explicitRawGlobalAgySlot = hasExplicitRawGlobalAgySlot(
+    rawSettingsSnapshot,
+    resolvedThreadType,
+  );
   let selectedModelInput = isInheritModel(rawCallerModel) ? 'inherit' : rawCallerModel;
   let inheritedInfo = null;
-  if (isOmittedOrDefaultModel(rawCallerModel)) {
+  let configuredAgySlotRaw = 'inherit';
+  let configuredAgySlotScope = 'global';
+  let slotDroppedToFallback = false;
+  if (callerOmittedModel) {
     const effective = await getEffectiveSettings({
       workspacePath,
       workspaceKey: key,
@@ -8152,12 +9012,19 @@ export async function dispatchThread({
       conversationId: callerConvId,
       projectId: resolvedProjId,
     });
-    selectedModelInput =
+    configuredAgySlotRaw =
       (resolvedThreadType === 'review'
         ? effective.reviewModel
         : resolvedThreadType === 'readonly'
           ? effective.readOnlyModel
           : effective.worktreeModel) || 'inherit';
+    configuredAgySlotScope =
+      (resolvedThreadType === 'review'
+        ? effective.reviewSource
+        : resolvedThreadType === 'readonly'
+          ? effective.readOnlySource
+          : effective.worktreeSource) || 'global';
+    selectedModelInput = configuredAgySlotRaw;
 
     if (isInheritModel(selectedModelInput)) {
       selectedModelInput = 'inherit';
@@ -8167,6 +9034,7 @@ export async function dispatchThread({
       (/^MODEL_/i.test(selectedModelInput) && !isConcreteModelEnum(selectedModelInput))
     ) {
       selectedModelInput = 'inherit';
+      slotDroppedToFallback = true;
     } else if (!isTierAlias(selectedModelInput)) {
       const slotProbe = resolveModelEntryFromCatalog(
         selectedModelInput,
@@ -8183,6 +9051,7 @@ export async function dispatchThread({
             : isConcreteModelEnum(selectedModelInput);
         if (!okCrossEngineModel) {
           selectedModelInput = 'inherit';
+          slotDroppedToFallback = true;
         }
       } else if (
         catalogModels.length > 0 &&
@@ -8190,6 +9059,7 @@ export async function dispatchThread({
         !isConcreteModelEnum(slotProbe.modelEnum)
       ) {
         selectedModelInput = 'inherit';
+        slotDroppedToFallback = true;
       }
     }
   }
@@ -8206,6 +9076,26 @@ export async function dispatchThread({
       settingsLabels,
     });
     selectedModelInput = inheritedInfo.model || 'pro';
+  }
+
+  let agyModelSource = 'caller_override';
+  if (callerOmittedModel) {
+    if (slotDroppedToFallback) {
+      agyModelSource = 'default_fallback';
+    } else if (isInheritModel(configuredAgySlotRaw)) {
+      if (inheritedInfo?.source && inheritedInfo.source !== 'fallback') {
+        agyModelSource =
+          configuredAgySlotScope === 'project'
+            ? 'settings_project'
+            : explicitRawGlobalAgySlot
+              ? 'settings_global'
+              : 'default_fallback';
+      } else {
+        agyModelSource = 'default_fallback';
+      }
+    } else {
+      agyModelSource = configuredAgySlotScope === 'project' ? 'settings_project' : 'settings_global';
+    }
   }
 
   const resolvedDispatchModel = resolveModelEntryFromCatalog(
@@ -8372,6 +9262,8 @@ export async function dispatchThread({
     baseRef: startRef,
     threadType: resolvedThreadType,
     engine: 'antigravity',
+    engineSource,
+    modelSource: agyModelSource,
     title,
     displayTitle,
     taskPrompt,
@@ -8435,7 +9327,149 @@ export async function dispatchThread({
       }
     }
   });
-  return decorateThreadRecord(threadRecord, loadRegistry());
+  let agyModelOverrideDetail = null;
+  if (agyModelSource === 'caller_override') {
+    const overrideDisplayText = isInheritModel(rawCallerModel)
+      ? `inherit -> ${initialDisplayName || formatModelDisplay(normalizedModel)}`
+      : initialDisplayName || formatModelDisplay(normalizedModel);
+    const overrideValueText = isInheritModel(rawCallerModel) ? 'inherit' : normalizedModel;
+    if (settingsDefaultEngine === 'codex') {
+      const cxBase = resolveCodexBaselineFallbackInfo(effectiveCodexCfg, resolvedThreadType);
+      agyModelOverrideDetail = {
+        overrideValue: overrideValueText,
+        overrideDisplay: overrideDisplayText,
+        settingsValue: cxBase.model || '(default)',
+        settingsDisplay: cxBase.model
+          ? formatCodexModelDisplay(cxBase.model, cxBase.reasoningEffort)
+          : '(Codex CLI default)',
+        settingsSource: cxBase.source,
+        settingsEngine: 'codex',
+      };
+    } else {
+      const fbEffective = buildFallbackEffectiveSettings(currentSettingsSnapshot, {
+        scopeKey: key,
+        workspacePath,
+        reg,
+        catalogModels,
+      });
+      const fbSlotRaw =
+        (resolvedThreadType === 'review'
+          ? fbEffective.reviewModel
+          : resolvedThreadType === 'readonly'
+            ? fbEffective.readOnlyModel
+            : fbEffective.worktreeModel) || 'inherit';
+      const fbSlotScope =
+        (resolvedThreadType === 'review'
+          ? fbEffective.reviewSource
+          : resolvedThreadType === 'readonly'
+            ? fbEffective.readOnlySource
+            : fbEffective.worktreeSource) || 'global';
+      const callerIsInherit = isInheritModel(rawCallerModel);
+      const settingsIsInherit = isInheritModel(fbSlotRaw);
+      if (settingsIsInherit) {
+        const baselineCoordInfo =
+          inheritedInfo ||
+          (await resolveInheritedCoordinatorModel({
+            coordinatorId: resolvedCoordId,
+            conversationId: callerConvId,
+            workspacePath,
+            workspaceKey: key,
+            projectId: resolvedProjId,
+            reg,
+            catalogModels,
+            settingsLabels,
+          }));
+        const hasLiveCoord = Boolean(baselineCoordInfo?.source && baselineCoordInfo.source !== 'fallback');
+        const settingsSlotSource =
+          fbSlotScope === 'project'
+            ? hasLiveCoord
+              ? 'settings_project'
+              : 'default_fallback'
+            : hasLiveCoord && explicitRawGlobalAgySlot
+              ? 'settings_global'
+              : 'default_fallback';
+        const cmpModel = baselineCoordInfo?.model || 'pro';
+        const cmpEnum = baselineCoordInfo?.modelEnum || '';
+        if (!callerIsInherit) {
+          const sameAsInherited = isSameResolvedAgyModel(
+            {
+              canonical: normalizedModel,
+              createModelArg,
+              modelEnum: resolvedFallbackEnum || tierConcreteEnum,
+            },
+            {
+              canonical: cmpModel,
+              createModelArg: cmpModel,
+              modelEnum: cmpEnum,
+            },
+          );
+          if (!sameAsInherited) {
+            agyModelOverrideDetail = {
+              overrideValue: overrideValueText,
+              overrideDisplay: overrideDisplayText,
+              settingsValue: hasLiveCoord ? `inherit (${cmpModel})` : 'inherit (pro)',
+              settingsDisplay: hasLiveCoord
+                ? `Follow Coordinator (${baselineCoordInfo.displayName || formatModelDisplay(cmpModel)})`
+                : 'Follow Coordinator (fallback: Gemini Pro)',
+              settingsSource: settingsSlotSource,
+              settingsEngine: 'antigravity',
+            };
+          }
+        }
+      } else {
+        const settingsSlotSource =
+          fbSlotScope === 'project' ? 'settings_project' : 'settings_global';
+        const settingsEntry = resolveModelEntryFromCatalog(
+          fbSlotRaw,
+          catalogModels,
+          settingsLabels,
+        );
+        const callerMatchesSettings =
+          !callerIsInherit &&
+          (isTierAlias(normalizedModel) === isTierAlias(settingsEntry.canonical)
+            ? isSameResolvedAgyModel(
+                {
+                  canonical: normalizedModel,
+                  createModelArg,
+                  modelEnum: resolvedFallbackEnum || (isTierAlias(normalizedModel) ? '' : tierConcreteEnum),
+                },
+                {
+                  canonical: settingsEntry.canonical,
+                  createModelArg: settingsEntry.createModelArg,
+                  modelEnum: settingsEntry.modelEnum,
+                },
+              )
+            : false);
+        if (!callerMatchesSettings) {
+          agyModelOverrideDetail = {
+            overrideValue: overrideValueText,
+            overrideDisplay: overrideDisplayText,
+            settingsValue: fbSlotRaw,
+            settingsDisplay: settingsEntry.label || formatModelDisplay(fbSlotRaw),
+            settingsSource: settingsSlotSource,
+            settingsEngine: 'antigravity',
+          };
+        }
+      }
+    }
+  }
+  const agySettingsOverride =
+    engineOverrideDetail || agyModelOverrideDetail
+      ? {
+          engineOverridden: Boolean(engineOverrideDetail),
+          modelOverridden: Boolean(agyModelOverrideDetail),
+          ...(engineOverrideDetail ? { engine: engineOverrideDetail } : {}),
+          ...(agyModelOverrideDetail ? { model: agyModelOverrideDetail } : {}),
+        }
+      : null;
+
+  const decoratedAgy = decorateThreadRecord(threadRecord, loadRegistry());
+  return {
+    ...decoratedAgy,
+    engineSource,
+    modelSource: agyModelSource,
+    ...(agySettingsOverride ? { settingsOverride: agySettingsOverride } : {}),
+  };
 }
 
 export function parseLocalThreadSeqRef(raw) {
@@ -9076,6 +10110,7 @@ async function syncSingleThreadRecord(
       !t.archived &&
       t.runState === 'RUN_STATE_IDLE' &&
       !t.codex?.abnormalExit &&
+      !liveAct.hasTurnError &&
       liveAct.lastStepIndex >= 0 &&
       !suppressedByRebindBaseline &&
       !suppressedByManualCancel &&
@@ -9536,7 +10571,14 @@ function applySyncedThreadFieldsToFresh(
   ) {
     freshT.lastCompletedAt = syncedT.lastCompletedAt;
   }
-  if (syncedT.lastSummary) freshT.lastSummary = syncedT.lastSummary;
+  if (syncedT.lastSummary) {
+    freshT.lastSummary = syncedT.lastSummary;
+  } else if (
+    String(freshT.lastSummary || '').startsWith('[Codex 异常退出]') &&
+    !syncedT.codex?.abnormalExit
+  ) {
+    freshT.lastSummary = '';
+  }
   if (concurrentlyArchived) {
     freshT.archived = true;
     if (!freshT.archivedAt) {
@@ -9906,6 +10948,8 @@ async function syncThreadsImpl({
   let effectiveProjectId = '';
   let resolvedProjectName = '';
   let activeScopeThreads = [];
+  let initialProbedCoordId = '';
+  let coordLivePromise = null;
 
   if (allWorkspaces) {
     activeScopeThreads = archivedOnly
@@ -9931,6 +10975,10 @@ async function syncThreadsImpl({
     }
 
     if (!archivedOnly) {
+      initialProbedCoordId = String(coordinator?.conversationId || '').trim();
+      coordLivePromise = initialProbedCoordId
+        ? probeCoordinatorLiveState(initialProbedCoordId).catch(() => null)
+        : Promise.resolve(null);
       if (coordinator?.conversationId) {
         const coordMeta = await getConversationMetaCached(coordinator.conversationId);
         if (coordMeta.projectId && coordMeta.projectId !== coordinator.projectId) {
@@ -10333,8 +11381,10 @@ async function syncThreadsImpl({
       scopeTitle: 'All Projects',
       hasWorkspace: false,
       hasGitRepo: false,
+      currentBranch: '',
       projectLabel: 'All Projects',
       coordinator: null,
+      coordinatorLive: null,
       threads: decoratedList,
       tasks: [],
       tasksDigest: '0:0:empty',
@@ -10434,6 +11484,19 @@ async function syncThreadsImpl({
     ? buildStateTasksPayload(latestCtx, scope.scopeKey, decoratedList)
     : { tasks: [], tasksDigest: '0:0:empty', archivedTasksCount: 0 };
 
+  const liveCurrentBranch =
+    scope.info?.currentBranch && scope.info.currentBranch !== 'HEAD'
+      ? String(scope.info.currentBranch).trim()
+      : '';
+
+  let coordinatorLive = coordLivePromise ? await coordLivePromise : null;
+  const finalCoordId = String(latestCoord?.conversationId || '').trim();
+  if (!finalCoordId) {
+    coordinatorLive = null;
+  } else if (finalCoordId !== initialProbedCoordId) {
+    coordinatorLive = await probeCoordinatorLiveState(finalCoordId).catch(() => null);
+  }
+
   return {
     locale: appLocale,
     scopeKey: scope.scopeKey,
@@ -10445,9 +11508,11 @@ async function syncThreadsImpl({
     scopeTitle,
     hasWorkspace: Boolean(scope.baseDir),
     hasGitRepo,
+    currentBranch: liveCurrentBranch,
     projectLabel,
     coordinator: decoratedCoordinator,
     coordinatorTurnStamp,
+    coordinatorLive,
     threads: decoratedList,
     tasks: tasksPayload.tasks,
     tasksDigest: tasksPayload.tasksDigest,
@@ -10562,8 +11627,10 @@ export function buildCachedStateSnapshot({
       scopeTitle: 'All Projects',
       hasWorkspace: false,
       hasGitRepo: false,
+      currentBranch: '',
       projectLabel: 'All Projects',
       coordinator: null,
+      coordinatorLive: null,
       threads: decoratedList,
       tasks: [],
       tasksDigest: '0:0:empty',
@@ -10868,6 +11935,29 @@ export function buildCachedStateSnapshot({
     ? buildStateTasksPayload(scopeCtx, scopeKey, decoratedList)
     : { tasks: [], tasksDigest: '0:0:empty', archivedTasksCount: 0 };
 
+  let cachedCurrentBranch = '';
+  if (scopeKey && hasGitRepo) {
+    const headProbe = readCurrentBranchPureFs(
+      pureResolvedMainRepoRoot ||
+        pureResolvedGitRoot ||
+        fastScope?.info?.mainRepoRoot ||
+        fastScope?.info?.repoRoot ||
+        baseDir ||
+        coordinator?.repoRoot ||
+        coordinator?.workspacePath ||
+        '',
+    );
+    if (headProbe.foundHead) {
+      cachedCurrentBranch = headProbe.currentBranch;
+    } else if (fastScope?.info?.currentBranch && fastScope.info.currentBranch !== 'HEAD') {
+      cachedCurrentBranch = String(fastScope.info.currentBranch).trim();
+    }
+  }
+
+  const coordinatorLive = coordinator?.conversationId
+    ? getCachedCoordinatorLiveState(coordinator.conversationId)
+    : null;
+
   return {
     locale: appLocale,
     scopeKey,
@@ -10879,9 +11969,11 @@ export function buildCachedStateSnapshot({
     scopeTitle,
     hasWorkspace: Boolean(baseDir),
     hasGitRepo,
+    currentBranch: cachedCurrentBranch,
     projectLabel: scopeTitle,
     coordinator: decoratedCoordinator,
     coordinatorTurnStamp,
+    coordinatorLive,
     threads: decoratedList,
     tasks: tasksPayload.tasks,
     tasksDigest: tasksPayload.tasksDigest,
@@ -12401,6 +13493,28 @@ export async function archiveThread(threadIdOrOpts, optsArg = {}) {
     : dbCtx;
   const decoratedThread = decorateThreadRecord(finalThread, decCtx);
   pruneSyncClaimsForThread(decoratedThread.threadId);
+  const archTaskId = String(finalThread.taskId || '').trim();
+  if (!isTaskDossierRefreshThread(finalThread) && archTaskId) {
+    const archTask = queryTasksByKeys(db, [archTaskId])[archTaskId] || null;
+    if (
+      archTask &&
+      (!finalThread.workspaceKey ||
+        !archTask.workspaceKey ||
+        isSameScopeKey(finalThread.workspaceKey, archTask.workspaceKey))
+    ) {
+      await handleLifecycleDossierAutoSync({
+        db,
+        scopeKey: archTask.workspaceKey || finalThread.workspaceKey || '',
+        task: archTask,
+        taskKey: archTask.taskKey,
+        thread: decoratedThread || finalThread,
+        eventKind: 'thread_archived',
+        eventKey: `thread_archived:${finalThread.threadId}:${finalThread.archivedAt || archivedAt}:${cleanup.worktreeRemoved ? '1' : '0'}`,
+        worktreeRemoved: Boolean(cleanup.worktreeRemoved),
+        nowIso: finalThread.archivedAt || archivedAt,
+      }).catch(() => {});
+    }
+  }
   return {
     ok: true,
     threadId: decoratedThread.threadId,
@@ -12635,6 +13749,7 @@ async function resolveModelOverrideForSend({
     modelEnum: effectiveEnum,
     modelOrAlias: effectiveOrAlias,
     modelDisplayName: effectiveDisplayName,
+    catalogMatch: catalogMatch || null,
   };
 }
 
@@ -13074,9 +14189,39 @@ function buildDecorateCtxForThread(db, thread, fallbackDbCtx = null) {
   });
 }
 
-function applyCommonFollowUpSendFields(freshT, text, nowIso) {
+function applyCommonFollowUpSendFields(
+  freshT,
+  text,
+  nowIso,
+  quotes = [],
+  attachments = [],
+  segments = [],
+) {
+  const normalizedSegments = normalizeMessageSegments(segments);
+  const hasSegQuotes = normalizedSegments.some((s) => s.type === 'quote');
+  const normalizedQuotes =
+    normalizedSegments.length > 0
+      ? normalizeMessageQuotes(normalizedSegments.filter((s) => s.type === 'quote'))
+      : normalizeMessageQuotes(quotes);
+  const hasAnyQuotes = normalizedQuotes.length > 0 || hasSegQuotes;
+  const persistedSegments = hasAnyQuotes
+    ? hasSegQuotes
+      ? normalizedSegments
+      : [
+          ...normalizedQuotes.map((q) => ({ type: 'quote', label: q.label, text: q.text })),
+          ...(String(text ?? '').trim() ? [{ type: 'text', text: String(text ?? '').trim() }] : []),
+        ]
+    : [];
+  const normalizedAttachments = normalizeThreadAttachmentMetadata(attachments);
   const pending = Array.isArray(freshT.pendingUserMessages) ? freshT.pendingUserMessages : [];
-  pending.push({ id: `pm-${Date.now()}`, text, createdAt: nowIso });
+  pending.push({
+    id: `pm-${Date.now()}`,
+    text,
+    createdAt: nowIso,
+    ...(normalizedQuotes.length > 0 ? { quotes: normalizedQuotes } : {}),
+    ...(persistedSegments.length > 0 ? { segments: persistedSegments } : {}),
+    ...(normalizedAttachments.length > 0 ? { attachments: normalizedAttachments } : {}),
+  });
   freshT.pendingUserMessages = pending.slice(-8);
   if (freshT.archived || freshT.archivedAt) {
     freshT.archived = false;
@@ -13097,7 +14242,16 @@ function applyCommonFollowUpSendFields(freshT, text, nowIso) {
   }
 }
 
-function persistFollowUpSendInDb(db, targetThread, text, nowIso, applyBranchFields = null) {
+function persistFollowUpSendInDb(
+  db,
+  targetThread,
+  text,
+  nowIso,
+  applyBranchFields = null,
+  quotes = [],
+  attachments = [],
+  segments = [],
+) {
   return runInWriteTransactionAsync(db, (txDb) => {
     const freshT =
       queryThreadById(txDb, targetThread.threadId, { includeTaskPrompt: true }) ||
@@ -13110,7 +14264,7 @@ function persistFollowUpSendInDb(db, targetThread, text, nowIso, applyBranchFiel
     if (typeof applyBranchFields === 'function') {
       applyBranchFields(freshT);
     }
-    applyCommonFollowUpSendFields(freshT, text, nowIso);
+    applyCommonFollowUpSendFields(freshT, text, nowIso, quotes, attachments, segments);
     const upRes = upsertThreadInDb(txDb, freshT, { nowIso });
     const savedT = upRes?.thread || freshT;
     if (savedT.workspaceKey) {
@@ -13135,9 +14289,81 @@ function persistFollowUpSendInDb(db, targetThread, text, nowIso, applyBranchFiel
   });
 }
 
+async function resolveAntigravityAttachmentModelInfo(thread, override = null) {
+  let catalog = null;
+  const loadCatalogSafe = async () => {
+    if (catalog !== null) return catalog;
+    catalog = await withSoftTimeout(
+      getCascadeModelCatalog({ timeoutMs: 1200, allowCachedOnly: false }).catch(() => ({
+        ok: false,
+        models: [],
+        defaultModel: null,
+      })),
+      1300,
+      { ok: false, models: [], defaultModel: null },
+    );
+    return catalog;
+  };
+
+  if (override?.hasOverride) {
+    if (override.catalogMatch && typeof override.catalogMatch === 'object') {
+      return override.catalogMatch;
+    }
+    const cat = await loadCatalogSafe();
+    const models = Array.isArray(cat?.models) ? cat.models : [];
+    for (const ref of [
+      override.modelEnum,
+      override.modelId,
+      override.modelOrAlias?.alias,
+      override.modelDisplayName,
+    ]) {
+      const hit = matchSelectableModelInList(ref, models);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  const cat = await loadCatalogSafe();
+  const models = Array.isArray(cat?.models) ? cat.models : [];
+  const candidateRefs = [];
+  if (thread?.pendingModelSwitch && typeof thread.pendingModelSwitch === 'object') {
+    candidateRefs.push(
+      thread.pendingModelSwitch.modelEnum,
+      thread.pendingModelSwitch.resolvedModel,
+      thread.pendingModelSwitch.modelAlias,
+      thread.pendingModelSwitch.modelDisplayName,
+    );
+  }
+  candidateRefs.push(
+    thread?.modelEnum,
+    thread?.resolvedModel,
+    thread?.modelAlias,
+    thread?.modelDisplayName,
+    thread?.model,
+  );
+  for (const ref of candidateRefs) {
+    const hit = matchSelectableModelInList(ref, models);
+    if (hit) return hit;
+  }
+
+  if (thread) {
+    const concrete = await resolveConcreteFollowUpModelForThread(thread).catch(() => null);
+    const concreteRef = concrete?.modelEnum || concrete?.modelOrAlias?.model || '';
+    if (concreteRef) {
+      const hit = matchSelectableModelInList(concreteRef, models);
+      if (hit) return hit;
+    }
+  }
+
+  return cat?.defaultModel || null;
+}
+
 export async function sendThreadMessage({
   threadId,
-  message,
+  message = '',
+  quotes = [],
+  segments = undefined,
+  attachments = [],
   skillName = '',
   title = '',
   model = '',
@@ -13154,9 +14380,56 @@ export async function sendThreadMessage({
   projectId = '',
   requireScope = false,
 }) {
-  const text = String(message || '').trim();
-  if (!threadId || !text) {
-    throw new Error('Both `threadId` and `message` are required.');
+  const validatedSegments = validateMessageSegmentsInput(segments);
+  const hasExplicitSegments = Array.isArray(segments) && segments.length > 0;
+  let text = String(message ?? '').trim();
+  let normalizedQuotes = normalizeMessageQuotes(quotes);
+  let normalizedSegments = [];
+  if (hasExplicitSegments) {
+    const derived = deriveTextAndQuotesFromSegments(validatedSegments);
+    normalizedSegments = derived.segments;
+    normalizedQuotes = derived.quotes;
+    text = derived.text;
+  }
+  const hasSegmentQuotes = normalizedSegments.some((s) => s.type === 'quote');
+  const hasAnyQuotes = normalizedQuotes.length > 0 || hasSegmentQuotes;
+  const persistedSegments = hasAnyQuotes
+    ? hasExplicitSegments && normalizedSegments.length > 0
+      ? normalizedSegments
+      : [
+          ...normalizedQuotes.map((q) => ({ type: 'quote', label: q.label, text: q.text })),
+          ...(text ? [{ type: 'text', text }] : []),
+        ]
+    : [];
+
+  if (attachments !== undefined && attachments !== null && !Array.isArray(attachments)) {
+    const err = new Error('`attachments` must be an array.');
+    err.code = 'invalid_request';
+    err.statusCode = 400;
+    throw err;
+  }
+  const rawAttachments = Array.isArray(attachments) ? attachments : [];
+  if (
+    !threadId ||
+    (!text &&
+      normalizedQuotes.length === 0 &&
+      normalizedSegments.length === 0 &&
+      rawAttachments.length === 0)
+  ) {
+    const err = new Error(
+      '`threadId` and either `message`, non-empty `quotes`, non-empty `segments`, or non-empty `attachments` are required.',
+    );
+    err.code = 'invalid_request';
+    err.statusCode = 400;
+    throw err;
+  }
+  if (rawAttachments.length > THREAD_ATTACHMENT_MAX_COUNT) {
+    const err = new Error(
+      `Too many attachments: maximum ${THREAD_ATTACHMENT_MAX_COUNT} per message.`,
+    );
+    err.code = 'attachment_limit_exceeded';
+    err.statusCode = 400;
+    throw err;
   }
 
   const db = openStoreDb();
@@ -13184,9 +14457,50 @@ export async function sendThreadMessage({
       `Thread "${getThreadDisplayId(t) || t.threadId}" is an internal background task dossier refresh session and cannot receive follow-up messages (fail-closed).`,
     );
     err.code = 'internal_thread_forbidden';
-    err.statusCode = 400;
+    err.statusCode = 403;
     throw err;
   }
+
+  const engineType = getThreadEngineType(t);
+  const resolveAttachmentWorkspaceFile = (rawPath) => {
+    let attachmentRoot = '';
+    if (t.worktreePath) {
+      if (!existsSync(t.worktreePath)) {
+        const err = new Error(
+          `Worktree path "${t.worktreePath}" is missing or removed; refusing workspace_file attachment outside isolated worktree.`,
+        );
+        err.code = 'worktree_removed';
+        err.statusCode = 400;
+        throw err;
+      }
+      attachmentRoot = t.worktreePath;
+    } else {
+      attachmentRoot = t.workspacePath || t.repoRoot || scope?.baseDir || '';
+    }
+    if (!attachmentRoot) {
+      const err = new Error('No workspace directory is bound to this thread.');
+      err.code = 'invalid_request';
+      err.statusCode = 400;
+      throw err;
+    }
+    return resolveSafeWorkspaceFilePath(attachmentRoot, rawPath, {
+      requireExists: true,
+      maxBytes: 0,
+    });
+  };
+  const validatedAttachments = validateThreadAttachments(rawAttachments, {
+    engine: engineType,
+    deferModelMimeCheck: engineType !== 'codex',
+    resolveWorkspaceFileFn: resolveAttachmentWorkspaceFile,
+  });
+  const workspaceFilesBlock = formatWorkspaceFileAttachmentsBlock(
+    validatedAttachments.workspaceFiles,
+  );
+  const baseDeliveredText = workspaceFilesBlock
+    ? text
+      ? `${workspaceFilesBlock}\n\n${text}`
+      : workspaceFilesBlock
+    : text;
 
   const effectiveWorkDir =
     (t.worktreePath && existsSync(t.worktreePath) ? t.worktreePath : '') ||
@@ -13204,9 +14518,32 @@ export async function sendThreadMessage({
     repoRoot: t.repoRoot || scope?.baseDir || '',
     workspacePath: t.workspacePath || '',
   });
-  const deliveredText = resolvedSkill ? `${text}${formatSkillTriggerBlock(resolvedSkill)}` : text;
+  const deliveredText = resolvedSkill
+    ? baseDeliveredText
+      ? `${baseDeliveredText}${formatSkillTriggerBlock(resolvedSkill)}`
+      : formatSkillTriggerBlock(resolvedSkill).trimStart()
+    : baseDeliveredText;
+  const deliverySegments =
+    hasExplicitSegments && normalizedSegments.length > 0
+      ? normalizeMessageSegments([
+          ...(workspaceFilesBlock
+            ? normalizedSegments[0]?.type === 'text'
+              ? [
+                  {
+                    type: 'text',
+                    text: `${workspaceFilesBlock}\n\n${normalizedSegments[0].text}`,
+                  },
+                  ...normalizedSegments.slice(1),
+                ]
+              : [{ type: 'text', text: workspaceFilesBlock }, ...normalizedSegments]
+            : normalizedSegments),
+          ...(resolvedSkill
+            ? [{ type: 'text', text: formatSkillTriggerBlock(resolvedSkill).trimStart() }]
+            : []),
+        ])
+      : [];
 
-  if (getThreadEngineType(t) === 'codex') {
+  if (engineType === 'codex') {
     assertCodexWorktreeAvailableForFollowUp(t, effectiveWorkDir);
     if (codexSendInFlightThreads.has(t.threadId)) {
       throw new Error(
@@ -13258,6 +14595,11 @@ export async function sendThreadMessage({
       const resumeOut = await codexAdapter.sendMessage({
         thread: latestThread,
         deliveredText,
+        userDisplayText: text,
+        quotes: normalizedQuotes,
+        segments: hasExplicitSegments ? normalizedSegments : [],
+        ...(deliverySegments.length > 0 ? { deliverySegments } : {}),
+        attachments: validatedAttachments.items,
         model: model || '',
         reasoningEffort: reasoningEffort || '',
         workDir: latestWorkDir,
@@ -13284,39 +14626,51 @@ export async function sendThreadMessage({
         },
         onTurnExit: handleCodexTurnExit,
       });
+      const persistedAttachments = normalizeThreadAttachmentMetadata(
+        resumeOut?.attachments || validatedAttachments.metadata,
+      );
       const now = new Date().toISOString();
       seenRunningThreadIds.add(latestThread.threadId);
-      const updatedThread = await persistFollowUpSendInDb(db, latestThread, text, now, (freshT) => {
-        freshT.engine = 'codex';
-        freshT.codex = {
-          ...(freshT.codex || {}),
-          ...(resumeOut.backend ? { backend: resumeOut.backend } : {}),
-          ...(typeof resumeOut.fast === 'boolean' ? { fast: resumeOut.fast } : {}),
-          desktopUrl: resumeOut.desktopUrl || freshT.codex?.desktopUrl || buildCodexDesktopUrl(resumeOut.sessionId || freshT.codex?.sessionId || ''),
-          sessionId: resumeOut.sessionId || freshT.codex?.sessionId || '',
-          pid: resumeOut.pid,
-          pidStartedAt: resumeOut.pidStartedAt,
-          spawnCommand: resumeOut.spawnCommand,
-          turnSeq: resumeOut.turnSeq,
-          binaryPath: resumeOut.binaryPath || freshT.codex?.binaryPath || '',
-          model: resumeOut.model,
-          reasoningEffort: resumeOut.reasoningEffort,
-          sandboxMode: resumeOut.sandboxMode,
-          exitedTurnSeq: 0,
-          exitedAt: '',
-          exitCode: null,
-          exitSignal: '',
-          lastError: '',
-          abnormalExit: false,
-          abnormalAlerted: false,
-        };
-        if (resumeOut.modelDisplayName) freshT.modelDisplayName = resumeOut.modelDisplayName;
-        if (resumeOut.resolvedModel) freshT.resolvedModel = resumeOut.resolvedModel;
-        delete freshT.pendingModelSwitch;
-        if (String(freshT.lastSummary || '').startsWith('[Codex 异常退出]')) {
-          freshT.lastSummary = '';
-        }
-      });
+      const updatedThread = await persistFollowUpSendInDb(
+        db,
+        latestThread,
+        text,
+        now,
+        (freshT) => {
+          freshT.engine = 'codex';
+          freshT.codex = {
+            ...(freshT.codex || {}),
+            ...(resumeOut.backend ? { backend: resumeOut.backend } : {}),
+            ...(typeof resumeOut.fast === 'boolean' ? { fast: resumeOut.fast } : {}),
+            desktopUrl: resumeOut.desktopUrl || freshT.codex?.desktopUrl || buildCodexDesktopUrl(resumeOut.sessionId || freshT.codex?.sessionId || ''),
+            sessionId: resumeOut.sessionId || freshT.codex?.sessionId || '',
+            pid: resumeOut.pid,
+            pidStartedAt: resumeOut.pidStartedAt,
+            spawnCommand: resumeOut.spawnCommand,
+            turnSeq: resumeOut.turnSeq,
+            binaryPath: resumeOut.binaryPath || freshT.codex?.binaryPath || '',
+            model: resumeOut.model,
+            reasoningEffort: resumeOut.reasoningEffort,
+            sandboxMode: resumeOut.sandboxMode,
+            exitedTurnSeq: 0,
+            exitedAt: '',
+            exitCode: null,
+            exitSignal: '',
+            lastError: '',
+            abnormalExit: false,
+            abnormalAlerted: false,
+          };
+          if (resumeOut.modelDisplayName) freshT.modelDisplayName = resumeOut.modelDisplayName;
+          if (resumeOut.resolvedModel) freshT.resolvedModel = resumeOut.resolvedModel;
+          delete freshT.pendingModelSwitch;
+          if (String(freshT.lastSummary || '').startsWith('[Codex 异常退出]')) {
+            freshT.lastSummary = '';
+          }
+        },
+        normalizedQuotes,
+        persistedAttachments,
+        persistedSegments,
+      );
       return {
         ok: true,
         ...(resolvedSkill ? { triggeredSkill: resolvedSkill.command } : {}),
@@ -13330,12 +14684,39 @@ export async function sendThreadMessage({
     }
   }
 
+  const hasBinaryAttachments = validatedAttachments.binaryAttachments.length > 0;
+  if (hasBinaryAttachments && !resolveLsEndpoint()) {
+    const err = new Error(
+      'Binary media attachments require an active Antigravity Language Server connection (fail-closed; agentapi fallback cannot carry media).',
+    );
+    err.code = 'media_requires_ls';
+    err.statusCode = 503;
+    throw err;
+  }
+
   const override = await resolveModelOverrideForSend({
     model,
     modelEnum,
     modelOrAlias,
     modelDisplayName,
   });
+
+  if (hasBinaryAttachments) {
+    const targetModelInfo = await resolveAntigravityAttachmentModelInfo(t, override);
+    assertAttachmentsSupportedByEngineAndModel(validatedAttachments.binaryAttachments, {
+      engine: 'antigravity',
+      modelInfo: targetModelInfo,
+    });
+  }
+
+  const lsMediaItems = hasBinaryAttachments
+    ? validatedAttachments.binaryAttachments.map((att) => ({
+        mimeType: att.mimeType,
+        description: att.name || '',
+        inlineData: att.dataBase64,
+      }))
+    : [];
+  const persistedAttachments = validatedAttachments.metadata;
 
   if (override.hasOverride) {
     const cachedGenCount = threadModelCache.get(t.conversationId)?.genMetaCount;
@@ -13350,6 +14731,12 @@ export async function sendThreadMessage({
     const workerAgentSpec = resolveWorkerAgentSpecForConversation(t.conversationId, db);
     try {
       await sendUserCascadeMessage(t.conversationId, deliveredText, {
+        ...(hasExplicitSegments && deliverySegments.length > 0
+          ? { segments: deliverySegments }
+          : normalizedQuotes.length > 0
+            ? { quotes: normalizedQuotes }
+            : {}),
+        ...(lsMediaItems.length > 0 ? { media: lsMediaItems } : {}),
         model: override.modelId,
         modelEnum: override.modelEnum,
         modelOrAlias: override.modelOrAlias,
@@ -13375,33 +14762,42 @@ export async function sendThreadMessage({
     }
     let unarchivedInMutate = false;
     seenRunningThreadIds.add(t.threadId);
-    const updatedThread = await persistFollowUpSendInDb(db, t, text, now, (freshT) => {
-      if (freshT.archived || freshT.archivedAt) {
-        unarchivedInMutate = Boolean(freshT.archived);
-      }
-      const overrideAlias = String(override.modelOrAlias?.alias || '').trim();
-      const isPureAliasOverride = Boolean(
-        overrideAlias && !override.modelEnum && !override.modelId,
-      );
-      if (override.modelDisplayName) freshT.modelDisplayName = override.modelDisplayName;
-      if (override.modelId || override.modelEnum) {
-        freshT.resolvedModel = override.modelId || override.modelEnum;
-      } else {
-        freshT.resolvedModel = '';
-      }
-      freshT.modelEnum = override.modelEnum || '';
-      freshT.modelAlias = isPureAliasOverride ? overrideAlias : '';
-      freshT.modelSwitchBaselineGenCount = baselineGenMetaCount >= 0 ? baselineGenMetaCount : -1;
-      freshT.pendingModelSwitch = {
-        modelDisplayName: freshT.modelDisplayName || override.modelDisplayName,
-        resolvedModel:
-          override.modelId || override.modelEnum ? freshT.resolvedModel : '',
-        modelEnum: override.modelEnum || '',
-        ...(overrideAlias && !override.modelEnum ? { modelAlias: overrideAlias } : {}),
-        baselineGenMetaCount,
-        requestedAt: now,
-      };
-    });
+    const updatedThread = await persistFollowUpSendInDb(
+      db,
+      t,
+      text,
+      now,
+      (freshT) => {
+        if (freshT.archived || freshT.archivedAt) {
+          unarchivedInMutate = Boolean(freshT.archived);
+        }
+        const overrideAlias = String(override.modelOrAlias?.alias || '').trim();
+        const isPureAliasOverride = Boolean(
+          overrideAlias && !override.modelEnum && !override.modelId,
+        );
+        if (override.modelDisplayName) freshT.modelDisplayName = override.modelDisplayName;
+        if (override.modelId || override.modelEnum) {
+          freshT.resolvedModel = override.modelId || override.modelEnum;
+        } else {
+          freshT.resolvedModel = '';
+        }
+        freshT.modelEnum = override.modelEnum || '';
+        freshT.modelAlias = isPureAliasOverride ? overrideAlias : '';
+        freshT.modelSwitchBaselineGenCount = baselineGenMetaCount >= 0 ? baselineGenMetaCount : -1;
+        freshT.pendingModelSwitch = {
+          modelDisplayName: freshT.modelDisplayName || override.modelDisplayName,
+          resolvedModel:
+            override.modelId || override.modelEnum ? freshT.resolvedModel : '',
+          modelEnum: override.modelEnum || '',
+          ...(overrideAlias && !override.modelEnum ? { modelAlias: overrideAlias } : {}),
+          baselineGenMetaCount,
+          requestedAt: now,
+        };
+      },
+      normalizedQuotes,
+      persistedAttachments,
+      persistedSegments,
+    );
     if (unarchivedInMutate && !wasArchivedBefore) {
       await withSoftTimeout(
         updateConversation(t.conversationId, { archived: false }).catch(() => null),
@@ -13448,28 +14844,44 @@ export async function sendThreadMessage({
     const workerAgentSpec = resolvedFollowUpModel
       ? resolveWorkerAgentSpecForConversation(t.conversationId, db)
       : undefined;
-    const followUpSendOpts =
-      workerAgentSpec && resolvedFollowUpModel
+    const followUpSendOpts = {
+      ...(hasExplicitSegments && deliverySegments.length > 0
+        ? { segments: deliverySegments }
+        : normalizedQuotes.length > 0
+          ? { quotes: normalizedQuotes }
+          : {}),
+      ...(lsMediaItems.length > 0 ? { media: lsMediaItems } : {}),
+      ...(workerAgentSpec && resolvedFollowUpModel
         ? {
             modelEnum: resolvedFollowUpModel.modelEnum,
             modelOrAlias: resolvedFollowUpModel.modelOrAlias,
             customAgentSpec: workerAgentSpec,
           }
-        : {};
+        : {}),
+    };
     try {
       await sendUserCascadeMessage(t.conversationId, deliveredText, followUpSendOpts);
       delivered = true;
-    } catch {
+    } catch (sendErr) {
+      if (hasBinaryAttachments) {
+        throw sendErr;
+      }
       // Fall back to agentapi send-message when LS ConnectRPC send is unavailable/rejected
     }
   }
 
   if (!delivered) {
     const displayId = getThreadDisplayId(t);
+    const agentApiMessage =
+      hasExplicitSegments && deliverySegments.length > 0 && hasSegmentQuotes
+        ? formatSegmentsAsMarkdown(deliverySegments)
+        : normalizedQuotes.length > 0
+          ? formatQuotesAsMarkdown(normalizedQuotes, deliveredText)
+          : deliveredText;
     try {
       await invokeAgentApiSend({
         conversationId: t.conversationId,
-        message: deliveredText,
+        message: agentApiMessage,
         title: title || `Follow-up [${displayId}]`,
         projectId: t.projectId,
       });
@@ -13477,7 +14889,7 @@ export async function sendThreadMessage({
       if (t.projectId) {
         await invokeAgentApiSend({
           conversationId: t.conversationId,
-          message: deliveredText,
+          message: agentApiMessage,
           title: title || `Follow-up [${displayId}]`,
           projectId: '',
         });
@@ -13498,20 +14910,29 @@ export async function sendThreadMessage({
   }
   let unarchivedInMutate = false;
   seenRunningThreadIds.add(t.threadId);
-  const updatedThread = await persistFollowUpSendInDb(db, t, text, now, (freshT) => {
-    if (freshT.archived || freshT.archivedAt) {
-      unarchivedInMutate = Boolean(freshT.archived);
-    }
-    if (
-      delivered &&
-      !freshT.modelEnum &&
-      !freshT.pendingModelSwitch &&
-      (freshT.resolvedModel || '') === (t.resolvedModel || '') &&
-      resolvedFollowUpModel?.modelEnum
-    ) {
-      freshT.modelEnum = resolvedFollowUpModel.modelEnum;
-    }
-  });
+  const updatedThread = await persistFollowUpSendInDb(
+    db,
+    t,
+    text,
+    now,
+    (freshT) => {
+      if (freshT.archived || freshT.archivedAt) {
+        unarchivedInMutate = Boolean(freshT.archived);
+      }
+      if (
+        delivered &&
+        !freshT.modelEnum &&
+        !freshT.pendingModelSwitch &&
+        (freshT.resolvedModel || '') === (t.resolvedModel || '') &&
+        resolvedFollowUpModel?.modelEnum
+      ) {
+        freshT.modelEnum = resolvedFollowUpModel.modelEnum;
+      }
+    },
+    normalizedQuotes,
+    persistedAttachments,
+    persistedSegments,
+  );
   if (wasArchivedBefore || unarchivedInMutate) {
     threadModelCache.delete(updatedThread.conversationId);
     if (unarchivedInMutate && !wasArchivedBefore) {
@@ -13978,13 +15399,13 @@ async function handleCodexTurnExit({ threadId, turnSeq = 0, code = null, signal 
         if (!freshT.canceledAt) {
           freshT.runState = 'RUN_STATE_IDLE';
         }
-        const hasCompletedOutput = Boolean(act.lastCompletedAt || act.lastSummary);
+        const hasCompletedInTurn = Boolean(act.turnCompletedInCurrentTurn);
         const failed =
           !freshT.canceledAt &&
           (Boolean(act.hasTurnError) ||
             (code !== null && code !== undefined && Number(code) !== 0) ||
-            (Boolean(signal) && !hasCompletedOutput) ||
-            ((code === null || code === undefined) && !hasCompletedOutput));
+            Boolean(signal) ||
+            ((code === null || code === undefined) && !hasCompletedInTurn));
         if (failed) {
           freshT.codex.abnormalExit = true;
           const stderrTail = readCodexTurnStderrTail(
@@ -14016,9 +15437,11 @@ async function handleCodexTurnExit({ threadId, turnSeq = 0, code = null, signal 
         } else if (!freshT.canceledAt) {
           freshT.codex.abnormalExit = false;
           freshT.codex.lastError = '';
-          freshT.lastCompletedAt = act.lastCompletedAt || exitIso;
+          freshT.lastCompletedAt = act.turnCompletedAtInCurrentTurn || exitIso;
           if (act.lastSummary) {
             freshT.lastSummary = act.lastSummary;
+          } else if (String(freshT.lastSummary || '').startsWith('[Codex 异常退出]')) {
+            freshT.lastSummary = '';
           }
         }
         if (!freshT.updatedAt || exitIso > freshT.updatedAt) {
@@ -14079,7 +15502,7 @@ async function handleCodexTurnExit({ threadId, turnSeq = 0, code = null, signal 
     }
     return;
   }
-  if (Number(code) === 0 || latestT.lastCompletedAt) {
+  if ((code !== null && code !== undefined && Number(code) === 0) || latestT.lastCompletedAt) {
     const comp = getDefaultCodexAdapter().extractCompletion(latestT);
     if (comp.fullReport || latestT.lastSummary) {
       await syncCompletionToCoordinator({ threadId, force: false }).catch(() => {});
@@ -14120,6 +15543,102 @@ export function extractSideThreadRawOutput(thread, transcriptPath = '') {
     hasTurnError: false,
     lastError: '',
   };
+}
+
+/**
+ * Non-blocking lifecycle coordinator hook for task dossiers:
+ * 1) Layer 1 zero-token deterministic event timeline sync (only when dossier already exists)
+ * 2) Layer 2 throttled background AI auto-refresh scheduler (with anti-recursion + mode/cooldown/concurrency guards)
+ */
+async function handleLifecycleDossierAutoSync({
+  db = null,
+  scopeKey = '',
+  task = null,
+  taskKey = '',
+  thread = null,
+  eventKind = '',
+  eventKey = '',
+  summaryText = '',
+  worktreeRemoved = false,
+  nowIso = new Date().toISOString(),
+} = {}) {
+  try {
+    if (thread && isTaskDossierRefreshThread(thread)) {
+      return { ok: true, skipped: true, reason: 'internal_refresh_thread' };
+    }
+    const activeDb = db || openStoreDb();
+    const resolvedTaskKey = String(taskKey || task?.taskKey || thread?.taskId || '').trim();
+    if (!resolvedTaskKey) {
+      return { ok: true, skipped: true, reason: 'no_linked_task' };
+    }
+    const resolvedTask =
+      (task && task.taskKey === resolvedTaskKey ? task : null) ||
+      queryTasksByKeys(activeDb, [resolvedTaskKey])[resolvedTaskKey] ||
+      null;
+    if (!resolvedTask) {
+      return { ok: true, skipped: true, reason: 'task_not_found' };
+    }
+    const effScopeKey = normalizeTaskScopeKey(
+      scopeKey || resolvedTask.workspaceKey || thread?.workspaceKey || '',
+    );
+    if (!effScopeKey) {
+      return { ok: true, skipped: true, reason: 'unbound_scope' };
+    }
+    if (resolvedTask.workspaceKey && !isSameScopeKey(resolvedTask.workspaceKey, effScopeKey)) {
+      return { ok: true, skipped: true, reason: 'scope_mismatch' };
+    }
+
+    const coord = queryCoordinatorByScope(activeDb, effScopeKey);
+    const baseDir =
+      coord?.repoRoot ||
+      coord?.workspacePath ||
+      thread?.repoRoot ||
+      thread?.workspacePath ||
+      (isFilesystemPathKey(effScopeKey) ? effScopeKey : '') ||
+      '';
+    const repoRoot = coord?.repoRoot || thread?.repoRoot || baseDir;
+
+    let layer1 = null;
+    try {
+      layer1 = appendDeterministicDossierTimelineEvent({
+        db: activeDb,
+        task: resolvedTask,
+        taskKey: resolvedTaskKey,
+        thread,
+        eventKind,
+        eventKey,
+        summaryText,
+        worktreeRemoved: Boolean(worktreeRemoved),
+        baseDir,
+        repoRoot,
+        scopeKey: effScopeKey,
+        autoScaffold: false,
+        nowIso,
+      });
+    } catch {
+      layer1 = null;
+    }
+
+    let layer2 = null;
+    try {
+      if (typeof taskService?.maybeScheduleAutoDossierRefresh === 'function') {
+        layer2 = await taskService.maybeScheduleAutoDossierRefresh({
+          scopeKey: effScopeKey,
+          taskKey: resolvedTaskKey,
+          reason: eventKind,
+          thread,
+          worktreeRemoved: Boolean(worktreeRemoved),
+          nowMs: Date.parse(nowIso) || Date.now(),
+        });
+      }
+    } catch {
+      layer2 = null;
+    }
+
+    return { ok: true, layer1, layer2 };
+  } catch {
+    return { ok: false };
+  }
 }
 
 /**
@@ -14301,7 +15820,7 @@ export async function finalizeTaskDossierRefreshThread({
         isCodex &&
         (Boolean(rawOut.hasTurnError) ||
           codexExitedNonZero ||
-          (Boolean(exitSignal) && !rawOut.rawText));
+          Boolean(exitSignal));
       if (codexAbnormal) {
         finalStatus = 'failed';
         errorCode = 'codex_abnormal_exit';
@@ -14406,6 +15925,8 @@ export async function finalizeTaskDossierRefreshThread({
       localId: getThreadDisplayId(freshT) || freshT.localId || freshT.threadId,
       conversationId: freshT.conversationId || '',
       engine: isCodex ? 'codex' : 'antigravity',
+      triggerSource: freshT.dossierRefreshTriggerSource === 'auto' ? 'auto' : 'manual',
+      autoReason: String(freshT.dossierRefreshAutoReason || ''),
       startedAt: String(freshT.dossierRefreshStartedAt || freshT.createdAt || nowIso),
       finishedAt: nowIso,
       baseSha256: String(freshT.dossierBaseSha256 || ''),
@@ -14569,6 +16090,8 @@ export async function probeTaskDossierRefreshThread(threadId) {
           localId: getThreadDisplayId(t) || t.localId || t.threadId,
           conversationId: t.conversationId || '',
           engine: getThreadEngineType(t) === 'codex' ? 'codex' : 'antigravity',
+          triggerSource: t.dossierRefreshTriggerSource === 'auto' ? 'auto' : 'manual',
+          autoReason: String(t.dossierRefreshAutoReason || ''),
           startedAt: String(t.dossierRefreshStartedAt || t.createdAt || finishedAt),
           finishedAt,
           baseSha256: String(t.dossierBaseSha256 || ''),
@@ -14983,13 +16506,22 @@ export async function syncCompletionToCoordinator({
   // Persist completion & sync deduplication markers atomically ONLY AFTER delivery actually succeeded
   // AND ONLY IF the target Coordinator was not retired while delivery was in flight (P1-1).
   const completedAt = new Date().toISOString();
+  const completionToolSteps =
+    !isCodex && !(Number(completion.toolStepCount) > 0) && t.conversationId
+      ? Number(peekLiveActivity(t.conversationId, { runState: 'RUN_STATE_IDLE' })?.toolStepCount) || 0
+      : Number(completion.toolStepCount) || 0;
   const persistOut = await runInWriteTransactionAsync(db, (txDb) => {
     const freshT =
       queryThreadById(txDb, t.threadId, { includeTaskPrompt: true }) ||
       queryThreadByConversationId(txDb, t.conversationId, { includeTaskPrompt: true });
-    if (!freshT) return { targetRetiredDuringSend: false, currentCoordId: liveTargetCoordId };
+    if (!freshT) {
+      return { targetRetiredDuringSend: false, currentCoordId: liveTargetCoordId, persistedThread: null };
+    }
     if (nextGit) freshT.git = nextGit;
     if (completion.cardSummary) freshT.lastSummary = completion.cardSummary;
+    if (completionToolSteps > (Number(freshT.toolStepCount) || 0)) {
+      freshT.toolStepCount = completionToolSteps;
+    }
     freshT.runState = 'RUN_STATE_IDLE';
     freshT.hasPendingBgTask = false;
     freshT.activeTool = '';
@@ -15051,7 +16583,7 @@ export async function syncCompletionToCoordinator({
         ttlMs: CLAIM_STALE_MS,
       });
     }
-    return { targetRetiredDuringSend, currentCoordId };
+    return { targetRetiredDuringSend, currentCoordId, persistedThread: freshT };
   });
 
   if (persistOut?.targetRetiredDuringSend) {
@@ -15064,6 +16596,50 @@ export async function syncCompletionToCoordinator({
       deliveredCoordinatorId: liveTargetCoordId,
       coordinatorId: persistOut.currentCoordId,
     };
+  }
+
+  const syncedThreadRaw = persistOut?.persistedThread || latestT;
+  const syncedThread = syncedThreadRaw
+    ? {
+        ...syncedThreadRaw,
+        localId: syncedThreadRaw.localId || getThreadDisplayId(syncedThreadRaw) || displayId,
+      }
+    : null;
+  const syncedTaskId = String(syncedThread?.taskId || '').trim();
+  if (
+    syncedThread &&
+    !isTaskDossierRefreshThread(latestT) &&
+    !isTaskDossierRefreshThread(syncedThread) &&
+    syncedTaskId
+  ) {
+    const syncedTaskCandidate = queryTasksByKeys(db, [syncedTaskId])[syncedTaskId] || null;
+    const syncedTask =
+      syncedTaskCandidate &&
+      (!syncedThread.workspaceKey ||
+        !syncedTaskCandidate.workspaceKey ||
+        isSameScopeKey(syncedThread.workspaceKey, syncedTaskCandidate.workspaceKey))
+        ? syncedTaskCandidate
+        : null;
+    if (syncedTask) {
+      const compKeyPart =
+        completion.stepIndex >= 0 ? `step:${completion.stepIndex}` : `hash:${bodyHash}`;
+      const codexTurnPart =
+        isCodex && (syncedThread.codex?.exitedTurnSeq || syncedThread.codex?.turnSeq)
+          ? `:turn:${syncedThread.codex?.exitedTurnSeq || syncedThread.codex?.turnSeq}`
+          : '';
+      await handleLifecycleDossierAutoSync({
+        db,
+        scopeKey: syncedTask.workspaceKey || syncedThread.workspaceKey || '',
+        task: syncedTask,
+        taskKey: syncedTask.taskKey,
+        thread: syncedThread,
+        eventKind: 'thread_completed',
+        eventKey: `thread_completed:${syncedThread.threadId}:${compKeyPart}${codexTurnPart}`,
+        summaryText: syncedThread.lastSummary || completion.cardSummary || '',
+        worktreeRemoved: false,
+        nowIso: completedAt,
+      }).catch(() => {});
+    }
   }
 
   return { ok: true, synced: true, threadId: t.threadId, localId: displayId, coordinatorId: liveTargetCoordId };
@@ -15554,11 +17130,22 @@ export async function getThreadMessages({
       });
   let pendingMsgsUpdated = false;
   if (Array.isArray(t.pendingUserMessages) && t.pendingUserMessages.length > 0) {
-    const stillPending = parsed.items.filter((it) => it.pending).map((it) => ({
-      id: it.id,
-      text: it.text,
-      createdAt: it.createdAt,
-    }));
+    const stillPending = parsed.items
+      .filter((it) => it.pending)
+      .map((it) => {
+        const q = normalizeMessageQuotes(it.quotes);
+        const segs = normalizeMessageSegments(it.segments);
+        const hasSegQuotes = q.length > 0 || segs.some((s) => s.type === 'quote');
+        const atts = normalizeThreadAttachmentMetadata(it.attachments);
+        return {
+          id: it.id,
+          text: it.text,
+          createdAt: it.createdAt,
+          ...(q.length > 0 ? { quotes: q } : {}),
+          ...(hasSegQuotes && segs.length > 0 ? { segments: segs } : {}),
+          ...(atts.length > 0 ? { attachments: atts } : {}),
+        };
+      });
     if (stillPending.length !== t.pendingUserMessages.length) {
       t.pendingUserMessages = stillPending;
       pendingMsgsUpdated = true;
@@ -15851,6 +17438,553 @@ export async function getThreadMessages({
     stamp: fullStamp,
     thread: threadView,
     items: parsed.items,
+  };
+}
+
+const UNSAFE_CONTEXT_DETAIL_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function toNonNegContextInt(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return Math.round(num);
+}
+
+function round1Context(value) {
+  if (!Number.isFinite(value)) return 0;
+  return Math.round(value * 10) / 10;
+}
+
+function buildContextDetailError(statusCode, errorCode, error) {
+  return {
+    ok: false,
+    statusCode,
+    errorCode,
+    error,
+    locale: resolveAppLocale(),
+  };
+}
+
+function buildContextDetailFromUsage({
+  engine,
+  modelName = '',
+  usage = null,
+  basis = '',
+  truncationReason = '',
+  updatedAt = '',
+} = {}) {
+  const u = usage && typeof usage === 'object' ? usage : null;
+  const usedTokens = toNonNegContextInt(u?.contextTokens);
+  const estimatedTokensUsed = toNonNegContextInt(u?.estimatedTokensUsed);
+  const maxTokens = toNonNegContextInt(u?.compactLimit);
+  const percent =
+    maxTokens > 0 ? Math.min(100, Math.max(0, round1Context((usedTokens / maxTokens) * 100))) : null;
+  const remainingTokens = maxTokens > 0 ? Math.max(0, maxTokens - usedTokens) : 0;
+  const remainingPercent = percent !== null ? Math.max(0, round1Context(100 - percent)) : null;
+  const compactCount = toNonNegContextInt(u?.compactCount);
+
+  const hasTurnCache = u?.lastCacheReadTokens !== undefined && u?.lastCacheReadTokens !== null;
+  const hasTurnInput = u?.lastInputTokens !== undefined && u?.lastInputTokens !== null;
+  const turnCache = hasTurnCache ? toNonNegContextInt(u.lastCacheReadTokens) : 0;
+  const turnNew = hasTurnInput ? toNonNegContextInt(u.lastInputTokens) : 0;
+  const turnInTotal = turnCache + turnNew;
+  const cacheReadPercent =
+    turnInTotal > 0 ? round1Context((turnCache / turnInTotal) * 100) : null;
+  const newInputPercent =
+    cacheReadPercent !== null ? Math.max(0, round1Context(100 - cacheReadPercent)) : null;
+
+  const lastOutputTokens = toNonNegContextInt(u?.lastOutputTokens);
+  const thinkingOutputTokens = toNonNegContextInt(
+    u?.thinkingOutputTokens ?? u?.lastReasoningOutputTokens,
+  );
+  const responseOutputTokens =
+    u?.responseOutputTokens !== undefined && u?.responseOutputTokens !== null
+      ? toNonNegContextInt(u.responseOutputTokens)
+      : engine !== 'antigravity' && lastOutputTokens > 0
+        ? Math.max(0, lastOutputTokens - thinkingOutputTokens)
+        : 0;
+
+  const totalInputTokens = toNonNegContextInt(u?.totalInputTokens ?? u?.inputTokens);
+  const totalCacheReadTokens = toNonNegContextInt(u?.totalCacheReadTokens ?? u?.cacheReadTokens);
+  const totalOutputTokens = toNonNegContextInt(u?.totalOutputTokens ?? u?.outputTokens);
+  const totalTokens = toNonNegContextInt(u?.totalTokens);
+  const reasoningOutputTokens = toNonNegContextInt(
+    u?.reasoningOutputTokens ?? u?.totalThinkingOutputTokens,
+  );
+
+  const speedSampleCount = toNonNegContextInt(u?.speedSampleCount);
+  const speedSupported = engine === 'antigravity' && speedSampleCount > 0;
+
+  let resolvedBasis = String(basis || u?.usageBasis || '').trim();
+  if (!resolvedBasis) {
+    if (engine === 'antigravity') {
+      if (turnInTotal > 0) resolvedBasis = 'reported';
+      else if (u?.source === 'transcript' && usedTokens > 0) resolvedBasis = 'transcript';
+      else if (estimatedTokensUsed > 0) resolvedBasis = 'estimated';
+      else if (usedTokens > 0) resolvedBasis = 'reported';
+      else resolvedBasis = 'none';
+    } else if (usedTokens > 0) {
+      resolvedBasis = hasTurnCache || hasTurnInput ? 'last_turn' : 'turn_cumulative';
+    } else {
+      resolvedBasis = 'none';
+    }
+  }
+
+  return {
+    ok: true,
+    engine,
+    modelName: sanitizeModelDisplayText(modelName || ''),
+    context: {
+      usedTokens,
+      estimatedTokensUsed,
+      maxTokens,
+      percent,
+      remainingTokens,
+      remainingPercent,
+      compactCount,
+      truncationReason: sanitizeModelDisplayText(truncationReason || ''),
+      basis: resolvedBasis,
+    },
+    turnSplit: {
+      cacheReadTokens: turnCache,
+      cacheReadPercent,
+      newInputTokens: turnNew,
+      newInputPercent,
+      outputTokens: lastOutputTokens,
+      thinkingOutputTokens,
+      responseOutputTokens,
+    },
+    totals: {
+      totalTokens,
+      inputTokens: totalInputTokens,
+      cacheReadTokens: totalCacheReadTokens,
+      outputTokens: totalOutputTokens,
+      reasoningOutputTokens,
+    },
+    speed: {
+      supported: speedSupported,
+      latestTokPerSec: speedSupported ? Number(u?.latestTokPerSec) || 0 : 0,
+      avgTokPerSec: speedSupported ? Number(u?.avgTokPerSec) || 0 : 0,
+      windowTokPerSec: speedSupported ? Number(u?.windowTokPerSec) || 0 : 0,
+      latestTtftMs: speedSupported ? toNonNegContextInt(u?.latestTtftMs) : 0,
+      latestStreamingMs: speedSupported ? toNonNegContextInt(u?.latestStreamingMs) : 0,
+      sampleCount: speedSupported ? speedSampleCount : 0,
+    },
+    breakdown: {
+      supported: false,
+      totalTokens: 0,
+      groups: [],
+    },
+    updatedAt: updatedAt || new Date().toISOString(),
+  };
+}
+
+function extractManagedCodexTurnDetails(threadOrId) {
+  const { events } = loadCodexEvents(threadOrId, {
+    overrideEventsPath: getCodexEventsPath(threadOrId),
+  });
+  if (!Array.isArray(events) || events.length === 0) {
+    return null;
+  }
+  let lastTurnUsage = null;
+  let totalReasoningOutputTokens = 0;
+  let dropCompacts = 0;
+  let prevCtx = 0;
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i];
+    if (!ev || typeof ev !== 'object' || ev.type !== 'turn.completed') continue;
+    const u = ev.usage && typeof ev.usage === 'object' ? ev.usage : null;
+    if (!u) continue;
+    const rawInp = toNonNegContextInt(u.input_tokens);
+    const cache = toNonNegContextInt(u.cached_input_tokens ?? u.cache_read_tokens);
+    const out = toNonNegContextInt(u.output_tokens);
+    const reasoningOut = toNonNegContextInt(u.reasoning_output_tokens ?? u.reasoningOutputTokens);
+    totalReasoningOutputTokens += reasoningOut;
+    const ctxTok = Math.max(rawInp, cache);
+    if (ctxTok > 0) {
+      if (prevCtx > 0 && ctxTok < prevCtx * 0.72 && prevCtx - ctxTok > 30000) {
+        dropCompacts++;
+      }
+      prevCtx = ctxTok;
+    }
+    if (rawInp > 0 || cache > 0 || out > 0) {
+      lastTurnUsage = {
+        lastInputTokens: Math.max(0, rawInp - cache),
+        lastCacheReadTokens: cache,
+        lastOutputTokens: out,
+        lastReasoningOutputTokens: reasoningOut,
+        responseOutputTokens: Math.max(0, out - reasoningOut),
+      };
+    }
+  }
+  return {
+    lastTurnUsage,
+    totalReasoningOutputTokens,
+    dropCompacts,
+  };
+}
+
+/**
+ * On-demand read-only context window detail resolver for managed Antigravity threads,
+ * managed Codex CLI threads, and external native Codex CLI sessions (fail-closed scope).
+ */
+export async function getThreadContextDetailForScope({
+  threadId = '',
+  externalCodexSessionId = '',
+  workspacePath = '',
+  workspace = '',
+  workspaceKey = '',
+  scopeKey = '',
+  coordinatorId = '',
+  conversationId = '',
+  projectId = '',
+  sessionsDir = '',
+  codexHome = '',
+  stateDir = '',
+  forceRefresh = false,
+} = {}) {
+  if (
+    (threadId !== undefined && threadId !== null && typeof threadId !== 'string') ||
+    (externalCodexSessionId !== undefined &&
+      externalCodexSessionId !== null &&
+      typeof externalCodexSessionId !== 'string')
+  ) {
+    return buildContextDetailError(400, 'invalid_request', 'Invalid thread or session identifier.');
+  }
+
+  const cleanThreadId = String(threadId || '').trim();
+  const cleanExtSid = String(externalCodexSessionId || '').trim();
+  if (!cleanThreadId && !cleanExtSid) {
+    return buildContextDetailError(
+      400,
+      'invalid_request',
+      'Either threadId or externalCodexSessionId is required.',
+    );
+  }
+  if (cleanThreadId && cleanExtSid) {
+    return buildContextDetailError(
+      400,
+      'invalid_request',
+      'Provide either threadId or externalCodexSessionId, not both.',
+    );
+  }
+  if (cleanExtSid && !CODEX_SESSION_ID_RE.test(cleanExtSid)) {
+    return buildContextDetailError(400, 'invalid_session_id', 'Invalid Codex session ID format.');
+  }
+  if (
+    cleanThreadId &&
+    (/[\u0000-\u001f\x7f]/.test(cleanThreadId) ||
+      cleanThreadId.length > 256 ||
+      UNSAFE_CONTEXT_DETAIL_KEYS.has(cleanThreadId))
+  ) {
+    return buildContextDetailError(400, 'invalid_thread_id', 'Invalid threadId format.');
+  }
+
+  const rawWsKey = String(workspaceKey || scopeKey || '').trim();
+  if (rawWsKey === '*' || UNSAFE_CONTEXT_DETAIL_KEYS.has(rawWsKey)) {
+    return buildContextDetailError(
+      403,
+      'scope_required',
+      'Project scope is required (fail-closed) for context detail.',
+    );
+  }
+
+  if (cleanExtSid) {
+    const detail = await getExternalCodexSessionDetailAsync({
+      sessionId: cleanExtSid,
+      workspacePath,
+      workspace,
+      workspaceKey: rawWsKey,
+      scopeKey,
+      coordinatorId,
+      conversationId,
+      projectId,
+      sessionsDir,
+      codexHome,
+      stateDir,
+    });
+    if (!detail.ok) {
+      return buildContextDetailError(
+        detail.statusCode || 403,
+        detail.errorCode || 'external_codex_error',
+        detail.error || 'Failed to load external Codex session context.',
+      );
+    }
+    const sess = detail.session || {};
+    const extModelName = sess.model
+      ? formatCodexModelDisplay(sess.model, sess.reasoningEffort || '')
+      : '';
+    return {
+      ...buildContextDetailFromUsage({
+        engine: 'external_codex',
+        modelName: extModelName,
+        usage: sess.usage || null,
+        updatedAt: sess.updatedAt || sess.createdAt || new Date().toISOString(),
+      }),
+      locale: resolveAppLocale(),
+    };
+  }
+
+  const cleanWsPath = String(workspacePath || workspace || '').trim();
+  const cleanCoordId = String(coordinatorId || '').trim();
+  const cleanConvId = String(conversationId || '').trim();
+  const rawProjId = String(projectId || '').trim();
+  const cleanProjId = rawProjId && rawProjId !== 'outside-of-project' ? rawProjId : '';
+
+  if (!rawWsKey && !cleanWsPath && !cleanCoordId && !cleanConvId && !cleanProjId) {
+    return buildContextDetailError(
+      403,
+      'scope_required',
+      'Project scope is required (fail-closed) for thread context detail.',
+    );
+  }
+
+  const db = openStoreDb();
+  const dbCtx = { __isDbScopeContext: true, __db: db, coordinators: {} };
+  try {
+    assertNotRetiredCoordinator(dbCtx, {
+      coordinatorId: cleanCoordId,
+      conversationId: cleanConvId,
+    });
+  } catch (err) {
+    return buildContextDetailError(403, 'coordinator_retired', err.message);
+  }
+
+  let resolved;
+  try {
+    resolved = await resolveScopedThreadTarget({
+      threadId: cleanThreadId,
+      workspacePath: cleanWsPath,
+      workspaceKey: rawWsKey,
+      coordinatorId: cleanCoordId,
+      conversationId: cleanConvId,
+      projectId: cleanProjId,
+      requireScope: true,
+      reg: dbCtx,
+    });
+  } catch (err) {
+    const msg = String(err?.message || 'Failed to resolve thread.');
+    if (/Cross-project access denied/i.test(msg)) {
+      return buildContextDetailError(403, 'forbidden_cross_project', msg);
+    }
+    if (/not found/i.test(msg)) {
+      return buildContextDetailError(404, 'thread_not_found', msg);
+    }
+    return buildContextDetailError(403, 'scope_required', msg);
+  }
+
+  const t = resolved.thread;
+  const scope = resolved.scope;
+  const targetScopeKey = t?.workspaceKey || scope?.scopeKey || '';
+  if (!targetScopeKey) {
+    return buildContextDetailError(
+      403,
+      'scope_required',
+      `Unable to resolve project scope for thread "${cleanThreadId}" (fail-closed).`,
+    );
+  }
+  try {
+    assertScopedCallerIdentity(dbCtx, targetScopeKey, {
+      coordinatorId: cleanCoordId,
+      conversationId: cleanConvId,
+      thread: t,
+    });
+  } catch (err) {
+    return buildContextDetailError(403, 'forbidden_cross_project', err.message);
+  }
+
+  const engine = getThreadEngineType(t);
+  if (engine === 'codex') {
+    const codexAdapter = getDefaultCodexAdapter();
+    let effectiveUsage =
+      (!t.archived ? codexAdapter.extractUsage(t) : null) ||
+      t.usage ||
+      codexAdapter.extractUsage(t) ||
+      null;
+    if (effectiveUsage) {
+      effectiveUsage = {
+        ...effectiveUsage,
+        compactLimit:
+          toNonNegContextInt(effectiveUsage.compactLimit) ||
+          toNonNegContextInt(t.usage?.compactLimit),
+      };
+    }
+
+    const turnDetails = extractManagedCodexTurnDetails(t);
+    if (turnDetails?.lastTurnUsage) {
+      effectiveUsage = {
+        ...(effectiveUsage || {}),
+        ...turnDetails.lastTurnUsage,
+        reasoningOutputTokens: Math.max(
+          toNonNegContextInt(effectiveUsage?.reasoningOutputTokens),
+          turnDetails.totalReasoningOutputTokens,
+        ),
+        compactCount: Math.max(
+          toNonNegContextInt(effectiveUsage?.compactCount),
+          turnDetails.dropCompacts,
+        ),
+        usageBasis: effectiveUsage?.usageBasis || 'last_turn',
+      };
+    }
+
+    const codexSessionId = String(t.codex?.sessionId || '').trim();
+    const canProbeCodexRollout =
+      Boolean(codexSessionId && CODEX_SESSION_ID_RE.test(codexSessionId)) &&
+      Boolean(
+        sessionsDir ||
+          codexHome ||
+          String(process.env.CODEX_HOME || '').trim() ||
+          !isForbiddenHostStateDirGuardActive(),
+      );
+    if (canProbeCodexRollout) {
+      const repoRootCand = uriToPath(t.repoRoot || scope?.info?.mainRepoRoot || scope?.baseDir || t.workspacePath || '');
+      const wtSet = new Set();
+      const worktreePaths = [];
+      const pushWt = (p) => {
+        const clean = uriToPath(p);
+        if (!clean) return;
+        const norm = normalizeKey(clean);
+        if (wtSet.has(norm)) return;
+        wtSet.add(norm);
+        worktreePaths.push(clean);
+      };
+      if (t.worktreePath) pushWt(t.worktreePath);
+      if (repoRootCand) {
+        for (const wt of collectGitWorktreePathsFromDotGit(repoRootCand)) {
+          pushWt(wt);
+        }
+      }
+      try {
+        const rollout = await loadCodexRolloutUsageBySessionIdAsync({
+          sessionId: codexSessionId,
+          sessionsDir,
+          codexHome,
+          repoRoot: repoRootCand,
+          worktreePaths,
+        });
+        if (rollout.ok && rollout.usage) {
+          const ru = rollout.usage;
+          const baseTotal = toNonNegContextInt(effectiveUsage?.totalTokens);
+          const rolloutTotal = toNonNegContextInt(ru.totalTokens);
+          if (!effectiveUsage || rolloutTotal >= baseTotal) {
+            effectiveUsage = {
+              ...ru,
+              compactLimit:
+                toNonNegContextInt(ru.compactLimit) ||
+                toNonNegContextInt(effectiveUsage?.compactLimit),
+              source: effectiveUsage?.source || 'codex',
+            };
+          } else {
+            effectiveUsage = {
+              ...effectiveUsage,
+              compactLimit:
+                toNonNegContextInt(ru.compactLimit) ||
+                toNonNegContextInt(effectiveUsage.compactLimit),
+              reasoningOutputTokens: Math.max(
+                toNonNegContextInt(effectiveUsage.reasoningOutputTokens),
+                toNonNegContextInt(ru.reasoningOutputTokens),
+              ),
+              compactCount: Math.max(
+                toNonNegContextInt(effectiveUsage.compactCount),
+                toNonNegContextInt(ru.compactCount),
+              ),
+            };
+          }
+        }
+      } catch {
+        // Optional rollout enrichment is non-fatal; keep codex-events / persisted usage
+      }
+    }
+
+    const codexModelName =
+      sanitizeModelDisplayText(t.modelDisplayName || '') ||
+      (t.codex?.model || t.resolvedModel
+        ? formatCodexModelDisplay(
+            t.codex?.model || t.resolvedModel,
+            t.codex?.reasoningEffort || '',
+          )
+        : '');
+    return {
+      ...buildContextDetailFromUsage({
+        engine: 'codex',
+        modelName: codexModelName,
+        usage: effectiveUsage,
+        updatedAt: t.updatedAt || t.lastCompletedAt || t.createdAt || new Date().toISOString(),
+      }),
+      locale: resolveAppLocale(),
+    };
+  }
+
+  // Managed Antigravity thread
+  const fallbackModelName =
+    sanitizeModelDisplayText(t.modelDisplayName || '') ||
+    (t.resolvedModel ? formatModelDisplay(t.resolvedModel) : '') ||
+    (t.model && !isTierAlias(t.model) ? formatModelDisplay(t.model) : '');
+
+  const lsRes = t.conversationId
+    ? await getThreadContextDetail(t.conversationId, {
+        scopeKey: targetScopeKey,
+        timeoutMs: t.archived ? 1500 : 4000,
+        forceRefresh,
+      })
+    : { ok: false, hasMetadata: false, detail: null };
+
+  if (lsRes?.ok && lsRes.hasMetadata && lsRes.detail) {
+    const lsDisp = sanitizeModelDisplayText(lsRes.info?.displayName || '');
+    const lsModelId = lsRes.info?.responseModel || lsRes.info?.modelEnum || '';
+    let resolvedModelName = lsDisp;
+    if (!resolvedModelName) {
+      if (
+        fallbackModelName &&
+        lsModelId &&
+        isResolvedModelConsistentWithDisplay(fallbackModelName, lsModelId, getCachedModelConfigLookup())
+      ) {
+        resolvedModelName = fallbackModelName;
+      } else if (lsModelId) {
+        resolvedModelName = !/^MODEL_PLACEHOLDER_/i.test(lsModelId)
+          ? formatModelDisplay(lsModelId)
+          : fallbackModelName || lsModelId;
+      } else {
+        resolvedModelName = fallbackModelName || lsRes.detail.modelName || '';
+      }
+    }
+
+    let detailContext = lsRes.detail.context;
+    const persistedMax = toNonNegContextInt(t.usage?.compactLimit);
+    if (detailContext.maxTokens <= 0 && persistedMax > 0) {
+      const pct = Math.min(100, Math.max(0, round1Context((detailContext.usedTokens / persistedMax) * 100)));
+      detailContext = {
+        ...detailContext,
+        maxTokens: persistedMax,
+        percent: pct,
+        remainingTokens: Math.max(0, persistedMax - detailContext.usedTokens),
+        remainingPercent: Math.max(0, round1Context(100 - pct)),
+      };
+    }
+
+    return {
+      ok: true,
+      engine: 'antigravity',
+      modelName: sanitizeModelDisplayText(resolvedModelName),
+      context: detailContext,
+      turnSplit: lsRes.detail.turnSplit,
+      totals: lsRes.detail.totals,
+      speed: lsRes.detail.speed,
+      breakdown: lsRes.detail.breakdown,
+      updatedAt: t.updatedAt || lsRes.updatedAt || new Date().toISOString(),
+      locale: resolveAppLocale(),
+    };
+  }
+
+  const fallbackUsage =
+    t.usage || (t.conversationId ? extractTranscriptUsage(t.conversationId) : null) || null;
+  return {
+    ...buildContextDetailFromUsage({
+      engine: 'antigravity',
+      modelName: fallbackModelName,
+      usage: fallbackUsage,
+      updatedAt: t.updatedAt || t.lastCompletedAt || t.createdAt || new Date().toISOString(),
+    }),
+    locale: resolveAppLocale(),
   };
 }
 
@@ -18988,6 +21122,961 @@ export async function requestBatchArchiveWorktreesToCoordinator({
   }
 }
 
+const WORKTREE_MERGE_COOLDOWN_MS = 3500;
+const WORKTREE_MERGE_RECENT_MAX = 256;
+const worktreeMergeInFlight = new Set(); // `${stateDir}|${scopeKey}|${threadId}`
+const worktreeMergeRecent = new Map(); // `${stateDir}|${scopeKey}|${threadId}` -> { at, sig }
+const VALID_MERGE_STRATEGIES = new Set(['auto', 'merge', 'cherry-pick']);
+const MERGE_TARGET_BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$/;
+const MAX_MERGE_NOTE_LENGTH = 300;
+
+function pruneWorktreeMergeRecent(nowMs = Date.now()) {
+  for (const [key, entry] of worktreeMergeRecent.entries()) {
+    if (!entry || nowMs - Number(entry.at || 0) >= WORKTREE_MERGE_COOLDOWN_MS) {
+      worktreeMergeRecent.delete(key);
+    }
+  }
+  while (worktreeMergeRecent.size > WORKTREE_MERGE_RECENT_MAX) {
+    const oldestKey = worktreeMergeRecent.keys().next().value;
+    if (oldestKey === undefined) break;
+    worktreeMergeRecent.delete(oldestKey);
+  }
+}
+
+function buildWorktreeMergeError(statusCode, errorCode, error, extra = {}) {
+  const loc = normalizeLocaleTag(extra.locale) || normalizeLocaleTag(resolveAppLocale()) || 'en';
+  return {
+    ok: false,
+    action: 'thread_worktree_merge_request',
+    statusCode,
+    errorCode,
+    error,
+    ...extra,
+    locale: loc,
+  };
+}
+
+/**
+ * Strictly validates a merge target branch name against Git ref semantics and command/shell
+ * injection vectors, and rejects merging a branch into itself.
+ */
+export function validateMergeTargetBranchName(rawBranch, sourceBranch = '', { locale = '' } = {}) {
+  const loc = normalizeLocaleTag(locale) || normalizeLocaleTag(resolveAppLocale()) || 'en';
+  const invalidMsg = (detailZhCn, detailZhTw, detailEn) => ({
+    ok: false,
+    errorCode: 'invalid_target_branch',
+    error: loc === 'zh-CN' ? detailZhCn : loc === 'zh-TW' ? detailZhTw : detailEn,
+  });
+
+  if (typeof rawBranch !== 'string' || /[\u0000-\u001f\x7f]/.test(rawBranch)) {
+    return invalidMsg(
+      '目标分支名称格式无效（含非法控制字符或非字符串）。',
+      '目標分支名稱格式無效（含非法控制字元或非字串）。',
+      'Invalid target branch name (must be a clean single-line branch name).',
+    );
+  }
+
+  const branch = rawBranch.trim();
+  if (!branch || branch.length > 120) {
+    return invalidMsg(
+      '目标分支名称不能为空且长度不能超过 120 个字符。',
+      '目標分支名稱不可為空且長度不可超過 120 個字元。',
+      'Target branch name must be 1 to 120 characters long.',
+    );
+  }
+
+  if (branch.startsWith('-') || !MERGE_TARGET_BRANCH_RE.test(branch)) {
+    return invalidMsg(
+      '目标分支名称包含非法字符或以 "-" 开头，仅允许字母、数字及 . _ / -。',
+      '目標分支名稱包含非法字元或以 "-" 開頭，僅允許字母、數字與 . _ / -。',
+      'Target branch name contains disallowed characters or starts with "-".',
+    );
+  }
+
+  if (branch.includes('..') || branch.includes('//') || branch.includes('/.')) {
+    return invalidMsg(
+      '目标分支名称不能包含 ".."、"//" 或 "/."。',
+      '目標分支名稱不可包含 ".."、"//" 或 "/."。',
+      'Target branch name must not contain "..", "//", or "/.".',
+    );
+  }
+
+  const segs = branch.split('/');
+  if (segs.some((s) => !s || s.startsWith('.') || s.endsWith('.') || s.endsWith('.lock'))) {
+    return invalidMsg(
+      '目标分支名称不符合 Git 分支命名规范（不能以 "/"、"." 或 ".lock" 结尾）。',
+      '目標分支名稱不符合 Git 分支命名規範（不可為 "/"、"." 或 ".lock" 結尾）。',
+      'Target branch name violates Git ref rules (cannot end with "/", ".", or ".lock").',
+    );
+  }
+
+  if (branch.toUpperCase() === 'HEAD' || /^refs\//i.test(branch)) {
+    return invalidMsg(
+      '目标分支名称不能为 "HEAD" 或以 "refs/" 开头。',
+      '目標分支名稱不可為 "HEAD" 或以 "refs/" 開頭。',
+      'Target branch name cannot be "HEAD" or start with "refs/".',
+    );
+  }
+
+  const cleanSource = typeof sourceBranch === 'string' ? sourceBranch.trim() : '';
+  if (cleanSource && cleanSource !== 'HEAD' && branch === cleanSource) {
+    return {
+      ok: false,
+      errorCode: 'same_branch',
+      error:
+        loc === 'zh-CN'
+          ? `目标分支 "${branch}" 不能与当前源分支相同。`
+          : loc === 'zh-TW'
+            ? `目標分支 "${branch}" 不可與目前源分支相同。`
+            : `Target branch "${branch}" cannot be the same as the source branch.`,
+    };
+  }
+
+  return { ok: true, branch };
+}
+
+function mapWorktreeMergeScopeError(err, db, rawInputs, loc) {
+  const msg = String(err?.message || 'Unauthorized worktree merge request.');
+  if (/retired/i.test(msg)) {
+    return buildWorktreeMergeError(403, 'coordinator_retired', msg, { locale: loc });
+  }
+  if (/No active Coordinator/i.test(msg)) {
+    return buildWorktreeMergeError(403, 'no_coordinator', msg, { locale: loc });
+  }
+  if (/worker thread|Worker Thread/i.test(msg)) {
+    return buildWorktreeMergeError(403, 'worker_session_forbidden', msg, { locale: loc });
+  }
+  if (/Target coordinator .* does not match/i.test(msg)) {
+    const rawCoord = String(rawInputs?.rawCoordId || '').trim();
+    if (
+      rawCoord &&
+      queryThreadByConversationId(db, rawCoord, { includeTaskPrompt: false }) &&
+      !queryCoordinatorByConversationId(db, rawCoord)
+    ) {
+      return buildWorktreeMergeError(403, 'worker_session_forbidden', msg, { locale: loc });
+    }
+    if (rawCoord && queryCoordinatorByConversationId(db, rawCoord)) {
+      return buildWorktreeMergeError(403, 'forbidden_cross_project', msg, { locale: loc });
+    }
+    return buildWorktreeMergeError(403, 'coordinator_mismatch', msg, { locale: loc });
+  }
+  if (/Cross-project access denied|Unrecognized or out-of-scope/i.test(msg)) {
+    return buildWorktreeMergeError(403, 'forbidden_cross_project', msg, { locale: loc });
+  }
+  if (/Project scope is required|Unable to resolve project scope/i.test(msg)) {
+    return buildWorktreeMergeError(403, 'scope_required', msg, { locale: loc });
+  }
+  if (/not found/i.test(msg)) {
+    return buildWorktreeMergeError(404, 'thread_not_found', msg, { locale: loc });
+  }
+  return buildWorktreeMergeError(403, 'scope_required', msg, { locale: loc });
+}
+
+function buildWorktreeMergeCoordinatorPrompt({
+  displayId,
+  title,
+  sourceBranch,
+  worktreePath,
+  lastCommit,
+  aheadCount,
+  dirtyCount,
+  targetBranch,
+  repoRoot,
+  mainBranch,
+  mainDirtyCount,
+  mergeStrategy,
+  note,
+  locale,
+}) {
+  const loc = locale === 'zh-CN' || locale === 'zh-TW' ? locale : 'en';
+  const safeDisplayId = sanitizeSingleLineProtocolField(displayId || '', 80);
+  const safeTitle = sanitizeSingleLineProtocolField(title || safeDisplayId, 120);
+  const safeSourceBranch = sanitizeSingleLineProtocolField(sourceBranch || '', 120);
+  const safeWorktreePath = sanitizeSingleLineProtocolField(worktreePath || '', 260);
+  const safeLastCommit = sanitizeSingleLineProtocolField(lastCommit || '', 180);
+  const safeTargetBranch = sanitizeSingleLineProtocolField(targetBranch || '', 120);
+  const safeRepoRoot = sanitizeSingleLineProtocolField(repoRoot || '', 260);
+  const safeMainBranch = sanitizeSingleLineProtocolField(mainBranch || '', 120);
+  const safeStrategy = sanitizeSingleLineProtocolField(mergeStrategy || 'auto', 32);
+  const quotedNote = note ? formatQuotedCustomInstruction(note) : '';
+  const nAhead = Number(aheadCount) || 0;
+  const nDirty = Number(dirtyCount) || 0;
+  const nMainDirty = Number(mainDirtyCount) || 0;
+
+  if (loc === 'zh-CN') {
+    const strategyDesc =
+      safeStrategy === 'cherry-pick'
+        ? '使用 git cherry-pick 线性摘取提交'
+        : safeStrategy === 'merge'
+          ? '使用 git merge 合入源分支'
+          : '优先线性合入（cherry-pick 或 --ff-only / --no-ff）';
+    const mainCleanText =
+      nMainDirty > 0 ? `存在 ${nMainDirty} 处未提交改动（请勿覆盖）` : '工作区干净';
+    const step1 =
+      nDirty > 0
+        ? `  1. 先在隔离 Worktree 内用 \`git status\` / \`git diff\` 审查全部 ${nDirty} 处未提交改动，确认无误后在源分支 \`${safeSourceBranch || 'HEAD'}\` 提交，严禁丢弃未提交改动。`
+        : `  1. 隔离 Worktree 已确认干净（0 处未提交改动），准备将源分支 \`${safeSourceBranch || 'HEAD'}\` 的 +${nAhead} 个待合入提交合入目标分支 \`${safeTargetBranch}\`。`;
+    const step2 = `  2. 操作主仓前核查当前分支与工作区状态，确保不覆盖或丢失主仓未提交修改${nMainDirty > 0 ? `（主仓当前有 ${nMainDirty} 处未提交改动，切分支或合入前务必妥善保护）` : ''}。`;
+    const step3 = `  3. 按策略 \`${safeStrategy}\`（${strategyDesc}）将改动合入目标分支 \`${safeTargetBranch}\`；如遇代码或业务逻辑冲突，立即暂停并请示用户，切勿强行覆盖。`;
+    const step4 = '  4. 合入完成后在目标分支运行必要的语法检查、单测与 `git diff --check` 校验。';
+    const step5 =
+      '  5. 严禁自动执行 `git push`；合入后保留 Worktree 与分支待用户验收（切勿提前调用 `archive_thread`），也切勿调用 `dispatch_thread` 重复派发任务；完成后向用户简洁汇报合入提交与校验结果。';
+    return {
+      sendTitle: sanitizeSingleLineProtocolField(
+        `[看板合入] ${safeDisplayId} (${safeSourceBranch || 'HEAD'} -> ${safeTargetBranch})`,
+        160,
+      ),
+      message: [
+        '[BOARD_MERGE_REQUEST] 用户已在 APT 看板点击 Worktree 线程「合入」，请求安全集成以下隔离分支：',
+        `- 工作线程: \`${safeDisplayId}\`（${safeTitle}）`,
+        `- 源分支: \`${safeSourceBranch || '(detached HEAD)'}\` | 隔离 Worktree: \`${safeWorktreePath}\``,
+        `- 实时 Git 状态: \`+${nAhead}\` 个待合入提交，\`${nDirty}\` 处未提交改动${safeLastCommit ? ` | 最新提交: \`${safeLastCommit}\`` : ''}`,
+        `- 目标分支: \`${safeTargetBranch}\` | 合入策略: \`${safeStrategy}\``,
+        `- 主仓路径: \`${safeRepoRoot}\` | 主仓当前分支: \`${safeMainBranch || '(detached HEAD)'}\`（${mainCleanText}）`,
+        quotedNote ? `- 用户备注:\n${quotedNote}` : '',
+        '- 执行步骤与安全红线：',
+        step1,
+        step2,
+        step3,
+        step4,
+        step5,
+      ]
+        .filter(Boolean)
+        .join('\n'),
+    };
+  }
+
+  if (loc === 'zh-TW') {
+    const strategyDesc =
+      safeStrategy === 'cherry-pick'
+        ? '使用 git cherry-pick 線性摘取提交'
+        : safeStrategy === 'merge'
+          ? '使用 git merge 合併源分支'
+          : '優先線性合併（cherry-pick 或 --ff-only / --no-ff）';
+    const mainCleanText =
+      nMainDirty > 0 ? `存在 ${nMainDirty} 處未提交改動（請勿覆蓋）` : '工作區乾淨';
+    const step1 =
+      nDirty > 0
+        ? `  1. 先在隔離 Worktree 內用 \`git status\` / \`git diff\` 審查全部 ${nDirty} 處未提交改動，確認無誤後在源分支 \`${safeSourceBranch || 'HEAD'}\` 提交，嚴禁丟棄未提交改動。`
+        : `  1. 隔離 Worktree 已確認乾淨（0 處未提交改動），準備將源分支 \`${safeSourceBranch || 'HEAD'}\` 的 +${nAhead} 個待合併提交合併至目標分支 \`${safeTargetBranch}\`。`;
+    const step2 = `  2. 操作主倉前核查目前分支與工作區狀態，確保不覆蓋或遺失主倉未提交修改${nMainDirty > 0 ? `（主倉目前有 ${nMainDirty} 處未提交改動，切換分支或合併前務必妥善保護）` : ''}。`;
+    const step3 = `  3. 依策略 \`${safeStrategy}\`（${strategyDesc}）將改動合併至目標分支 \`${safeTargetBranch}\`；如遇程式碼或業務邏輯衝突，立即暫停並請示使用者，切勿強行覆蓋。`;
+    const step4 = '  4. 合併完成後在目標分支執行必要的語法檢查、單元測試與 `git diff --check` 校驗。';
+    const step5 =
+      '  5. 嚴禁自動執行 `git push`；合併後保留 Worktree 與分支待使用者驗收（切勿提前呼叫 `archive_thread`），也切勿呼叫 `dispatch_thread` 重複派發任務；完成後向使用者簡潔回報合併提交與校驗結果。';
+    return {
+      sendTitle: sanitizeSingleLineProtocolField(
+        `[看板合併] ${safeDisplayId} (${safeSourceBranch || 'HEAD'} -> ${safeTargetBranch})`,
+        160,
+      ),
+      message: [
+        '[BOARD_MERGE_REQUEST] 使用者已在 APT 看板點擊 Worktree 執行緒「合併」，請求安全整合以下隔離分支：',
+        `- 工作執行緒: \`${safeDisplayId}\`（${safeTitle}）`,
+        `- 源分支: \`${safeSourceBranch || '(detached HEAD)'}\` | 隔離 Worktree: \`${safeWorktreePath}\``,
+        `- 即時 Git 狀態: \`+${nAhead}\` 個待合併提交，\`${nDirty}\` 處未提交改動${safeLastCommit ? ` | 最新提交: \`${safeLastCommit}\`` : ''}`,
+        `- 目標分支: \`${safeTargetBranch}\` | 合併策略: \`${safeStrategy}\``,
+        `- 主倉路徑: \`${safeRepoRoot}\` | 主倉目前分支: \`${safeMainBranch || '(detached HEAD)'}\`（${mainCleanText}）`,
+        quotedNote ? `- 使用者備註:\n${quotedNote}` : '',
+        '- 執行步驟與安全紅線：',
+        step1,
+        step2,
+        step3,
+        step4,
+        step5,
+      ]
+        .filter(Boolean)
+        .join('\n'),
+    };
+  }
+
+  const strategyDesc =
+    safeStrategy === 'cherry-pick'
+      ? 'integrate commits linearly via git cherry-pick'
+      : safeStrategy === 'merge'
+        ? 'integrate source branch via git merge'
+        : 'integrate linearly (git cherry-pick or --ff-only / --no-ff)';
+  const mainCleanText =
+    nMainDirty > 0 ? `${nMainDirty} uncommitted change(s) (do NOT overwrite)` : 'clean';
+  const step1 =
+    nDirty > 0
+      ? `  1. First inspect all ${nDirty} uncommitted change(s) inside the isolated Worktree with \`git status\` / \`git diff\`, and commit them on source branch \`${safeSourceBranch || 'HEAD'}\` once verified; NEVER discard uncommitted changes.`
+      : `  1. The isolated Worktree is verified clean (0 uncommitted changes); prepare to integrate +${nAhead} pending commit(s) from source branch \`${safeSourceBranch || 'HEAD'}\` into target branch \`${safeTargetBranch}\`.`;
+  const step2 = `  2. Before modifying the main checkout, inspect its branch and working tree so uncommitted changes in the main repo are NEVER overwritten or lost${nMainDirty > 0 ? ` (${nMainDirty} uncommitted change(s) currently present in main repo; protect them before switching or merging)` : ''}.`;
+  const step3 = `  3. Integrate into target branch \`${safeTargetBranch}\` using strategy \`${safeStrategy}\` (${strategyDesc}); if any merge or business-logic conflict occurs, pause immediately and ask the user instead of forcing.`;
+  const step4 =
+    '  4. After merging into the target branch, run necessary verification checks (syntax checks, unit tests, and `git diff --check`).';
+  const step5 =
+    '  5. NEVER run `git push` automatically; keep the Worktree and source branch intact after merging for user acceptance (do NOT call `archive_thread` prematurely), and do NOT call `dispatch_thread` to re-dispatch; summarize the merged commit and verification results back to the user.';
+  return {
+    sendTitle: sanitizeSingleLineProtocolField(
+      `[Board Merge] ${safeDisplayId} (${safeSourceBranch || 'HEAD'} -> ${safeTargetBranch})`,
+      160,
+    ),
+    message: [
+      '[BOARD_MERGE_REQUEST] The user clicked "Merge" for a Worktree thread on the APT board and requested safely integrating this isolated branch:',
+      `- Worker Thread: \`${safeDisplayId}\` (${safeTitle})`,
+      `- Source Branch: \`${safeSourceBranch || '(detached HEAD)'}\` | Isolated Worktree: \`${safeWorktreePath}\``,
+      `- Live Git Status: \`+${nAhead}\` commit(s) ahead, \`${nDirty}\` uncommitted change(s)${safeLastCommit ? ` | Latest Commit: \`${safeLastCommit}\`` : ''}`,
+      `- Target Branch: \`${safeTargetBranch}\` | Merge Strategy: \`${safeStrategy}\``,
+      `- Main Repo: \`${safeRepoRoot}\` | Current Main Branch: \`${safeMainBranch || '(detached HEAD)'}\` (${mainCleanText})`,
+      quotedNote ? `- User Note:\n${quotedNote}` : '',
+      '- Execution Steps & Guardrails:',
+      step1,
+      step2,
+      step3,
+      step4,
+      step5,
+    ]
+      .filter(Boolean)
+      .join('\n'),
+  };
+}
+
+/**
+ * Validates scope/coordinator authority, target branch whitelist & existence, live idle & git state,
+ * prevents reentrancy/TOCTOU races, and delivers a self-contained [BOARD_MERGE_REQUEST] instruction
+ * to the active Coordinator conversation.
+ */
+export async function requestWorktreeMergeToCoordinator(input = {}) {
+  const safeInput = input && typeof input === 'object' ? input : {};
+  const loc = normalizeLocaleTag(safeInput.locale) || normalizeLocaleTag(resolveAppLocale()) || 'en';
+
+  // Guardrail 1: Fail-closed raw scope validation
+  if (
+    safeInput.scopeKey &&
+    safeInput.workspaceKey &&
+    !isSameScopeKey(String(safeInput.scopeKey), String(safeInput.workspaceKey))
+  ) {
+    return buildWorktreeMergeError(
+      403,
+      'forbidden_cross_project',
+      'Cross-project access denied: scopeKey and workspaceKey refer to different scopes.',
+      { locale: loc },
+    );
+  }
+  let rawInputs;
+  try {
+    rawInputs = parseAndValidateRawScopeInputs(safeInput, 'worktree merge request');
+  } catch (err) {
+    return buildWorktreeMergeError(
+      403,
+      'scope_required',
+      err?.message || 'Project scope is required for worktree merge request (fail-closed).',
+      { locale: loc },
+    );
+  }
+  const { rawWsPath, rawWsKey, rawCoordId, rawConvId, rawProjId } = rawInputs;
+  if (rawWsPath && !parseStrictWorkspaceInput(rawWsPath)) {
+    return buildWorktreeMergeError(
+      400,
+      'invalid_workspace',
+      `Invalid workspacePath "${rawWsPath}" for worktree merge request (fail-closed).`,
+      { locale: loc },
+    );
+  }
+  if (rawWsKey && !normalizeScopeKeyForMatch(rawWsKey)) {
+    return buildWorktreeMergeError(
+      400,
+      'invalid_workspace_key',
+      `Invalid workspaceKey "${rawWsKey}" for worktree merge request (fail-closed).`,
+      { locale: loc },
+    );
+  }
+  try {
+    if (rawCoordId) assertValidConversationIdFormat(rawCoordId, 'coordinatorId');
+    if (rawConvId) assertValidConversationIdFormat(rawConvId, 'conversationId');
+  } catch (err) {
+    return buildWorktreeMergeError(400, 'invalid_request', err?.message || 'Invalid conversation ID format.', {
+      locale: loc,
+    });
+  }
+
+  // Guardrail 2: Coordinator authority, retirement, cross-project, and worker impersonation checks
+  const db = openStoreDb();
+  const dbCtx = { __isDbScopeContext: true, __db: db, coordinators: {}, threads: {}, tasks: {} };
+  if (
+    rawCoordId &&
+    queryThreadByConversationId(db, rawCoordId, { includeTaskPrompt: false }) &&
+    !queryCoordinatorByConversationId(db, rawCoordId)
+  ) {
+    return buildWorktreeMergeError(
+      403,
+      'worker_session_forbidden',
+      `Conversation "${rawCoordId}" is a Worker Thread session and cannot act as Coordinator.`,
+      { locale: loc },
+    );
+  }
+  if (
+    !rawWsPath &&
+    !rawWsKey &&
+    !rawCoordId &&
+    !rawProjId &&
+    rawConvId &&
+    queryThreadByConversationId(db, rawConvId, { includeTaskPrompt: false }) &&
+    !queryCoordinatorByConversationId(db, rawConvId)
+  ) {
+    return buildWorktreeMergeError(
+      403,
+      'worker_session_forbidden',
+      `Worker Thread conversation "${rawConvId}" cannot authorize worktree merge request without project scope.`,
+      { locale: loc },
+    );
+  }
+
+  let auth;
+  try {
+    assertNotRetiredCoordinator(dbCtx, {
+      coordinatorId: rawCoordId,
+      conversationId: rawConvId,
+    });
+    const initialScope = await resolveProjectScope({
+      workspacePath: rawWsPath,
+      conversationId: rawConvId || rawCoordId,
+      coordinatorId: rawCoordId,
+      projectId: rawProjId,
+      reg: dbCtx,
+    });
+    auth = await finalizeAuthorizedCoordinatorScope({
+      reg: dbCtx,
+      scope: initialScope,
+      ...rawInputs,
+      rejectWorkerTarget: true,
+      actionLabel: 'worktree merge request',
+    });
+  } catch (err) {
+    return mapWorktreeMergeScopeError(err, db, rawInputs, loc);
+  }
+  const { scope, coordRecord, registeredCoordId } = auth;
+
+  // Guardrail 3: Scoped single-thread resolution and thread type guards
+  if (
+    safeInput.threadId !== undefined &&
+    safeInput.threadId !== null &&
+    typeof safeInput.threadId !== 'string'
+  ) {
+    return buildWorktreeMergeError(400, 'invalid_thread_id', 'Invalid threadId format.', {
+      locale: loc,
+    });
+  }
+  const cleanThreadId = String(safeInput.threadId || '').trim();
+  if (!cleanThreadId) {
+    return buildWorktreeMergeError(400, 'invalid_request', '`threadId` is required.', {
+      locale: loc,
+    });
+  }
+  if (
+    /[\u0000-\u001f\x7f]/.test(cleanThreadId) ||
+    cleanThreadId.length > 256 ||
+    UNSAFE_CONTEXT_DETAIL_KEYS.has(cleanThreadId)
+  ) {
+    return buildWorktreeMergeError(400, 'invalid_thread_id', 'Invalid threadId format.', {
+      locale: loc,
+    });
+  }
+
+  let resolved;
+  try {
+    resolved = await resolveScopedThreadTarget({
+      threadId: cleanThreadId,
+      workspacePath: rawWsPath,
+      workspaceKey: rawWsKey,
+      coordinatorId: rawCoordId,
+      conversationId: rawConvId,
+      projectId: rawProjId,
+      requireScope: true,
+      reg: dbCtx,
+    });
+  } catch (err) {
+    return mapWorktreeMergeScopeError(err, db, rawInputs, loc);
+  }
+  if (resolved.scope?.scopeKey && !isSameScopeKey(resolved.scope.scopeKey, scope.scopeKey)) {
+    return buildWorktreeMergeError(
+      403,
+      'forbidden_cross_project',
+      `Cross-project access denied: thread belongs to "${resolved.scope.scopeKey}" instead of "${scope.scopeKey}".`,
+      { locale: loc },
+    );
+  }
+  const t = decorateThreadRecord(resolved.thread, dbCtx, new Map());
+  if (t.archived) {
+    return buildWorktreeMergeError(
+      400,
+      'thread_archived',
+      `Thread "${getThreadDisplayId(t) || t.threadId}" is already archived.`,
+      { locale: loc },
+    );
+  }
+  if (isTaskDossierRefreshThread(t)) {
+    return buildWorktreeMergeError(
+      403,
+      'internal_thread',
+      `Internal background thread "${t.threadId}" cannot be merged.`,
+      { locale: loc },
+    );
+  }
+
+  const rawWtPath = String(t.worktreePath || '').trim();
+  const baseRepoRoot =
+    scope.info?.mainRepoRoot || scope.info?.repoRoot || coordRecord?.repoRoot || t.repoRoot || scope.baseDir || '';
+  if (!rawWtPath || (baseRepoRoot && normalizeKey(rawWtPath) === normalizeKey(baseRepoRoot))) {
+    return buildWorktreeMergeError(
+      400,
+      'not_worktree_thread',
+      `Thread "${getThreadDisplayId(t) || t.threadId}" is not an isolated Worktree thread.`,
+      { locale: loc },
+    );
+  }
+
+  // Guardrail 4: In-flight concurrency guard
+  const lockKey = `${getStateDir()}|${scope.scopeKey}|${t.threadId}`;
+  if (worktreeMergeInFlight.has(lockKey)) {
+    return buildWorktreeMergeError(
+      409,
+      'in_progress',
+      loc === 'zh-CN'
+        ? '该 Worktree 的合入请求正在发送中，请勿重复点击。'
+        : loc === 'zh-TW'
+          ? '該 Worktree 的合併請求正在傳送中，請勿重複點擊。'
+          : 'A merge request is already in progress for this Worktree thread.',
+      { deduplicated: true, inProgress: true, locale: loc },
+    );
+  }
+
+  worktreeMergeInFlight.add(lockKey);
+  try {
+    // Guardrail 5: Parameter whitelist + live runtime & Git double-checks inside lock
+    if (
+      safeInput.mergeStrategy !== undefined &&
+      safeInput.mergeStrategy !== null &&
+      typeof safeInput.mergeStrategy !== 'string'
+    ) {
+      return buildWorktreeMergeError(
+        400,
+        'invalid_merge_strategy',
+        'Invalid mergeStrategy: expected auto, merge, or cherry-pick.',
+        { locale: loc },
+      );
+    }
+    const rawStrategy = typeof safeInput.mergeStrategy === 'string' ? safeInput.mergeStrategy.trim() : '';
+    const normalizedStrategy = rawStrategy === '' ? 'auto' : rawStrategy;
+    if (!VALID_MERGE_STRATEGIES.has(normalizedStrategy)) {
+      return buildWorktreeMergeError(
+        400,
+        'invalid_merge_strategy',
+        `Unsupported mergeStrategy "${normalizedStrategy}": expected auto, merge, or cherry-pick.`,
+        { locale: loc },
+      );
+    }
+
+    if (safeInput.note !== undefined && safeInput.note !== null && typeof safeInput.note !== 'string') {
+      return buildWorktreeMergeError(400, 'invalid_note', 'Invalid note: expected a string.', {
+        locale: loc,
+      });
+    }
+    const rawNote = typeof safeInput.note === 'string' ? safeInput.note : '';
+    if (rawNote.length > 2000) {
+      return buildWorktreeMergeError(
+        400,
+        'invalid_note',
+        `Merge note must not exceed ${MAX_MERGE_NOTE_LENGTH} characters.`,
+        { locale: loc },
+      );
+    }
+    const cleanNote = rawNote.replace(/\u0000/g, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+    if (cleanNote.length > MAX_MERGE_NOTE_LENGTH) {
+      return buildWorktreeMergeError(
+        400,
+        'invalid_note',
+        loc === 'zh-CN'
+          ? `合入备注长度不能超过 ${MAX_MERGE_NOTE_LENGTH} 个字符。`
+          : loc === 'zh-TW'
+            ? `合併備註長度不可超過 ${MAX_MERGE_NOTE_LENGTH} 個字元。`
+            : `Merge note must not exceed ${MAX_MERGE_NOTE_LENGTH} characters.`,
+        { locale: loc },
+      );
+    }
+
+    const initialBranchCheck = validateMergeTargetBranchName(
+      safeInput.targetBranch,
+      t.branch && t.branch !== 'HEAD' ? t.branch : '',
+      { locale: loc },
+    );
+    if (!initialBranchCheck.ok) {
+      return buildWorktreeMergeError(400, initialBranchCheck.errorCode, initialBranchCheck.error, {
+        locale: loc,
+      });
+    }
+    const targetBranch = initialBranchCheck.branch;
+
+    // Live runtime probe (fail-closed via refreshArchivableCandidateState)
+    const freshDb = openStoreDb();
+    const freshDbCtx = { __isDbScopeContext: true, __db: freshDb, coordinators: {}, threads: {}, tasks: {} };
+    const freshThread = queryThreadById(freshDb, t.threadId, { includeTaskPrompt: false });
+    if (!freshThread) {
+      return buildWorktreeMergeError(404, 'thread_not_found', `Thread not found: ${cleanThreadId}`, {
+        locale: loc,
+      });
+    }
+    if (freshThread.archived) {
+      return buildWorktreeMergeError(
+        400,
+        'thread_archived',
+        `Thread "${getThreadDisplayId(t) || t.threadId}" is already archived.`,
+        { locale: loc },
+      );
+    }
+
+    const hasLiveLs = Boolean(resolveLsEndpoint());
+    const refreshed = await refreshArchivableCandidateState(
+      decorateThreadRecord(freshThread, freshDbCtx, new Map()),
+      { reg: freshDbCtx, coordRecord, scope, hasLiveLs },
+    );
+    if (refreshed.archived) {
+      return buildWorktreeMergeError(
+        400,
+        'thread_archived',
+        `Thread "${getThreadDisplayId(t) || t.threadId}" is already archived.`,
+        { locale: loc },
+      );
+    }
+    if (
+      refreshed.runState !== 'RUN_STATE_IDLE' ||
+      Boolean(refreshed.hasPendingBgTask) ||
+      refreshed.bucket === 'working'
+    ) {
+      return buildWorktreeMergeError(
+        409,
+        'thread_running',
+        loc === 'zh-CN'
+          ? '工作线程仍在运行或存在后台任务，请等待其空闲后再合入。'
+          : loc === 'zh-TW'
+            ? '工作執行緒仍在執行或存在背景任務，請等待其閒置後再合併。'
+            : 'Worker thread is still running or has pending background tasks; wait until it is idle before merging.',
+        { locale: loc },
+      );
+    }
+
+    // Resolve main repository root and verify targetBranch with zero-shell Git args
+    const wtPure = existsSync(rawWtPath) ? resolveGitRepoRootPureFs(rawWtPath) : null;
+    const repoRoot = baseRepoRoot || wtPure?.mainRepoRoot || wtPure?.repoRoot || '';
+    if (!repoRoot || !existsSync(repoRoot)) {
+      if (!existsSync(rawWtPath) || !existsSync(join(rawWtPath, '.git'))) {
+        return buildWorktreeMergeError(
+          400,
+          'worktree_missing',
+          `Worktree directory "${rawWtPath}" is missing on disk.`,
+          { locale: loc },
+        );
+      }
+      return buildWorktreeMergeError(
+        400,
+        'target_branch_not_found',
+        `Main Git repository for target branch "${targetBranch}" could not be located.`,
+        { locale: loc },
+      );
+    }
+
+    const checkRefRes = await runGitResult(
+      ['check-ref-format', '--branch', targetBranch],
+      repoRoot,
+      5000,
+    );
+    if (!checkRefRes.ok) {
+      return buildWorktreeMergeError(
+        400,
+        'invalid_target_branch',
+        `Target branch "${targetBranch}" failed git check-ref-format validation.`,
+        { locale: loc },
+      );
+    }
+
+    const showRefRes = await runGitResult(
+      ['show-ref', '--verify', '--quiet', `refs/heads/${targetBranch}`],
+      repoRoot,
+      5000,
+    );
+    if (!showRefRes.ok) {
+      return buildWorktreeMergeError(
+        400,
+        'target_branch_not_found',
+        loc === 'zh-CN'
+          ? `本地目标分支 "${targetBranch}" 不存在，无法执行合入。`
+          : loc === 'zh-TW'
+            ? `本地目標分支 "${targetBranch}" 不存在，無法執行合併。`
+            : `Local target branch "${targetBranch}" does not exist.`,
+        { locale: loc },
+      );
+    }
+
+    // Force-inspect live worktree Git state against targetBranch
+    invalidateWorktreeGitCache(rawWtPath);
+    let liveGit = null;
+    if (existsSync(rawWtPath) && existsSync(join(rawWtPath, '.git'))) {
+      liveGit = await inspectWorktreeGit(rawWtPath, {
+        baseRef: targetBranch,
+        defaultBranch: coordRecord?.defaultBranch || '',
+        repoRoot,
+        force: true,
+      });
+    }
+    if (!liveGit || liveGit.exists === false) {
+      return buildWorktreeMergeError(
+        400,
+        'worktree_missing',
+        loc === 'zh-CN'
+          ? `隔离 Worktree 目录不存在或已被移除: ${rawWtPath}`
+          : loc === 'zh-TW'
+            ? `隔離 Worktree 目錄不存在或已被移除: ${rawWtPath}`
+            : `Isolated Worktree directory is missing or removed: ${rawWtPath}`,
+        { locale: loc },
+      );
+    }
+
+    const resolvedSourceBranch =
+      (liveGit.branch && liveGit.branch !== 'HEAD' ? liveGit.branch : '') ||
+      (t.branch && t.branch !== 'HEAD' ? t.branch : '') ||
+      '';
+    const liveBranchCheck = validateMergeTargetBranchName(targetBranch, resolvedSourceBranch, {
+      locale: loc,
+    });
+    if (!liveBranchCheck.ok) {
+      return buildWorktreeMergeError(400, liveBranchCheck.errorCode, liveBranchCheck.error, {
+        locale: loc,
+      });
+    }
+
+    const dirtyCount = Number(liveGit.dirtyCount) || 0;
+    const aheadCount = Number(liveGit.aheadCount) || 0;
+    const hasUnmergedWork = dirtyCount > 0 || (!liveGit.merged && aheadCount > 0);
+    if (!hasUnmergedWork) {
+      return buildWorktreeMergeError(
+        400,
+        'nothing_to_merge',
+        loc === 'zh-CN'
+          ? `该 Worktree 相对目标分支 "${targetBranch}" 已全部合入且工作区干净，无需重复合入。`
+          : loc === 'zh-TW'
+            ? `該 Worktree 相對目標分支 "${targetBranch}" 已全部合併且工作區乾淨，無需重複合併。`
+            : `Worktree is clean and already merged into "${targetBranch}"; nothing to merge.`,
+        { git: liveGit, locale: loc },
+      );
+    }
+
+    // Lightweight async main repo working tree inspection
+    const mainStatusRes = await runGitResult(
+      ['--no-optional-locks', 'status', '--porcelain=v2', '--branch'],
+      repoRoot,
+      5000,
+    );
+    const mainParsed = mainStatusRes.ok
+      ? parsePorcelainV2Status(mainStatusRes.stdout)
+      : { branch: '', dirtyCount: 0 };
+    const mainBranch =
+      mainParsed.branch && mainParsed.branch !== 'HEAD' ? String(mainParsed.branch).trim() : '';
+    const mainDirtyCount = Number(mainParsed.dirtyCount) || 0;
+
+    // Guardrail 6: Re-verify active Coordinator & thread state right before delivery (anti-TOCTOU)
+    const latestDb = openStoreDb();
+    const latestCtx = {
+      __isDbScopeContext: true,
+      __db: latestDb,
+      coordinators: {},
+      threads: {},
+      tasks: {},
+    };
+    const latestThread = queryThreadById(latestDb, t.threadId, { includeTaskPrompt: false });
+    if (!latestThread) {
+      return buildWorktreeMergeError(404, 'thread_not_found', `Thread not found: ${cleanThreadId}`, {
+        locale: loc,
+      });
+    }
+    if (latestThread.archived) {
+      return buildWorktreeMergeError(
+        400,
+        'thread_archived',
+        `Thread "${getThreadDisplayId(t) || t.threadId}" was archived during verification.`,
+        { locale: loc },
+      );
+    }
+    if (
+      !latestThread.canceledAt &&
+      latestThread.runState === 'RUN_STATE_RUNNING' &&
+      latestThread.updatedAt &&
+      (!refreshed.updatedAt || latestThread.updatedAt > refreshed.updatedAt)
+    ) {
+      return buildWorktreeMergeError(
+        409,
+        'thread_running',
+        loc === 'zh-CN'
+          ? '工作线程已重新开始运行，请等待其空闲后再合入。'
+          : loc === 'zh-TW'
+            ? '工作執行緒已重新開始執行，請等待其閒置後再合併。'
+            : 'Worker thread resumed running during verification; wait until idle.',
+        { locale: loc },
+      );
+    }
+
+    let coordValid = true;
+    let latestCoordRecord = null;
+    try {
+      assertNotRetiredCoordinator(latestCtx, { coordinatorId: registeredCoordId });
+      latestCoordRecord = lookupCoordinatorForScope(latestCtx, {
+        scopeKey: scope.scopeKey,
+        workspacePath: rawWsPath || scope.baseDir || '',
+        projectId: rawProjId || scope.projectId || '',
+      });
+      const latestCoordId = String(latestCoordRecord?.conversationId || '').trim();
+      if (
+        !latestCoordRecord ||
+        !latestCoordId ||
+        (latestCoordRecord.key && !isSameScopeKey(latestCoordRecord.key, scope.scopeKey)) ||
+        latestCoordId !== registeredCoordId ||
+        Boolean(queryThreadByConversationId(latestDb, latestCoordId, { includeTaskPrompt: false }))
+      ) {
+        coordValid = false;
+      }
+    } catch {
+      coordValid = false;
+    }
+    if (!coordValid) {
+      return buildWorktreeMergeError(
+        409,
+        'coordinator_changed',
+        loc === 'zh-CN'
+          ? '校验期间项目总控已更换或退役，请刷新看板后重试。'
+          : loc === 'zh-TW'
+            ? '校驗期間專案總控已更換或退役，請重新整理看板後再試。'
+            : 'Project Coordinator changed or retired during verification. Please refresh and retry.',
+        { locale: loc },
+      );
+    }
+
+    // Guardrail 4 (cooldown): Deduplicate rapid identical resend requests
+    const nowMs = Date.now();
+    pruneWorktreeMergeRecent(nowMs);
+    const sig = `${targetBranch}|${liveGit.lastCommit || ''}|${dirtyCount}|${aheadCount}|${normalizedStrategy}`;
+    const prevSent = worktreeMergeRecent.get(lockKey);
+    if (prevSent && prevSent.sig === sig && nowMs - prevSent.at < WORKTREE_MERGE_COOLDOWN_MS) {
+      return buildWorktreeMergeError(
+        409,
+        'recently_requested',
+        loc === 'zh-CN'
+          ? '刚刚已向总控发送过相同的合入指令，请勿重复提交。'
+          : loc === 'zh-TW'
+            ? '剛剛已向總控傳送過相同的合併指令，請勿重複送出。'
+            : 'An identical merge request was just sent to Coordinator.',
+        { deduplicated: true, locale: loc },
+      );
+    }
+
+    // Guardrail 7: Build self-contained 3-locale [BOARD_MERGE_REQUEST], deliver, record cooldown, dismiss redundant auto card
+    const displayId = getThreadDisplayId(t) || formatLocalThreadId(t.projectSeq) || t.threadId;
+    const { sendTitle, message } = buildWorktreeMergeCoordinatorPrompt({
+      displayId,
+      title: String(t.title || '').trim(),
+      sourceBranch: resolvedSourceBranch,
+      worktreePath: rawWtPath,
+      lastCommit: String(liveGit.lastCommit || '').trim(),
+      aheadCount,
+      dirtyCount,
+      targetBranch,
+      repoRoot,
+      mainBranch,
+      mainDirtyCount,
+      mergeStrategy: normalizedStrategy,
+      note: cleanNote,
+      locale: loc,
+    });
+
+    const targetProjectId =
+      latestCoordRecord?.projectId && latestCoordRecord.projectId !== 'outside-of-project'
+        ? latestCoordRecord.projectId
+        : scope.projectId && scope.projectId !== 'outside-of-project'
+          ? scope.projectId
+          : '';
+
+    try {
+      await invokeAgentApiSend({
+        conversationId: registeredCoordId,
+        message,
+        title: sendTitle,
+        projectId: targetProjectId,
+        timeoutMs: 12000,
+      });
+    } catch (err) {
+      if (targetProjectId && !err.isTimeout && err.code !== 'ENOENT') {
+        try {
+          await invokeAgentApiSend({
+            conversationId: registeredCoordId,
+            message,
+            title: sendTitle,
+            projectId: '',
+            timeoutMs: 10000,
+          });
+        } catch (retryErr) {
+          return buildWorktreeMergeError(
+            500,
+            retryErr?.code ? String(retryErr.code) : 'send_failed',
+            retryErr?.message || 'Failed to deliver merge request to Coordinator.',
+            { locale: loc },
+          );
+        }
+      } else {
+        return buildWorktreeMergeError(
+          500,
+          err?.code ? String(err.code) : 'send_failed',
+          err?.message || 'Failed to deliver merge request to Coordinator.',
+          { locale: loc },
+        );
+      }
+    }
+
+    worktreeMergeRecent.set(lockKey, { at: Date.now(), sig });
+    pruneWorktreeMergeRecent();
+
+    const commitStamp = String(liveGit.lastCommit || t.git?.lastCommit || '').trim();
+    const shouldDismissMergeReady =
+      (dirtyCount === 0 && !liveGit.merged && aheadCount > 0) ||
+      Boolean(
+        t.git &&
+          Number(t.git.dirtyCount || 0) === 0 &&
+          !t.git.merged &&
+          Number(t.git.aheadCount || 0) > 0,
+      );
+    if (shouldDismissMergeReady) {
+      try {
+        dismissDecision({
+          threadId: t.threadId,
+          autoKind: 'worktree_merge_ready',
+          lastCommit: commitStamp || '__no_commit__',
+          workspaceKey: scope.scopeKey,
+          resolution: 'send_coordinator',
+          dismissedBy: 'board_merge_request',
+        });
+      } catch {
+        // Non-fatal: auto-decision dismissal failure must not fail a delivered merge request
+      }
+    }
+
+    return {
+      ok: true,
+      action: 'thread_worktree_merge_request',
+      scopeKey: scope.scopeKey,
+      coordinatorId: registeredCoordId,
+      threadId: t.threadId,
+      displayId,
+      sourceBranch: resolvedSourceBranch,
+      targetBranch,
+      mergeStrategy: normalizedStrategy,
+      dirtyCount,
+      aheadCount,
+      sentAt: new Date().toISOString(),
+      locale: loc,
+    };
+  } finally {
+    worktreeMergeInFlight.delete(lockKey);
+  }
+}
+
 /**
  * Installs `@openai/codex` under strict fail-closed project scope validation and hardcoded command args.
  */
@@ -20534,7 +23623,19 @@ async function inspectThreadForTaskArchive(threadRecord, { reg = null } = {}) {
     : rawPending;
   const hasUnconsumedPending =
     relevantPending.length > 0 &&
-    (relevantPending.some((pm) => pm && !pm.text) ||
+    (relevantPending.some(
+      (pm) =>
+        pm &&
+        !pm.text &&
+        !(Array.isArray(pm.quotes) && pm.quotes.length > 0) &&
+        !(Array.isArray(pm.segments) &&
+          pm.segments.some(
+            (s) =>
+              s &&
+              (s.type === 'quote' || (s.type === 'text' && String(s.text || '').trim())),
+          )) &&
+        !(Array.isArray(pm.attachments) && pm.attachments.length > 0),
+    ) ||
       parseThreadTranscript(t.conversationId, relevantPending, {
         bgTasksKilledAt: t.bgTasksKilledAt || '',
       }).items.some((it) => it.pending));
@@ -20577,6 +23678,8 @@ const taskService = createTaskService({
   dispatchThread,
   extractSideThreadRawOutput,
   finalizeTaskDossierRefreshThread,
+  formatQuotedCustomInstruction,
+  getEffectiveDossierAutoRefreshSettings,
   inspectThreadRunningState: inspectThreadForTaskArchive,
   invokeAgentApiSend,
   isProcessAlive,
@@ -20592,6 +23695,7 @@ export const {
   getTaskDossierForScope,
   readTaskDossierDocForScope,
   executeTaskDossierAction,
+  maybeScheduleAutoDossierRefresh,
 } = taskService;
 
 /**
@@ -20608,4 +23712,710 @@ export function buildStateTasksPayload(reg, scopeKey, threadsOverride = null, op
     hasPendingCleanupWorktree,
     ...opts,
   });
+}
+
+const IGNORED_WORKSPACE_DIRS = new Set(['.git', 'node_modules', '.worktrees', 'dist', 'build']);
+const WORKSPACE_FILES_CACHE_TTL_MS = 5000;
+const WORKSPACE_FILES_CACHE_MAX = 16;
+const WORKSPACE_FILES_MAX_SCAN = 5000;
+const WORKSPACE_FILES_MAX_DEPTH = 10;
+const WORKSPACE_FILES_DEFAULT_LIMIT = 60;
+const WORKSPACE_FILES_MAX_LIMIT = 120;
+const SAFE_MEDIA_SEGMENT_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
+const workspaceFilesCache = new Map();
+const workspaceFilesInFlight = new Map();
+
+export function resetWorkspaceFilesCache() {
+  workspaceFilesCache.clear();
+  workspaceFilesInFlight.clear();
+}
+
+function isContainedRealPath(targetReal, rootReal) {
+  const normTarget = process.platform === 'win32' ? targetReal.toLowerCase() : targetReal;
+  const normRoot = process.platform === 'win32' ? rootReal.toLowerCase() : rootReal;
+  const rel = relative(normRoot, normTarget);
+  return Boolean(rel) && !rel.startsWith('..') && !isAbsolute(rel);
+}
+
+function buildWorkspaceFileEntry(posixPath) {
+  const name = posix.basename(posixPath);
+  const rawDir = posix.dirname(posixPath);
+  return {
+    path: posixPath,
+    name,
+    dir: rawDir === '.' ? '' : rawDir,
+    ext: posix.extname(name).replace(/^\./, '').toLowerCase(),
+  };
+}
+
+function normalizeScannedWorkspaceRelPath(rawRel) {
+  const clean = String(rawRel ?? '')
+    .replace(/\\/g, '/')
+    .replace(/^(?:\.\/|\/)+/, '')
+    .trim();
+  if (!clean || clean.includes(':') || /[\u0000-\u001f\x7f]/.test(clean)) return '';
+  const segs = clean.split('/');
+  for (const seg of segs) {
+    if (!seg || seg === '.' || seg === '..' || IGNORED_WORKSPACE_DIRS.has(seg.toLowerCase())) {
+      return '';
+    }
+  }
+  return segs.join('/');
+}
+
+async function walkWorkspaceFilesReaddirAsync(realRootDir) {
+  const out = [];
+  const walk = async (curDir, relPrefix, depth) => {
+    if (out.length >= WORKSPACE_FILES_MAX_SCAN) return;
+    let dirents;
+    try {
+      dirents = await readdirAsync(curDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const d of dirents) {
+      if (out.length >= WORKSPACE_FILES_MAX_SCAN) break;
+      const entryName = String(d?.name || '');
+      if (!entryName || entryName.includes(':') || /[\u0000-\u001f\x7f]/.test(entryName)) continue;
+      if (typeof d.isSymbolicLink === 'function' && d.isSymbolicLink()) continue;
+      if (typeof d.isDirectory === 'function' && d.isDirectory()) {
+        if (IGNORED_WORKSPACE_DIRS.has(entryName.toLowerCase())) continue;
+        if (depth < WORKSPACE_FILES_MAX_DEPTH) {
+          const nextPrefix = relPrefix ? `${relPrefix}/${entryName}` : entryName;
+          await walk(join(curDir, entryName), nextPrefix, depth + 1);
+        }
+        continue;
+      }
+      if (typeof d.isFile === 'function' && d.isFile()) {
+        const relPath = relPrefix ? `${relPrefix}/${entryName}` : entryName;
+        out.push(buildWorkspaceFileEntry(relPath));
+      }
+    }
+  };
+  await walk(realRootDir, '', 0);
+  out.sort((a, b) => a.path.localeCompare(b.path));
+  return out;
+}
+
+async function scanWorkspaceFilesFromRootAsync(realRootDir) {
+  const isGitWorkspace =
+    existsSync(join(realRootDir, '.git')) || Boolean(resolveGitRepoRootPureFs(realRootDir));
+  if (isGitWorkspace) {
+    const gitRes = await runGitResult(
+      ['--no-optional-locks', 'ls-files', '--cached', '--others', '--exclude-standard', '-z'],
+      realRootDir,
+      5000,
+    );
+    if (gitRes.ok) {
+      const deletedRes = await runGitResult(
+        ['--no-optional-locks', 'ls-files', '--deleted', '-z'],
+        realRootDir,
+        5000,
+      );
+      const deletedSet = new Set();
+      if (deletedRes.ok && deletedRes.stdout) {
+        for (const rawDel of String(deletedRes.stdout).split('\0')) {
+          if (!rawDel) continue;
+          const normDel = normalizeScannedWorkspaceRelPath(rawDel);
+          if (normDel) deletedSet.add(normDel);
+        }
+      }
+      const stageRes = await runGitResult(
+        ['--no-optional-locks', 'ls-files', '--stage', '-z'],
+        realRootDir,
+        5000,
+      );
+      const symlinkSet = new Set();
+      if (stageRes.ok && stageRes.stdout) {
+        for (const rawStage of String(stageRes.stdout).split('\0')) {
+          if (!rawStage) continue;
+          const tabIdx = rawStage.indexOf('\t');
+          if (tabIdx <= 0) continue;
+          const stageHeader = rawStage.slice(0, tabIdx);
+          if (stageHeader.startsWith('120000 ')) {
+            const normSym = normalizeScannedWorkspaceRelPath(rawStage.slice(tabIdx + 1));
+            if (normSym) symlinkSet.add(normSym);
+          }
+        }
+      }
+      const seen = new Set();
+      const out = [];
+      const parts = String(gitRes.stdout || '').split('\0');
+      for (const raw of parts) {
+        if (!raw) continue;
+        const normRel = normalizeScannedWorkspaceRelPath(raw);
+        if (!normRel || deletedSet.has(normRel) || symlinkSet.has(normRel) || seen.has(normRel)) {
+          continue;
+        }
+        seen.add(normRel);
+        out.push(buildWorkspaceFileEntry(normRel));
+        if (out.length >= WORKSPACE_FILES_MAX_SCAN) break;
+      }
+      out.sort((a, b) => a.path.localeCompare(b.path));
+      return out;
+    }
+  }
+  return walkWorkspaceFilesReaddirAsync(realRootDir);
+}
+
+async function getScannedWorkspaceFilesCached(realRootDir, { forceRefresh = false } = {}) {
+  const cacheKey = process.platform === 'win32' ? realRootDir.toLowerCase() : realRootDir;
+  const now = Date.now();
+  if (!forceRefresh) {
+    const cached = workspaceFilesCache.get(cacheKey);
+    if (cached && now - cached.checkedAt < WORKSPACE_FILES_CACHE_TTL_MS) {
+      return cached.entries;
+    }
+  }
+  const existing = workspaceFilesInFlight.get(cacheKey);
+  if (existing) {
+    return existing;
+  }
+  const flight = (async () => {
+    try {
+      const entries = await scanWorkspaceFilesFromRootAsync(realRootDir);
+      storeLruSet(
+        workspaceFilesCache,
+        cacheKey,
+        { checkedAt: Date.now(), entries },
+        WORKSPACE_FILES_CACHE_MAX,
+      );
+      return entries;
+    } finally {
+      if (workspaceFilesInFlight.get(cacheKey) === flight) {
+        workspaceFilesInFlight.delete(cacheKey);
+      }
+    }
+  })();
+  workspaceFilesInFlight.set(cacheKey, flight);
+  return flight;
+}
+
+function mapScopeResolutionError(err, fallbackCode = 'scope_required') {
+  const explicit = Number(err?.statusCode);
+  const msg = String(err?.message || 'Failed to resolve authorized scope.');
+  if (
+    /Cross-project access denied|Unrecognized or out-of-scope coordinatorId/i.test(msg) ||
+    err?.code === 'forbidden_cross_project'
+  ) {
+    return buildContextDetailError(403, 'forbidden_cross_project', msg);
+  }
+  if (/retired/i.test(msg)) {
+    return buildContextDetailError(403, 'coordinator_retired', msg);
+  }
+  if (/not found/i.test(msg)) {
+    return buildContextDetailError(404, err?.code || 'thread_not_found', msg);
+  }
+  return buildContextDetailError(
+    Number.isInteger(explicit) && explicit >= 400 && explicit < 600 ? explicit : 403,
+    err?.code ? String(err.code) : fallbackCode,
+    msg,
+  );
+}
+
+/**
+ * Lists files inside the authorized thread worktree (or project workspace) with strict
+ * cross-project fail-closed checks, symlink blocking, ignored build/VCS dirs, and 5s TTL LRU cache.
+ */
+export async function listScopedWorkspaceFiles({
+  threadId = '',
+  q = '',
+  limit = WORKSPACE_FILES_DEFAULT_LIMIT,
+  workspacePath = '',
+  workspace = '',
+  workspaceKey = '',
+  scopeKey = '',
+  coordinatorId = '',
+  conversationId = '',
+  projectId = '',
+  forceRefresh = false,
+} = {}) {
+  const cleanThreadId = String(threadId || '').trim();
+  if (
+    cleanThreadId &&
+    (/[\u0000-\u001f\x7f]/.test(cleanThreadId) ||
+      cleanThreadId.length > 256 ||
+      UNSAFE_CONTEXT_DETAIL_KEYS.has(cleanThreadId))
+  ) {
+    return buildContextDetailError(400, 'invalid_thread_id', 'Invalid threadId format.');
+  }
+
+  const rawWsKey = String(workspaceKey || scopeKey || '').trim();
+  if (rawWsKey === '*' || UNSAFE_CONTEXT_DETAIL_KEYS.has(rawWsKey)) {
+    return buildContextDetailError(
+      403,
+      'scope_required',
+      'Project scope is required (fail-closed) for workspace files.',
+    );
+  }
+
+  const cleanWsPath = String(workspacePath || workspace || '').trim();
+  const cleanCoordId = String(coordinatorId || '').trim();
+  const cleanConvId = String(conversationId || '').trim();
+  const rawProjId = String(projectId || '').trim();
+  const cleanProjId = rawProjId && rawProjId !== 'outside-of-project' ? rawProjId : '';
+
+  if (!rawWsKey && !cleanWsPath && !cleanCoordId && !cleanConvId && !cleanProjId) {
+    return buildContextDetailError(
+      403,
+      'scope_required',
+      'Project scope is required (fail-closed) for workspace files.',
+    );
+  }
+
+  const db = openStoreDb();
+  const dbCtx = { __isDbScopeContext: true, __db: db, coordinators: {} };
+  try {
+    assertNotRetiredCoordinator(dbCtx, {
+      coordinatorId: cleanCoordId,
+      conversationId: cleanConvId,
+    });
+  } catch (err) {
+    return buildContextDetailError(403, 'coordinator_retired', err.message);
+  }
+
+  let thread = null;
+  let scope = null;
+  if (cleanThreadId) {
+    let resolved;
+    try {
+      resolved = await resolveScopedThreadTarget({
+        threadId: cleanThreadId,
+        workspacePath: cleanWsPath,
+        workspaceKey: rawWsKey,
+        coordinatorId: cleanCoordId,
+        conversationId: cleanConvId,
+        projectId: cleanProjId,
+        requireScope: true,
+        reg: dbCtx,
+      });
+    } catch (err) {
+      return mapScopeResolutionError(err, 'scope_required');
+    }
+    thread = resolved.thread;
+    scope = resolved.scope;
+    const targetScopeKey = thread?.workspaceKey || scope?.scopeKey || '';
+    if (!targetScopeKey) {
+      return buildContextDetailError(
+        403,
+        'scope_required',
+        `Unable to resolve project scope for thread "${cleanThreadId}" (fail-closed).`,
+      );
+    }
+    try {
+      assertScopedCallerIdentity(dbCtx, targetScopeKey, {
+        coordinatorId: cleanCoordId,
+        conversationId: cleanConvId,
+        thread,
+      });
+    } catch (err) {
+      return mapScopeResolutionError(err, 'forbidden_cross_project');
+    }
+  } else {
+    try {
+      if (rawWsKey) {
+        scope = tryFastResolveKnownScopeFromKey({
+          cleanWsKey: rawWsKey,
+          cleanWsPath,
+          cleanCoordId,
+          cleanConvId,
+          cleanProjId,
+          reg: dbCtx,
+        });
+      }
+      if (!scope) {
+        scope = await resolveProjectScope({
+          workspacePath: cleanWsPath,
+          conversationId: cleanConvId || cleanCoordId,
+          coordinatorId: cleanCoordId,
+          projectId: cleanProjId,
+          reg: dbCtx,
+        });
+      }
+      if (!scope?.scopeKey) {
+        return buildContextDetailError(
+          403,
+          'scope_required',
+          'Unable to resolve project scope (fail-closed).',
+        );
+      }
+      if (rawWsKey && !isSameScopeKey(rawWsKey, scope.scopeKey)) {
+        return buildContextDetailError(
+          403,
+          'forbidden_cross_project',
+          `Cross-project access denied: workspaceKey "${rawWsKey}" does not match resolved scope "${scope.scopeKey}".`,
+        );
+      }
+      assertScopedCallerIdentity(dbCtx, scope.scopeKey, {
+        coordinatorId: cleanCoordId,
+        conversationId: cleanConvId,
+      });
+    } catch (err) {
+      return mapScopeResolutionError(err, 'scope_required');
+    }
+  }
+
+  let targetRoot = '';
+  let rootLabel = 'workspace';
+  let isWorktreeThread = false;
+  if (thread) {
+    if (thread.worktreePath) {
+      isWorktreeThread = true;
+      targetRoot = thread.worktreePath;
+      rootLabel = 'worktree';
+    } else {
+      targetRoot = thread.workspacePath || thread.repoRoot || scope?.baseDir || '';
+      rootLabel = 'workspace';
+    }
+  } else {
+    const verifiedSubdir =
+      scope?.baseDir && scope?.info?.repoRoot && scope?.info?.workspacePath
+        ? scope.info.workspacePath
+        : '';
+    targetRoot = verifiedSubdir || scope?.baseDir || '';
+    rootLabel = 'workspace';
+  }
+
+  if (!targetRoot) {
+    return buildContextDetailError(404, 'ENOENT', 'No workspace directory found for scope.');
+  }
+
+  let rootLst;
+  try {
+    rootLst = await lstatAsync(targetRoot);
+  } catch {
+    if (isWorktreeThread) {
+      return buildContextDetailError(
+        400,
+        'worktree_removed',
+        `Worktree path "${targetRoot}" is missing or removed; refusing main repository fallback.`,
+      );
+    }
+    return buildContextDetailError(404, 'ENOENT', `Workspace directory "${targetRoot}" not found.`);
+  }
+  if (rootLst.isSymbolicLink() || !rootLst.isDirectory()) {
+    return buildContextDetailError(
+      403,
+      'SYMLINK_ESCAPE',
+      'Refusing symlinked or non-directory workspace root.',
+    );
+  }
+  let realRootDir = '';
+  try {
+    realRootDir = await realpathAsync(targetRoot);
+  } catch {
+    return buildContextDetailError(403, 'SYMLINK_ESCAPE', 'Unable to resolve workspace realpath.');
+  }
+
+  const allEntries = await getScannedWorkspaceFilesCached(realRootDir, { forceRefresh });
+  const cleanQ = String(q || '').trim().toLowerCase();
+  const matched = cleanQ
+    ? allEntries.filter((f) => f.path.toLowerCase().includes(cleanQ))
+    : allEntries;
+
+  const rawLimit = Number(limit);
+  const clampedLimit =
+    limit === '' || limit === undefined || limit === null || !Number.isFinite(rawLimit)
+      ? WORKSPACE_FILES_DEFAULT_LIMIT
+      : Math.max(1, Math.min(WORKSPACE_FILES_MAX_LIMIT, Math.trunc(rawLimit)));
+
+  return {
+    ok: true,
+    rootLabel,
+    total: matched.length,
+    truncated: matched.length > clampedLimit,
+    files: matched.slice(0, clampedLimit),
+    locale: resolveAppLocale(),
+  };
+}
+
+async function resolveContainedMediaFileAsync(baseRootDir, segments, maxBytes) {
+  let baseLst;
+  try {
+    baseLst = await lstatAsync(baseRootDir);
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+      return { ok: false, statusCode: 404, errorCode: 'ENOENT', error: 'Media root not found.' };
+    }
+    throw err;
+  }
+  if (baseLst.isSymbolicLink() || !baseLst.isDirectory()) {
+    return {
+      ok: false,
+      statusCode: 403,
+      errorCode: 'SYMLINK_ESCAPE',
+      error: 'Refusing symlinked or non-directory media root.',
+    };
+  }
+  const baseReal = await realpathAsync(baseRootDir);
+
+  let curDir = baseRootDir;
+  for (let i = 0; i < segments.length - 1; i++) {
+    curDir = join(curDir, segments[i]);
+    let dirLst;
+    try {
+      dirLst = await lstatAsync(curDir);
+    } catch (err) {
+      if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+        return { ok: false, statusCode: 404, errorCode: 'ENOENT', error: 'Media file not found.' };
+      }
+      throw err;
+    }
+    if (dirLst.isSymbolicLink() || !dirLst.isDirectory()) {
+      return {
+        ok: false,
+        statusCode: 403,
+        errorCode: 'SYMLINK_ESCAPE',
+        error: `Refusing symlink or non-directory media ancestor "${segments[i]}".`,
+      };
+    }
+    const dirReal = await realpathAsync(curDir);
+    if (!isContainedRealPath(dirReal, baseReal)) {
+      return {
+        ok: false,
+        statusCode: 403,
+        errorCode: 'SYMLINK_ESCAPE',
+        error: 'Media directory resolves outside authorized boundary.',
+      };
+    }
+  }
+
+  const parentReal = await realpathAsync(curDir);
+  const fileName = segments[segments.length - 1];
+  const targetPath = join(curDir, fileName);
+  let targetLst;
+  try {
+    targetLst = await lstatAsync(targetPath);
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+      return {
+        ok: false,
+        statusCode: 404,
+        errorCode: 'ENOENT',
+        error: `Media file "${fileName}" not found.`,
+      };
+    }
+    throw err;
+  }
+  if (targetLst.isSymbolicLink()) {
+    return {
+      ok: false,
+      statusCode: 403,
+      errorCode: 'SYMLINK_ESCAPE',
+      error: `Refusing symlinked media file "${fileName}".`,
+    };
+  }
+  if (!targetLst.isFile()) {
+    return {
+      ok: false,
+      statusCode: 400,
+      errorCode: 'NOT_A_FILE',
+      error: `Media target "${fileName}" is not a regular file.`,
+    };
+  }
+  const targetReal = await realpathAsync(targetPath);
+  if (!isContainedRealPath(targetReal, parentReal) || !isContainedRealPath(targetReal, baseReal)) {
+    return {
+      ok: false,
+      statusCode: 403,
+      errorCode: 'SYMLINK_ESCAPE',
+      error: `Media file "${fileName}" resolves outside authorized directory.`,
+    };
+  }
+  if (targetLst.size > maxBytes) {
+    return {
+      ok: false,
+      statusCode: 400,
+      errorCode: 'media_too_large',
+      error: `Media file "${fileName}" exceeds ${maxBytes} bytes serve limit.`,
+    };
+  }
+  if (targetLst.size <= 0) {
+    return {
+      ok: false,
+      statusCode: 403,
+      errorCode: 'media_type_forbidden',
+      error: `Media file "${fileName}" is empty and lacks an image header.`,
+    };
+  }
+
+  return { ok: true, realTarget: targetReal };
+}
+
+/**
+ * Reads an image media file scoped strictly to an authorized Antigravity (`.user_uploaded/`)
+ * or Codex (`attachments/`) thread directory, validating magic bytes (`image/*`) before serving.
+ */
+export async function readThreadMediaForScope({
+  threadId = '',
+  name = '',
+  workspacePath = '',
+  workspace = '',
+  workspaceKey = '',
+  scopeKey = '',
+  coordinatorId = '',
+  conversationId = '',
+  projectId = '',
+} = {}) {
+  const cleanThreadId = String(threadId || '').trim();
+  const cleanName = String(name || '').trim();
+  if (!cleanThreadId) {
+    return buildContextDetailError(400, 'invalid_request', '`threadId` is required.');
+  }
+  if (
+    /[\u0000-\u001f\x7f]/.test(cleanThreadId) ||
+    cleanThreadId.length > 256 ||
+    UNSAFE_CONTEXT_DETAIL_KEYS.has(cleanThreadId)
+  ) {
+    return buildContextDetailError(400, 'invalid_thread_id', 'Invalid threadId format.');
+  }
+  if (
+    !cleanName ||
+    !SAFE_MEDIA_SEGMENT_RE.test(cleanName) ||
+    cleanName.includes('..') ||
+    cleanName.startsWith('.')
+  ) {
+    return buildContextDetailError(400, 'invalid_request', 'Invalid media file `name`.');
+  }
+
+  const rawWsKey = String(workspaceKey || scopeKey || '').trim();
+  if (rawWsKey === '*' || UNSAFE_CONTEXT_DETAIL_KEYS.has(rawWsKey)) {
+    return buildContextDetailError(
+      403,
+      'scope_required',
+      'Project scope is required (fail-closed) for thread media.',
+    );
+  }
+
+  const cleanWsPath = String(workspacePath || workspace || '').trim();
+  const cleanCoordId = String(coordinatorId || '').trim();
+  const cleanConvId = String(conversationId || '').trim();
+  const rawProjId = String(projectId || '').trim();
+  const cleanProjId = rawProjId && rawProjId !== 'outside-of-project' ? rawProjId : '';
+
+  if (!rawWsKey && !cleanWsPath && !cleanCoordId && !cleanConvId && !cleanProjId) {
+    return buildContextDetailError(
+      403,
+      'scope_required',
+      'Project scope is required (fail-closed) for thread media.',
+    );
+  }
+
+  const db = openStoreDb();
+  const dbCtx = { __isDbScopeContext: true, __db: db, coordinators: {} };
+  try {
+    assertNotRetiredCoordinator(dbCtx, {
+      coordinatorId: cleanCoordId,
+      conversationId: cleanConvId,
+    });
+  } catch (err) {
+    return buildContextDetailError(403, 'coordinator_retired', err.message);
+  }
+
+  let resolved;
+  try {
+    resolved = await resolveScopedThreadTarget({
+      threadId: cleanThreadId,
+      workspacePath: cleanWsPath,
+      workspaceKey: rawWsKey,
+      coordinatorId: cleanCoordId,
+      conversationId: cleanConvId,
+      projectId: cleanProjId,
+      requireScope: true,
+      reg: dbCtx,
+    });
+  } catch (err) {
+    return mapScopeResolutionError(err, 'scope_required');
+  }
+
+  const thread = resolved.thread;
+  const scope = resolved.scope;
+  const targetScopeKey = thread?.workspaceKey || scope?.scopeKey || '';
+  if (!targetScopeKey) {
+    return buildContextDetailError(
+      403,
+      'scope_required',
+      `Unable to resolve project scope for thread "${cleanThreadId}" (fail-closed).`,
+    );
+  }
+  try {
+    assertScopedCallerIdentity(dbCtx, targetScopeKey, {
+      coordinatorId: cleanCoordId,
+      conversationId: cleanConvId,
+      thread,
+    });
+  } catch (err) {
+    return mapScopeResolutionError(err, 'forbidden_cross_project');
+  }
+
+  const engine = getThreadEngineType(thread);
+  let baseRootDir = '';
+  let segments = [];
+  if (engine === 'codex') {
+    baseRootDir = join(getStateDir(), 'codex-runs');
+    const rawRunDir = getCodexRunDir(thread);
+    if (!rawRunDir) {
+      return buildContextDetailError(400, 'invalid_thread_id', 'Unable to resolve Codex run directory.');
+    }
+    const relRunDir = relative(resolve(baseRootDir), resolve(rawRunDir));
+    const runDirSeg = relRunDir ? relRunDir.replace(/\\/g, '/') : '';
+    if (
+      !runDirSeg ||
+      runDirSeg.includes('/') ||
+      runDirSeg.includes('\\') ||
+      runDirSeg.includes('..') ||
+      runDirSeg.startsWith('.') ||
+      isAbsolute(relRunDir) ||
+      !SAFE_MEDIA_SEGMENT_RE.test(runDirSeg)
+    ) {
+      return buildContextDetailError(
+        403,
+        'SYMLINK_ESCAPE',
+        'Codex run directory resolves outside authorized codex-runs boundary.',
+      );
+    }
+    segments = [runDirSeg, 'attachments', cleanName];
+  } else {
+    const cid = String(thread.conversationId || '').trim();
+    if (!cid || !SAFE_MEDIA_SEGMENT_RE.test(cid) || cid.includes('..') || cid.startsWith('.')) {
+      return buildContextDetailError(400, 'invalid_request', 'Missing or unsafe conversationId.');
+    }
+    baseRootDir = join(getAppDataDir(), 'brain');
+    segments = [cid, '.user_uploaded', cleanName];
+  }
+
+  const contained = await resolveContainedMediaFileAsync(
+    baseRootDir,
+    segments,
+    THREAD_MEDIA_MAX_SERVE_BYTES,
+  );
+  if (!contained.ok) {
+    return buildContextDetailError(contained.statusCode, contained.errorCode, contained.error);
+  }
+
+  const buf = await readFileAsync(contained.realTarget);
+  if (buf.length > THREAD_MEDIA_MAX_SERVE_BYTES) {
+    return buildContextDetailError(
+      400,
+      'media_too_large',
+      `Media file "${cleanName}" exceeds ${THREAD_MEDIA_MAX_SERVE_BYTES} bytes serve limit.`,
+    );
+  }
+  const detectedMime = detectAttachmentMagicMime(buf);
+  if (!detectedMime || !detectedMime.startsWith('image/')) {
+    return buildContextDetailError(
+      403,
+      'media_type_forbidden',
+      `Refusing non-image media file "${cleanName}" (magic header check failed).`,
+    );
+  }
+
+  return {
+    ok: true,
+    buffer: buf,
+    mimeType: detectedMime,
+    byteSize: buf.length,
+    name: cleanName,
+  };
 }

@@ -1,3 +1,13 @@
+import { createHash } from 'node:crypto';
+import {
+  closeSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+} from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
   closeStoreDb,
   openStoreDb,
@@ -8,6 +18,7 @@ import {
   queryTasksByKeys,
   queryThreadByConversationId,
   runInWriteTransaction,
+  updateCoordinatorHookState,
   updateCoordinatorStepCount,
   updateThreadFieldsOptimistic,
   upsertCoordinator,
@@ -29,15 +40,603 @@ import {
   isTaskDossierRefreshThread,
   syncCompletionToCoordinator,
 } from '../lib/store.mjs';
+import { uriToPath } from '../lib/tasks.mjs';
 import {
   extractCodexThreadCompletion,
   getCodexEventsPath,
 } from '../lib/engines/codex-events.mjs';
-import { extractThreadCompletion } from '../lib/transcript.mjs';
+import { extractThreadCompletion, getTranscriptPath } from '../lib/transcript.mjs';
 import { consumePendingWatchdogAlertsForPreInvocation } from '../lib/watchdog.mjs';
 
-const DIRECTIVE_VERSION = 20;
+const DIRECTIVE_VERSION = 22;
 const LEADING_SLASH_COORD_RE = /^\s*\/coord(?=$|[\s:：，,。!?！？])/i;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const SCHEME_PREFIX_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+
+const HOOK_TRANSCRIPT_CHUNK_BYTES = 64 * 1024;
+const HOOK_TRANSCRIPT_HEAD_SIG_BYTES = 256;
+const HOOK_TRANSCRIPT_MAX_SCAN_BYTES = 16 * 1024 * 1024;
+const HOOK_TRANSCRIPT_TAIL_BYTES = 4 * 1024 * 1024;
+const HOOK_TRANSCRIPT_MAX_LINE_BYTES = 4 * 1024 * 1024;
+const COMPACTION_STEP_TYPE_RE =
+  /^(?:CHECKPOINT|COMPACTION|SUMMARIZATION|CORTEX_STEP_TYPE_CHECKPOINT|CORTEX_STEP_TYPE_COMPACTION|CORTEX_STEP_TYPE_SUMMARIZATION)$/i;
+const HOOK_TX_PREFILTER_RE =
+  /(?:CHECKPOINT|COMPACTION|SUMMARIZATION|"step_index"\s*:\s*0(?![0-9])|Project Coordinator Standing Protocol|Project Coordinator Retired|<CONTEXT_SUMMARY>)/i;
+
+function normalizePathCompare(p) {
+  const resolved = resolve(String(p || ''));
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function resolveRealpathOrNearestAncestor(targetPath) {
+  const clean = uriToPath(targetPath);
+  if (!clean) return '';
+  let cur = resolve(clean);
+  const tail = [];
+  for (let i = 0; i < 64; i++) {
+    try {
+      lstatSync(cur);
+      try {
+        const realBase = realpathSync(cur);
+        return tail.length > 0 ? join(realBase, ...tail) : realBase;
+      } catch {
+        return '';
+      }
+    } catch {
+      const parent = dirname(cur);
+      if (!parent || parent === cur) break;
+      tail.unshift(basename(cur));
+      cur = parent;
+    }
+  }
+  return '';
+}
+
+function isRelativeInside(normRoot, normTarget) {
+  const rel = relative(normRoot, normTarget);
+  if (!rel) return true;
+  return !rel.startsWith('..') && rel !== '..' && !isAbsolute(rel);
+}
+
+function unwrapQuotedString(val) {
+  if (typeof val !== 'string') return '';
+  const trimmed = val.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === 'string') return parsed.trim();
+    } catch {
+      // Keep trimmed literal
+    }
+  }
+  return trimmed;
+}
+
+function extractToolTargetPath(args) {
+  if (!args || typeof args !== 'object') return '';
+  const directKeys = [
+    'Path',
+    'path',
+    'file_path',
+    'filePath',
+    'TargetFile',
+    'targetFile',
+    'target_file',
+    'AbsolutePath',
+    'absolutePath',
+    'absolute_path',
+    'FilePath',
+  ];
+  for (const k of directKeys) {
+    const v = unwrapQuotedString(args[k]);
+    if (v) return v;
+  }
+  for (const [k, rawVal] of Object.entries(args)) {
+    if (/^(?:file_?path|target_?file|absolute_?path|path)$/i.test(k)) {
+      const v = unwrapQuotedString(rawVal);
+      if (v) return v;
+    }
+  }
+  return '';
+}
+
+function parseLocalTargetPath(rawTarget, baseDir) {
+  if (!rawTarget || CONTROL_CHAR_RE.test(rawTarget)) return '';
+  let decoded = rawTarget;
+  if (/^file:/i.test(rawTarget)) {
+    if (/[?#]/.test(rawTarget) || /%(?![0-9A-Fa-f]{2})/.test(rawTarget)) {
+      return '';
+    }
+    decoded = uriToPath(rawTarget);
+    if (!decoded || CONTROL_CHAR_RE.test(decoded)) return '';
+  } else if (SCHEME_PREFIX_RE.test(rawTarget) && !/^[A-Za-z]:/.test(rawTarget)) {
+    return '';
+  }
+  if (/^[A-Za-z]:(?![\\/])/.test(decoded)) return '';
+  if (isAbsolute(decoded)) return resolve(decoded);
+  if (baseDir) return resolve(baseDir, decoded);
+  return '';
+}
+
+function evaluateCoordinatorRepoEditGuard(coord, toolName, args, input) {
+  if (!coord || (toolName !== 'edit_file' && toolName !== 'write_file')) {
+    return { decision: 'allow' };
+  }
+  const rawTarget = extractToolTargetPath(args);
+  if (!rawTarget) {
+    return { decision: 'allow' };
+  }
+  const rawBase =
+    input?.cwd ||
+    (Array.isArray(input?.workspacePaths) && input.workspacePaths[0]) ||
+    coord.workspacePath ||
+    coord.repoRoot ||
+    '';
+  const baseDir = rawBase ? parseLocalTargetPath(String(rawBase).trim(), '') : '';
+  const absTarget = parseLocalTargetPath(rawTarget, baseDir);
+  if (!absTarget) {
+    return { decision: 'allow' };
+  }
+
+  const realTarget = resolveRealpathOrNearestAncestor(absTarget);
+  if (!realTarget) {
+    return { decision: 'allow' };
+  }
+  const normRealTarget = normalizePathCompare(realTarget);
+
+  const rawRoots = [];
+  for (const candidate of [coord.repoRoot, coord.workspacePath]) {
+    const cleanCand = parseLocalTargetPath(String(candidate || '').trim(), '');
+    if (cleanCand) rawRoots.push(cleanCand);
+  }
+  if (rawRoots.length === 0) {
+    return { decision: 'allow' };
+  }
+
+  const realRoots = [];
+  const seenRealRoots = new Set();
+  for (const r of rawRoots) {
+    const realR = resolveRealpathOrNearestAncestor(r) || r;
+    const normR = normalizePathCompare(realR);
+    if (normR && !seenRealRoots.has(normR)) {
+      seenRealRoots.add(normR);
+      realRoots.push(normR);
+    }
+  }
+
+  let insideBoundRoot = false;
+  let insideExemptSubdir = false;
+  for (const normRoot of realRoots) {
+    if (!isRelativeInside(normRoot, normRealTarget)) continue;
+    insideBoundRoot = true;
+    const rel = relative(normRoot, normRealTarget);
+    const firstSeg = rel ? rel.split(/[\\/]/)[0] : '';
+    const cmpSeg = process.platform === 'win32' ? firstSeg.toLowerCase() : firstSeg;
+    if (cmpSeg === '.agents' || cmpSeg === '.worktrees') {
+      insideExemptSubdir = true;
+      break;
+    }
+  }
+
+  if (!insideBoundRoot || insideExemptSubdir) {
+    return { decision: 'allow' };
+  }
+
+  const repo = coord.repoRoot || coord.workspacePath || '';
+  const cid = coord.conversationId || '';
+  const dispatchHint = coord.repoRoot
+    ? `createWorktree: true, coordinatorId: ${JSON.stringify(cid)}, workspacePath: ${JSON.stringify(repo)}`
+    : `createWorktree: false, coordinatorId: ${JSON.stringify(cid)}, workspacePath: ${JSON.stringify(repo)}`;
+  return {
+    decision: 'deny',
+    reason:
+      `This conversation is bound as the Project Coordinator for ${repo}; direct ${toolName} edits to bound repository files (${absTarget}) are blocked. ` +
+      `Instead, call call_mcp_tool with ServerName="apt_coordinator", ToolName="dispatch_thread" (${dispatchHint}) to create a tracked thr-NNN thread. ` +
+      'Only .agents/ (tasks/memory/rules), .worktrees/, and files outside the repository (such as Artifact or scratch files) may be edited directly.',
+  };
+}
+
+function readExactBytes(fd, buf, length, position) {
+  let total = 0;
+  while (total < length) {
+    const n = readSync(fd, buf, total, length - total, position + total);
+    if (n <= 0) break;
+    total += n;
+  }
+  return total;
+}
+
+function computeFileHeadHash(fd, size) {
+  const sigLen = Math.min(size, HOOK_TRANSCRIPT_HEAD_SIG_BYTES);
+  if (sigLen <= 0) return { headHash: '', headSigLen: 0 };
+  const buf = Buffer.allocUnsafe(sigLen);
+  const n = readExactBytes(fd, buf, sigLen, 0);
+  const slice = buf.subarray(0, n);
+  return {
+    headHash: createHash('sha1').update(slice).digest('hex'),
+    headSigLen: n,
+  };
+}
+
+function processHookTranscriptLine(state, line, lineByteOffset) {
+  if (!line || (!HOOK_TX_PREFILTER_RE.test(line) && !line.includes('\\u'))) {
+    return;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (!parsed || typeof parsed !== 'object') return;
+
+  if (parsed.step_index === 0) {
+    state.windowHasProtocol = false;
+    state.windowHasRetiredNotice = false;
+  }
+
+  if (typeof parsed.type === 'string' && COMPACTION_STEP_TYPE_RE.test(parsed.type)) {
+    state.windowHasProtocol = false;
+    state.windowHasRetiredNotice = false;
+    state.lastCheckpointOffset = lineByteOffset;
+    if (Number.isInteger(parsed.step_index) && parsed.step_index >= 0) {
+      state.latestCheckpointStep = parsed.step_index;
+    }
+    return;
+  }
+
+  if (
+    (parsed.type === 'USER_INPUT' || parsed.type === 'SYSTEM_MESSAGE') &&
+    typeof parsed.content === 'string'
+  ) {
+    const outer = parsed.content.replace(/<USER_REQUEST>[\s\S]*?<\/USER_REQUEST>/gi, '');
+    if (/<CONTEXT_SUMMARY>/i.test(outer)) {
+      state.windowHasProtocol = false;
+      state.windowHasRetiredNotice = false;
+      state.lastContextSummaryOffset = lineByteOffset;
+      if (Number.isInteger(parsed.step_index) && parsed.step_index >= 0) {
+        state.latestContextSummaryStep = parsed.step_index;
+      }
+    }
+  }
+
+  if (
+    parsed.type === 'SYSTEM_MESSAGE' &&
+    typeof parsed.content === 'string' &&
+    !parsed.content.includes('[Message]')
+  ) {
+    if (parsed.content.includes('[Project Coordinator Standing Protocol')) {
+      state.windowHasProtocol = true;
+    }
+    if (parsed.content.includes('[Project Coordinator Retired')) {
+      state.windowHasRetiredNotice = true;
+    }
+  }
+}
+
+function inspectTranscriptForHook(convId, overrideTranscriptPath = '', prevProbeState = null) {
+  const emptyState = {
+    latestCheckpointStep: -1,
+    latestContextSummaryStep: -1,
+    lastCheckpointOffset: -1,
+    lastContextSummaryOffset: -1,
+    windowHasProtocol: false,
+    windowHasRetiredNotice: false,
+  };
+  const rawOverride = String(overrideTranscriptPath || '').trim();
+  const targetPath = rawOverride
+    ? parseLocalTargetPath(rawOverride, '')
+    : getTranscriptPath(convId);
+  if (!targetPath) {
+    return {
+      exists: false,
+      resumedFromCursor: false,
+      effective: emptyState,
+      persistedProbeState: null,
+    };
+  }
+
+  let fd = -1;
+  try {
+    fd = openSync(targetPath, 'r');
+  } catch {
+    return {
+      exists: false,
+      resumedFromCursor: false,
+      effective: emptyState,
+      persistedProbeState: null,
+    };
+  }
+
+  try {
+    const st = fstatSync(fd);
+    const fileSize = Math.max(0, Number(st.size) || 0);
+    const ino = String(st.ino ?? '');
+    const { headHash, headSigLen } = computeFileHeadHash(fd, fileSize);
+
+    let headMatched = false;
+    if (
+      prevProbeState &&
+      typeof prevProbeState === 'object' &&
+      (!prevProbeState.path ||
+        normalizePathCompare(prevProbeState.path) === normalizePathCompare(targetPath)) &&
+      prevProbeState.ino === ino &&
+      Number.isFinite(prevProbeState.offset) &&
+      prevProbeState.offset >= 0 &&
+      prevProbeState.offset <= fileSize &&
+      typeof prevProbeState.headHash === 'string' &&
+      Number.isFinite(prevProbeState.headSigLen) &&
+      prevProbeState.headSigLen >= 0 &&
+      prevProbeState.headSigLen <= fileSize
+    ) {
+      if (prevProbeState.headSigLen === 0 && prevProbeState.headHash === '') {
+        headMatched = true;
+      } else if (prevProbeState.headSigLen === headSigLen) {
+        headMatched = prevProbeState.headHash === headHash;
+      } else {
+        const cmpLen = prevProbeState.headSigLen;
+        const cmpBuf = Buffer.allocUnsafe(cmpLen);
+        const nCmp = readExactBytes(fd, cmpBuf, cmpLen, 0);
+        headMatched =
+          nCmp === cmpLen &&
+          createHash('sha1').update(cmpBuf).digest('hex') === prevProbeState.headHash;
+      }
+    }
+
+    const resumedFromCursor = Boolean(headMatched);
+    const committedState = resumedFromCursor
+      ? {
+          latestCheckpointStep: Number.isInteger(prevProbeState.latestCheckpointStep)
+            ? prevProbeState.latestCheckpointStep
+            : -1,
+          latestContextSummaryStep: Number.isInteger(prevProbeState.latestContextSummaryStep)
+            ? prevProbeState.latestContextSummaryStep
+            : -1,
+          lastCheckpointOffset: Number.isFinite(prevProbeState.lastCheckpointOffset)
+            ? prevProbeState.lastCheckpointOffset
+            : -1,
+          lastContextSummaryOffset: Number.isFinite(prevProbeState.lastContextSummaryOffset)
+            ? prevProbeState.lastContextSummaryOffset
+            : -1,
+          windowHasProtocol: Boolean(prevProbeState.windowHasProtocol),
+          windowHasRetiredNotice: Boolean(prevProbeState.windowHasRetiredNotice),
+        }
+      : { ...emptyState };
+
+    let scanStart = resumedFromCursor ? Math.floor(prevProbeState.offset) : 0;
+    let dropFirstPartialLine = false;
+    if (fileSize - scanStart > HOOK_TRANSCRIPT_MAX_SCAN_BYTES) {
+      scanStart = Math.max(0, fileSize - HOOK_TRANSCRIPT_TAIL_BYTES);
+      if (scanStart > 0) {
+        const prevByte = Buffer.allocUnsafe(1);
+        const nPrev = readExactBytes(fd, prevByte, 1, scanStart - 1);
+        dropFirstPartialLine = nPrev !== 1 || prevByte[0] !== 0x0a;
+      }
+    }
+
+    let committedOffset = scanStart;
+    if (scanStart < fileSize) {
+      const chunkBuf = Buffer.allocUnsafe(HOOK_TRANSCRIPT_CHUNK_BYTES);
+      let pos = scanStart;
+      let carry = null;
+      let carryStartByteOffset = pos;
+      let skipOversizedLine = false;
+      let droppingFirst = dropFirstPartialLine;
+
+      while (pos < fileSize) {
+        const toRead = Math.min(HOOK_TRANSCRIPT_CHUNK_BYTES, fileSize - pos);
+        const n = readSync(fd, chunkBuf, 0, toRead, pos);
+        if (n <= 0) break;
+        const slice = chunkBuf.subarray(0, n);
+        let lineStart = 0;
+
+        while (lineStart < n) {
+          const nlIdx = slice.indexOf(0x0a, lineStart);
+          if (nlIdx === -1) break;
+          committedOffset = pos + nlIdx + 1;
+
+          if (skipOversizedLine || droppingFirst) {
+            skipOversizedLine = false;
+            droppingFirst = false;
+            carry = null;
+            lineStart = nlIdx + 1;
+            continue;
+          }
+
+          const lineByteOffset = carry ? carryStartByteOffset : pos + lineStart;
+          let seg = slice.subarray(lineStart, nlIdx);
+          if (carry) {
+            if (carry.length + seg.length > HOOK_TRANSCRIPT_MAX_LINE_BYTES) {
+              carry = null;
+              lineStart = nlIdx + 1;
+              continue;
+            }
+            seg = Buffer.concat([carry, seg]);
+            carry = null;
+          }
+          if (seg.length > 0 && seg[seg.length - 1] === 0x0d) {
+            seg = seg.subarray(0, seg.length - 1);
+          }
+          if (seg.length > 0) {
+            processHookTranscriptLine(committedState, seg.toString('utf8'), lineByteOffset);
+          }
+          lineStart = nlIdx + 1;
+        }
+
+        if (lineStart < n) {
+          const rem = slice.subarray(lineStart, n);
+          if (!skipOversizedLine) {
+            if (!carry) {
+              carryStartByteOffset = pos + lineStart;
+              if (rem.length > HOOK_TRANSCRIPT_MAX_LINE_BYTES) {
+                skipOversizedLine = true;
+              } else {
+                carry = Buffer.from(rem);
+              }
+            } else if (carry.length + rem.length > HOOK_TRANSCRIPT_MAX_LINE_BYTES) {
+              carry = null;
+              skipOversizedLine = true;
+            } else {
+              carry = Buffer.concat([carry, rem]);
+            }
+          }
+        }
+        pos += n;
+      }
+
+      const effectiveState = { ...committedState };
+      if (carry && carry.length > 0 && !droppingFirst && !skipOversizedLine) {
+        let seg = carry;
+        if (seg[seg.length - 1] === 0x0d) {
+          seg = seg.subarray(0, seg.length - 1);
+        }
+        if (seg.length > 0) {
+          processHookTranscriptLine(effectiveState, seg.toString('utf8'), carryStartByteOffset);
+        }
+      }
+
+      return {
+        exists: true,
+        resumedFromCursor,
+        effective: effectiveState,
+        persistedProbeState: {
+          path: targetPath,
+          ino,
+          size: fileSize,
+          offset: committedOffset,
+          headHash,
+          headSigLen,
+          latestCheckpointStep: committedState.latestCheckpointStep,
+          latestContextSummaryStep: committedState.latestContextSummaryStep,
+          lastCheckpointOffset: Math.max(
+            committedState.lastCheckpointOffset,
+            effectiveState.lastCheckpointOffset,
+          ),
+          lastContextSummaryOffset: Math.max(
+            committedState.lastContextSummaryOffset,
+            effectiveState.lastContextSummaryOffset,
+          ),
+          windowHasProtocol: committedState.windowHasProtocol,
+          windowHasRetiredNotice: committedState.windowHasRetiredNotice,
+        },
+      };
+    }
+
+    return {
+      exists: true,
+      resumedFromCursor,
+      effective: { ...committedState },
+      persistedProbeState: {
+        path: targetPath,
+        ino,
+        size: fileSize,
+        offset: committedOffset,
+        headHash,
+        headSigLen,
+        latestCheckpointStep: committedState.latestCheckpointStep,
+        latestContextSummaryStep: committedState.latestContextSummaryStep,
+        lastCheckpointOffset: committedState.lastCheckpointOffset,
+        lastContextSummaryOffset: committedState.lastContextSummaryOffset,
+        windowHasProtocol: committedState.windowHasProtocol,
+        windowHasRetiredNotice: committedState.windowHasRetiredNotice,
+      },
+    };
+  } catch {
+    return {
+      exists: false,
+      resumedFromCursor: false,
+      effective: emptyState,
+      persistedProbeState: null,
+    };
+  } finally {
+    if (fd >= 0) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors
+      }
+    }
+  }
+}
+
+function evaluateCompactionAndRollback({
+  txInspect,
+  prevLastStepCount = 0,
+  prevCheckpointStep = -1,
+  prevContextSummaryStep = -1,
+  prevProbeState = null,
+  hasStepCount = false,
+  stepCount = -1,
+  rawUserInput = '',
+  windowHasFlagName = 'windowHasProtocol',
+}) {
+  const prevStep = Number(prevLastStepCount) || 0;
+  const stepDropCompacted = Boolean(hasStepCount && prevStep > 0 && stepCount < prevStep);
+
+  const outerUserInput = String(rawUserInput || '').replace(
+    /<USER_REQUEST>[\s\S]*?<\/USER_REQUEST>/gi,
+    '',
+  );
+  const hasContextSummaryInInput = /<CONTEXT_SUMMARY>/i.test(outerUserInput);
+
+  const normPrevCpStep =
+    Number.isInteger(prevCheckpointStep) && prevCheckpointStep >= 0 ? prevCheckpointStep : -1;
+  const normPrevCpOffset = Number.isFinite(prevProbeState?.lastCheckpointOffset)
+    ? prevProbeState.lastCheckpointOffset
+    : -1;
+  const normPrevCsStep =
+    Number.isInteger(prevContextSummaryStep) && prevContextSummaryStep >= 0
+      ? prevContextSummaryStep
+      : -1;
+  const normPrevCsOffset = Number.isFinite(prevProbeState?.lastContextSummaryOffset)
+    ? prevProbeState.lastContextSummaryOffset
+    : -1;
+
+  const newCheckpointDetected = Boolean(
+    txInspect.exists &&
+      ((txInspect.effective.latestCheckpointStep >= 0 &&
+        txInspect.effective.latestCheckpointStep > normPrevCpStep) ||
+        (txInspect.resumedFromCursor &&
+          txInspect.effective.lastCheckpointOffset > normPrevCpOffset) ||
+        (!txInspect.resumedFromCursor &&
+          normPrevCpStep < 0 &&
+          txInspect.effective.latestCheckpointStep < 0 &&
+          txInspect.effective.lastCheckpointOffset >= 0)),
+  );
+
+  const newContextSummaryInTranscript = Boolean(
+    txInspect.exists &&
+      ((txInspect.effective.latestContextSummaryStep >= 0 &&
+        txInspect.effective.latestContextSummaryStep > normPrevCsStep) ||
+        (txInspect.resumedFromCursor &&
+          txInspect.effective.lastContextSummaryOffset > normPrevCsOffset) ||
+        (!txInspect.resumedFromCursor &&
+          normPrevCsStep < 0 &&
+          txInspect.effective.latestContextSummaryStep < 0 &&
+          txInspect.effective.lastContextSummaryOffset >= 0)),
+  );
+
+  const earlyWindowMissingNotice = Boolean(
+    hasStepCount &&
+      stepCount <= 2 &&
+      txInspect.exists &&
+      !txInspect.effective[windowHasFlagName],
+  );
+
+  const compacted = Boolean(
+    newCheckpointDetected ||
+      newContextSummaryInTranscript ||
+      hasContextSummaryInInput ||
+      stepDropCompacted,
+  );
+
+  return {
+    compacted,
+    earlyWindowMissingNotice,
+    needsNotice: compacted || earlyWindowMissingNotice,
+  };
+}
 
 function readStdin() {
   return new Promise((resolve) => {
@@ -72,13 +671,17 @@ function buildCoordinatorDirective(coord) {
   return [
     `[Project Coordinator Standing Protocol — Bound Scope: ${scopeLabel}]`,
     'This conversation is permanently bound as the ongoing Project Coordinator. Even when subsequent user messages omit the `/coord` prefix, you MUST continue operating strictly in Coordinator mode (always reply to the user in the language they use):',
-    '1. **NEVER call `invoke_subagent` (e.g. `research` / `self`) or `run_workflow`** for project tasks — ephemeral subagents do not appear on the APT board! Likewise, do NOT read large source files or edit application code directly inside this Coordinator session.',
-    '2. **Dispatch EVERY new task as a Project Thread**: Whether the user asks for code changes, bug fixes, or a read-only code/logic investigation, call `call_mcp_tool` with `ServerName: "apt_coordinator"`, `ToolName: "dispatch_thread"` to create a tracked project-local `thr-NNN` thread:',
-    `   - **Read-only investigation / logic check / non-repo project task**: Pass \`createWorktree: false\`, \`coordinatorId: ${JSON.stringify(cid)}\`, \`workspacePath: ${JSON.stringify(repo)}\` (starts instantly with zero Git worktree copy overhead while creating a tracked \`thr-NNN\` card on the APT board; omit \`model\` by default so the user's Settings default applies, and pass \`model\` only when explicitly requested).`,
-    `   - **Code review / cross-review**: Pass \`createWorktree: false\`, \`threadType: "review"\`, \`coordinatorId: ${JSON.stringify(cid)}\`, \`workspacePath: ${JSON.stringify(repo)}\` (omit \`model\` by default so the user's configured Review default model in Settings applies automatically; pass \`model\` only when explicitly requested).`,
+    '1. **Strict Coordinator Boundary (Tool & Command Discipline)**: Your role is strictly scoping goals, dispatching/tracking `thr-NNN` threads, managing Pending Decisions, task dossiers, Shared Project Memory, `.agents/` (`tasks/`/`memory/`/`rules/`), out-of-repo Artifact/`scratch/` docs, and **ONLY lightweight read-only metadata queries** via `run_command` (e.g., `git status`, `git log -n ...`, `git branch --list`, `git worktree list`, `gh issue|pr|release view/list`):',
+    '   - **`invoke_subagent` & `run_workflow`**: ONLY `browser` and `image-generator` are allowed via `invoke_subagent`; `research`, `self`, and `run_workflow` are strictly forbidden (ephemeral subagents do not appear on the APT board).',
+    '   - **`edit_file` & `write_file` whitelist**: ONLY `.agents/` (tasks/memory/rules), `.worktrees/`, and paths outside the bound repository (Artifact or `scratch/` files) are allowed; ALL other bound-repo files (including `plugin.json`, `README*.md`, `package.json`, `hooks.json`, source, and tests) MUST be edited via a Worktree thread.',
+    '   - **Prohibited direct actions (do NOT use `run_command` to bypass)**: NEVER run tests/builds/linters/regression suites (`node --test`, `npm test`, `pytest`, `mvn`, `cargo test`, etc.), NEVER run version bumps/release prep/release scripts/Git write or integration commands (`git commit`/`merge`/`cherry-pick`/`rebase`/`tag`/`push`/`pull`/`checkout`), `gh pr create|merge`, `gh release create|edit`, `npm publish`, or local plugin sync/overwrite, NEVER use `run_command` (redirection/Node/Python/PowerShell) to modify files inside the bound repository, and do NOT read large source files or perform multi-step source/log investigations directly.',
+    '2. **Dispatch EVERY task as a Project Thread**: Call `call_mcp_tool` with `ServerName: "apt_coordinator"`, `ToolName: "dispatch_thread"` to create a tracked project-local `thr-NNN` thread:',
+    `   - **Read-only investigation, test/build/regression runs, main-repo integration & release execution, or non-repo tasks**: Pass \`createWorktree: false\`, \`coordinatorId: ${JSON.stringify(cid)}\`, \`workspacePath: ${JSON.stringify(repo)}\` (runs directly without polluting Coordinator context while creating a tracked \`thr-NNN\` card on the APT board; includes \`git merge\`/\`tag\`/\`push\`, \`gh pr\`/\`release\`, post-merge full test suites, and local plugin sync; omit BOTH \`engine\` and \`model\` by default so the user's configured per-mode Settings apply automatically).`,
+    `   - **Code review / cross-review**: Pass \`createWorktree: false\`, \`threadType: "review"\`, \`coordinatorId: ${JSON.stringify(cid)}\`, \`workspacePath: ${JSON.stringify(repo)}\` (omit BOTH \`engine\` and \`model\` by default so the user's configured per-mode Settings apply automatically).`,
     hasRepo
-      ? `   - **Code changes / scripts / bug fixes**: Pass \`createWorktree: true\`, \`coordinatorId: ${JSON.stringify(cid)}\`, \`workspacePath: ${JSON.stringify(repo)}\` (automatically creates an isolated Git worktree and branch; omit \`model\` by default so the user's Settings default applies).`
-      : `   - **Note**: No local Git repository is bound to this scope; keep \`createWorktree: false\` and always pass \`coordinatorId: ${JSON.stringify(cid)}\`.`,
+      ? `   - **Code/doc/version changes, bug fixes, or release-prep commits**: Pass \`createWorktree: true\`, \`coordinatorId: ${JSON.stringify(cid)}\`, \`workspacePath: ${JSON.stringify(repo)}\` (creates an isolated Git worktree and branch for edits including \`plugin.json\`/\`package.json\`/\`README*.md\`; omit BOTH \`engine\` and \`model\` by default so the user's configured per-mode Settings apply automatically).`
+      : `   - **Note**: No local Git repository is bound to this scope; keep \`createWorktree: false\` and always pass \`coordinatorId: ${JSON.stringify(cid)}\` (omit BOTH \`engine\` and \`model\` by default so the user's configured per-mode Settings apply automatically).`,
+    '   - **NEVER override Settings on your own**: NEVER pass `engine`, `model`, `reasoningEffort`, or `sandboxMode` unless the USER explicitly requests a specific override in chat (even for cross-model code reviews, pass only `threadType: "review"` and let Settings pick the engine & model). Note: `codex` enforces a `read-only` sandbox on all `createWorktree: false` / `readonly` / `review` threads, so `createWorktree: false` threads needing write access or temp-dir writes (e.g., main-repo integration/release or write-needing tests) MUST run on the `antigravity` engine — if the user\'s `readonly` Settings default to `codex`, ask the user first to approve overriding `engine: "antigravity"` (or switching `readonly` Settings to Antigravity).',
     '   - **Match the user\'s language**: Write `title` and `taskPrompt` in the user\'s active conversation language (e.g. Chinese when the user speaks Chinese, English when the user speaks English), and instruct the Worker Thread to write its analysis and final summary in that same language.',
     '   - **NEVER use `schedule` to poll worker threads**: After dispatching or steering threads, end your turn and sleep at zero tokens — do NOT set `schedule` timers/crons to poll `list_threads` or `get_thread_detail`. Finished workers wake you automatically via `[THREAD_COMPLETION_SYNC]` (and background Watchdog patrols stalls at zero tokens); reserve `schedule` strictly for external non-thread waits without callbacks (e.g. remote CI/Jenkins).',
     '3. **Format `[THREAD_COMPLETION_SYNC]` callbacks as segmented summary cards**: When a background worker thread finishes, the system delivers a `[THREAD_COMPLETION_SYNC]` message to this session. Keep multiple callbacks cleanly separated by following this exact card layout (localized to the user\'s language):',
@@ -86,9 +689,10 @@ function buildCoordinatorDirective(coord) {
     '   - **3–5 concise takeaway bullets**: Summarize only root cause, key changes/findings, and any decision needed from the user. Do NOT dump long logs or large tables into the Coordinator session.',
     `   - **Trailing divider**: End the card with \`---\` (and if reusable project conventions emerged, curate Shared Project Memory via \`update_project_memory\` passing \`coordinatorId: ${JSON.stringify(cid)}\`, \`workspacePath: ${JSON.stringify(repo)}\`: keep \`.agents/rules/project-memory.md\` as a thin index \`<= 60\` lines, store module-specific details in \`.agents/memory/<topic>.md\` using \`topic\`, and when conventions change or bloat appears, call \`mode: "read"\` first then consolidate via \`mode: "replace"\` or split into topics rather than endlessly appending).`,
     '   - If a callback duplicates an already-reported conclusion, acknowledge briefly in one line or stay concise without exposing internal dedup metadata. **NEVER call `dispatch_thread` again in response to a completion sync!**',
-    `4. **Thread management & archiving policy**: To check thread status, steer an existing thread, or archive finished work, call \`list_threads\`, \`get_thread_detail\`, \`send_thread_message\`, or \`archive_thread\` — ALWAYS pass \`coordinatorId: ${JSON.stringify(cid)}\` and \`workspacePath: ${JSON.stringify(repo)}\` on every call so strict fail-closed cross-project isolation and project-local \`thr-NNN\` (plus legacy \`#N\`) lookup are enforced (single-thread calls without scope are rejected fail-closed). Follow strict mode-based archiving rules once a Worker Thread has completed and been reported: (a) **Read-only investigation / design / review threads (\`createWorktree: false\`)**: do **NOT** silently auto-archive right after reporting results — keep them visible on the active board so the user can inspect full details or ask follow-up questions; call \`archive_thread\` once the user acknowledges/confirms completion (e.g. "looks good", "ok", "got it" / "ok了", "知道了", "没问题", "验收通过") or explicitly requests archiving/cleanup; (b) **Feature development / code-change Worktree threads (\`createWorktree: true\`)**: do **NOT** auto-archive before user acceptance (even after changes are merged into a branch, keep the thread open for verification or follow-up iterations); however, **once the user confirms acceptance / sign-off** (e.g. "looks good", "ok", "accepted" / "ok了", "没问题", "验收通过") or explicitly requests archiving, **automatically call \`archive_thread\` directly** without waiting for a separate "archive" command.`,
+    `4. **Thread management & archiving policy**: To check thread status, steer an existing thread, or archive finished work, call \`list_threads\`, \`get_thread_detail\`, \`send_thread_message\`, or \`archive_thread\` — ALWAYS pass \`coordinatorId: ${JSON.stringify(cid)}\` and \`workspacePath: ${JSON.stringify(repo)}\` on every call so strict fail-closed cross-project isolation and project-local \`thr-NNN\` (plus legacy \`#N\`) lookup are enforced (single-thread calls without scope are rejected fail-closed). Follow strict mode-based archiving rules once a Worker Thread has completed and been reported: (a) **Read-only / shared-workspace threads (\`createWorktree: false\`)**: do **NOT** silently auto-archive right after reporting results — keep them visible on the active board so the user can inspect full details or ask follow-up questions; **only after confirming execution results and reporting them to the user** AND once the user acknowledges/confirms completion (e.g. "looks good", "ok", "got it" / "ok了", "知道了", "没问题", "验收通过") or explicitly requests archiving/cleanup, call \`archive_thread\`; (b) **Feature development / code-change Worktree threads (\`createWorktree: true\`)**: do **NOT** auto-archive before user acceptance (even after changes are merged into a branch, keep the thread open for verification or follow-up iterations); however, **once the user confirms acceptance / sign-off** (e.g. "looks good", "ok", "accepted" / "ok了", "没问题", "验收通过") or explicitly requests archiving, **automatically call \`archive_thread\` directly** without waiting for a separate "archive" command.`,
     `5. **Pending Decisions board (\`manage_decisions\`)**: Not limited to Worker Thread completion callbacks — whenever ANY reply from you asks the user to make a call or answer a binary/multi-choice/confirmation question (including everyday planning discussions, architecture/design trade-offs, whether to open an Issue first vs. implement directly, scheduling/priority choices, whether to merge a branch, whether to release, or whether to archive/clean up), you MUST synchronously call \`manage_decisions\` with \`action: "add"\`, \`coordinatorId: ${JSON.stringify(cid)}\`, \`workspacePath: ${JSON.stringify(repo)}\`, optional \`threadId\`, concise \`title\`, optional \`summary\`, and 1–3 quick-action \`options\` (\`send_coordinator\` / \`archive_thread\` / \`dismiss\`) so it pins in the right-hand **Pending Decisions** panel (users can also submit custom instructions directly on any card). Whenever the user replies directly in chat to decide, promptly call \`manage_decisions\` with \`action: "resolve"\` and \`decisionId\` to clear it so resolved items never linger on the board.`,
     `6. **Task list organization (\`manage_tasks\`)**: For multi-thread workflows (>= 2 collaborating threads such as research -> implementation -> review -> integration) or when tracking an explicit GitHub Issue / feature module / complex investigation, create a project-scoped \`tsk-NNN\` task first via \`manage_tasks\` (\`action: "create"\`, \`coordinatorId: ${JSON.stringify(cid)}\`, \`workspacePath: ${JSON.stringify(repo)}\`, \`title\`, optional \`issueRef\` / \`summary\`) and pass \`taskId: "tsk-NNN"\` in \`dispatch_thread\` (or link/filter via \`manage_tasks\` \`link_thread\` / \`unlink_thread\` and \`list_threads\` \`taskId\`). For one-off read-only queries or simple single-thread checks, call \`dispatch_thread\` directly without extra ceremony. Update \`summary\` at milestones, call \`manage_tasks\` (\`action: "complete"\`) once deliverables merge, and call \`manage_tasks\` (\`action: "archive"\`) after threads are properly archived via \`archive_thread\` (archiving a task never deletes unmerged or dirty Worktrees).`,
+    `7. **Board-triggered actions**: On \`[BOARD_ACTION]\`, call \`archive_thread(threadId, removeWorktree: true, deleteBranch: true, coordinatorId: ${JSON.stringify(cid)}, workspacePath: ${JSON.stringify(repo)})\` strictly for the verified listed threads (never touch unlisted, dirty, or unmerged threads). On \`[LEGACY_TOPIC_SPLIT_REQUEST]\` or \`[MEMORY_MIGRATION_REQUEST]\`, read via \`update_project_memory(mode: "read", ...)\`, split module details losslessly into \`.agents/memory/<topic>.md\`, tighten \`.agents/rules/project-memory.md\` (\`<= 60\` lines), and delete \`topic: "legacy"\` (\`mode: "delete"\`) after verifying zero omission.`,
   ].join('\n');
 }
 
@@ -134,8 +738,9 @@ async function main() {
         return;
       }
 
-      const toolName = input?.toolCall?.name || '';
-      const subType = input?.toolCall?.args?.TypeName || '';
+      const toolName = String(input?.toolCall?.name || input?.toolName || '').trim();
+      const toolArgs = input?.toolCall?.args || input?.toolInput || {};
+      const subType = toolArgs?.TypeName || '';
       if (
         (toolName === 'invoke_subagent' && subType !== 'browser' && subType !== 'image-generator') ||
         toolName === 'run_workflow'
@@ -148,9 +753,15 @@ async function main() {
             reason:
               `This conversation is bound as the Project Coordinator; do not use ${toolName} to delegate project tasks (ephemeral subagents are invisible on the APT board). ` +
               `Instead, call call_mcp_tool with ServerName="apt_coordinator", ToolName="dispatch_thread" to create a tracked thr-NNN thread ` +
-              `(pass createWorktree: false, coordinatorId: ${JSON.stringify(cid)}, workspacePath: ${JSON.stringify(repo)} for read-only checks, or createWorktree: true for Git repository code changes).`,
+              `(pass createWorktree: false, coordinatorId: ${JSON.stringify(cid)}, workspacePath: ${JSON.stringify(repo)} for read-only checks, test/build runs, or main-repo integration/release tasks, or createWorktree: true for Git repository code/doc/version changes).`,
           })}\n`,
         );
+        return;
+      }
+
+      if (toolName === 'edit_file' || toolName === 'write_file') {
+        const guardResult = evaluateCoordinatorRepoEditGuard(coord, toolName, toolArgs, input);
+        process.stdout.write(`${JSON.stringify(guardResult)}\n`);
         return;
       }
 
@@ -323,35 +934,87 @@ async function main() {
       let coord = db ? queryCoordinatorByConversationId(db, convId)?.coordinator || null : null;
       const directUserText = extractDirectUserMessage(input.lastUserInput);
       const hasSlashCoord = LEADING_SLASH_COORD_RE.test(directUserText);
+      const hasStepCount =
+        input.initialNumSteps !== undefined &&
+        input.initialNumSteps !== null &&
+        input.initialNumSteps !== '' &&
+        Number.isFinite(Number(input.initialNumSteps));
+      const stepCount = hasStepCount ? Math.max(0, Math.floor(Number(input.initialNumSteps))) : -1;
 
       // Check retired Coordinator BEFORE `/coord` auto-bootstrap so a retired session
       // can never silently hijack active Coordinator ownership via `/coord`.
       if (!coord && db) {
         const retiredOwner = findRetiredCoordinatorOwner({ __isDbScopeContext: true, __db: db }, convId);
         if (retiredOwner) {
-          const stepCount = Number(input.initialNumSteps) || 0;
           const ownerRebindSeq = Number(retiredOwner.rebindSeq) || 0;
           const prevNotice = retiredOwner.retiredNotified?.[convId] || null;
-          const compactedRetired = Boolean(
-            prevNotice?.lastStepCount && stepCount > 0 && stepCount < prevNotice.lastStepCount,
+          const txInspectRetired = inspectTranscriptForHook(
+            convId,
+            input.transcriptPath || '',
+            prevNotice?.transcriptProbeState || null,
           );
+          const retiredEval = evaluateCompactionAndRollback({
+            txInspect: txInspectRetired,
+            prevLastStepCount: prevNotice?.lastStepCount || 0,
+            prevCheckpointStep: prevNotice?.lastCheckpointStep ?? -1,
+            prevContextSummaryStep: prevNotice?.lastContextSummaryStep ?? -1,
+            prevProbeState: prevNotice?.transcriptProbeState || null,
+            hasStepCount,
+            stepCount,
+            rawUserInput: input.lastUserInput || '',
+            windowHasFlagName: 'windowHasRetiredNotice',
+          });
           const alreadyNotifiedForCurrentTarget = Boolean(
             prevNotice &&
               prevNotice.targetCoordinatorId === retiredOwner.conversationId &&
               (Number(prevNotice.rebindSeq) || 0) >= ownerRebindSeq &&
-              !compactedRetired &&
+              !retiredEval.needsNotice &&
               !hasSlashCoord,
           );
+          const nextRetiredCheckpointStep =
+            txInspectRetired.exists && txInspectRetired.effective.latestCheckpointStep >= 0
+              ? txInspectRetired.effective.latestCheckpointStep
+              : Number.isInteger(prevNotice?.lastCheckpointStep) &&
+                  prevNotice.lastCheckpointStep >= 0
+                ? prevNotice.lastCheckpointStep
+                : -1;
+          const nextRetiredContextSummaryStep =
+            txInspectRetired.exists && txInspectRetired.effective.latestContextSummaryStep >= 0
+              ? txInspectRetired.effective.latestContextSummaryStep
+              : Number.isInteger(prevNotice?.lastContextSummaryStep) &&
+                  prevNotice.lastContextSummaryStep >= 0
+                ? prevNotice.lastContextSummaryStep
+                : -1;
+          const retiredStepForSave = hasStepCount
+            ? stepCount
+            : Number(prevNotice?.lastStepCount) || 0;
 
           if (alreadyNotifiedForCurrentTarget) {
-            // Avoid writing SQLite on every retired turn; only checkpoint stepCount periodically for /compact detection
+            // Avoid writing SQLite on every retired turn; checkpoint stepCount/cursor periodically for /compact detection
+            const prevOffset = Number(prevNotice?.transcriptProbeState?.offset) || 0;
+            const nextOffset = txInspectRetired.persistedProbeState?.offset || 0;
+            const shouldCheckpointCursor = Boolean(
+              txInspectRetired.exists &&
+                (!prevNotice?.transcriptProbeState || nextOffset - prevOffset >= 64 * 1024),
+            );
             if (
-              stepCount > 0 &&
-              (!prevNotice.lastStepCount || stepCount >= prevNotice.lastStepCount + 6)
+              (hasStepCount &&
+                stepCount > 0 &&
+                (!prevNotice.lastStepCount || stepCount >= prevNotice.lastStepCount + 6)) ||
+              shouldCheckpointCursor
             ) {
               upsertRetiredCoordinatorNotice(db, retiredOwner.key, convId, {
                 ...prevNotice,
-                lastStepCount: stepCount,
+                lastStepCount: hasStepCount ? stepCount : prevNotice.lastStepCount || 0,
+                ...(nextRetiredCheckpointStep >= 0
+                  ? { lastCheckpointStep: nextRetiredCheckpointStep }
+                  : {}),
+                ...(nextRetiredContextSummaryStep >= 0
+                  ? { lastContextSummaryStep: nextRetiredContextSummaryStep }
+                  : {}),
+                ...(txInspectRetired.persistedProbeState
+                  ? { transcriptProbeState: txInspectRetired.persistedProbeState }
+                  : {}),
               });
             }
             process.stdout.write('{}\n');
@@ -364,7 +1027,16 @@ async function main() {
             notifiedAt,
             targetCoordinatorId: retiredOwner.conversationId,
             rebindSeq: Number(retiredOwner.rebindSeq) || 0,
-            lastStepCount: stepCount,
+            lastStepCount: retiredStepForSave,
+            ...(nextRetiredCheckpointStep >= 0
+              ? { lastCheckpointStep: nextRetiredCheckpointStep }
+              : {}),
+            ...(nextRetiredContextSummaryStep >= 0
+              ? { lastContextSummaryStep: nextRetiredContextSummaryStep }
+              : {}),
+            ...(txInspectRetired.persistedProbeState
+              ? { transcriptProbeState: txInspectRetired.persistedProbeState }
+              : {}),
           });
 
           process.stdout.write(
@@ -458,11 +1130,25 @@ async function main() {
       const messages = [];
       let shouldUpdateDirective = false;
       let shouldUpdateSteps = false;
-      const stepCount = Number(input.initialNumSteps) || 0;
-      const compacted = coord.lastStepCount && stepCount > 0 && stepCount < coord.lastStepCount;
+      const txInspect = inspectTranscriptForHook(
+        convId,
+        input.transcriptPath || '',
+        coord.transcriptProbeState || null,
+      );
+      const coordEval = evaluateCompactionAndRollback({
+        txInspect,
+        prevLastStepCount: coord.lastStepCount || 0,
+        prevCheckpointStep: coord.lastCheckpointStep ?? -1,
+        prevContextSummaryStep: coord.lastContextSummaryStep ?? -1,
+        prevProbeState: coord.transcriptProbeState || null,
+        hasStepCount,
+        stepCount,
+        rawUserInput: input.lastUserInput || '',
+        windowHasFlagName: 'windowHasProtocol',
+      });
 
-      // Push ONLY once on initial Coordinator bind (or after /compact) to prevent context bloat
-      if (coord.directiveVersion !== DIRECTIVE_VERSION || compacted) {
+      // Push on initial Coordinator bind, directive upgrade, /compact (CHECKPOINT or step drop), or first-turn rollback
+      if (coord.directiveVersion !== DIRECTIVE_VERSION || coordEval.needsNotice) {
         messages.push(buildCoordinatorDirective(coord));
         const prevDirectiveVer = Number(coord.directiveVersion) || 0;
         if (prevDirectiveVer < DIRECTIVE_VERSION) {
@@ -483,9 +1169,46 @@ async function main() {
         }
         shouldUpdateDirective = true;
       }
-      if (stepCount > 0 && (compacted || !coord.lastStepCount || stepCount >= coord.lastStepCount + 6)) {
+      const prevCoordStepCount = Number(coord.lastStepCount) || 0;
+      if (
+        hasStepCount &&
+        (coordEval.needsNotice ||
+          !prevCoordStepCount ||
+          stepCount < prevCoordStepCount ||
+          stepCount >= prevCoordStepCount + 6)
+      ) {
         shouldUpdateSteps = true;
       }
+
+      const nextCheckpointStep =
+        txInspect.exists && txInspect.effective.latestCheckpointStep >= 0
+          ? txInspect.effective.latestCheckpointStep
+          : Number.isInteger(coord.lastCheckpointStep) && coord.lastCheckpointStep >= 0
+            ? coord.lastCheckpointStep
+            : -1;
+      const nextContextSummaryStep =
+        txInspect.exists && txInspect.effective.latestContextSummaryStep >= 0
+          ? txInspect.effective.latestContextSummaryStep
+          : Number.isInteger(coord.lastContextSummaryStep) && coord.lastContextSummaryStep >= 0
+            ? coord.lastContextSummaryStep
+            : -1;
+      const prevProbe = coord.transcriptProbeState;
+      const nextProbe = txInspect.persistedProbeState;
+      const probeChanged = Boolean(
+        txInspect.exists &&
+          (!prevProbe ||
+            prevProbe.offset !== nextProbe.offset ||
+            prevProbe.size !== nextProbe.size ||
+            prevProbe.ino !== nextProbe.ino ||
+            prevProbe.lastCheckpointOffset !== nextProbe.lastCheckpointOffset ||
+            prevProbe.lastContextSummaryOffset !== nextProbe.lastContextSummaryOffset ||
+            nextCheckpointStep !==
+              (Number.isInteger(coord.lastCheckpointStep) ? coord.lastCheckpointStep : -1) ||
+            nextContextSummaryStep !==
+              (Number.isInteger(coord.lastContextSummaryStep)
+                ? coord.lastContextSummaryStep
+                : -1)),
+      );
 
       // Fallback injection ONLY for active threads belonging to this coordinator (`idx_threads_coord_active`)
       // Supports multi-round follow-ups via lastSyncedStepIndex / notifiedStepIndex watermark.
@@ -592,15 +1315,33 @@ async function main() {
       }
 
       if (
-        shouldUpdateSteps &&
+        (shouldUpdateSteps || probeChanged) &&
         !shouldUpdateDirective &&
         notifiedIds.length === 0 &&
         resumedCancelClearMap.size === 0
       ) {
-        updateCoordinatorStepCount(db, coord.key, stepCount, now);
+        if (probeChanged) {
+          updateCoordinatorHookState(
+            db,
+            coord.key,
+            {
+              stepCount,
+              hasStepCount: shouldUpdateSteps || (hasStepCount && stepCount !== prevCoordStepCount),
+              ...(nextCheckpointStep >= 0 ? { lastCheckpointStep: nextCheckpointStep } : {}),
+              ...(nextContextSummaryStep >= 0
+                ? { lastContextSummaryStep: nextContextSummaryStep }
+                : {}),
+              ...(nextProbe ? { transcriptProbeState: nextProbe } : {}),
+            },
+            now,
+          );
+        } else {
+          updateCoordinatorStepCount(db, coord.key, stepCount, now);
+        }
       } else if (
         shouldUpdateDirective ||
         shouldUpdateSteps ||
+        probeChanged ||
         notifiedIds.length > 0 ||
         resumedCancelClearMap.size > 0
       ) {
@@ -611,9 +1352,14 @@ async function main() {
             null;
           if (freshCoord && freshCoord.conversationId === convId) {
             if (shouldUpdateDirective) freshCoord.directiveVersion = DIRECTIVE_VERSION;
-            if (shouldUpdateSteps || (stepCount > 0 && stepCount !== freshCoord.lastStepCount)) {
+            if (shouldUpdateSteps || (hasStepCount && stepCount !== (Number(freshCoord.lastStepCount) || 0))) {
               freshCoord.lastStepCount = stepCount;
             }
+            if (nextCheckpointStep >= 0) freshCoord.lastCheckpointStep = nextCheckpointStep;
+            if (nextContextSummaryStep >= 0) {
+              freshCoord.lastContextSummaryStep = nextContextSummaryStep;
+            }
+            if (nextProbe) freshCoord.transcriptProbeState = nextProbe;
             freshCoord.updatedAt = now;
             upsertCoordinator(txDb, freshCoord.key || coord.key, freshCoord);
           }
