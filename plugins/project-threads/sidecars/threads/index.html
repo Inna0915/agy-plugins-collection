@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-status-tint="off">
+<html lang="en" data-status-tint="off" data-light-palette="slate">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -90,6 +90,10 @@
         <button type="button" role="tab" class="nav-tab" data-tab="library" id="tab-library" aria-selected="false">
           <span id="lbl-tab-library">Library</span>
           <span id="cnt-library" class="tab-count tabular"></span>
+        </button>
+        <button type="button" role="tab" class="nav-tab" data-tab="reports" id="tab-reports" aria-selected="false">
+          <span id="lbl-tab-reports">Reports</span>
+          <span id="cnt-reports" class="tab-count tabular"></span>
         </button>
         <button type="button" role="tab" class="nav-tab" data-tab="archived" id="tab-archived" aria-selected="false">
           <span id="lbl-tab-archived">Archived</span>
@@ -199,9 +203,11 @@
           </div>
           <div id="goal-title" class="goal-title">Current Project</div>
           <div id="goal-sub" class="goal-sub"></div>
-          <div id="goal-companion" class="goal-companion"></div>
           <div id="goal-coord-usage" class="goal-coord-usage" hidden></div>
+          <div id="goal-companion" class="goal-companion"></div>
         </div>
+
+        <div id="coord-recent-report-bar" class="pt-card coord-brief-bar" hidden></div>
 
         <div id="migration-transition-banner" class="migration-transition-banner" hidden>
           <div class="migration-transition-head">
@@ -302,7 +308,30 @@
         </div>
       </div>
 
-      <!-- Tab 3: Archived Threads -->
+      <!-- Tab 3: Project Reports (Auto-Discovered Active & Historical Reports) -->
+      <div id="reports-pane" hidden>
+        <div class="pt-card reports-toolbar-card">
+          <div class="reports-filter-row">
+            <input id="reports-search-input" type="search" class="reports-search-input" autocomplete="off" spellcheck="false" placeholder="Search reports, files, thr-NNN...">
+            <select id="reports-task-filter" class="reports-task-select" aria-label="Filter by task"></select>
+          </div>
+          <div class="reports-meta-row">
+            <label class="chk reports-arch-chk">
+              <input id="reports-include-archived" type="checkbox" checked>
+              <span id="lbl-reports-include-archived">Include archived history</span>
+            </label>
+            <span id="reports-summary-meta" class="reports-summary-meta tabular"></span>
+            <button type="button" id="btn-reports-refresh" class="row-act">Refresh</button>
+          </div>
+          <div id="reports-backfill-bar" class="reports-backfill-bar" hidden>
+            <span id="reports-backfill-text" class="reports-backfill-text"></span>
+            <button type="button" id="btn-reports-scan-more" class="row-act act-primary"></button>
+          </div>
+        </div>
+        <div id="reports-list" class="reports-list"></div>
+      </div>
+
+      <!-- Tab 4: Archived Threads (Collapsed by Default) & External Codex Sessions -->
       <div id="archived-pane" hidden>
         <div id="archived-subtabs" class="archived-subtabs" role="tablist" aria-label="Archived sections" hidden>
           <button type="button" role="tab" id="btn-archived-subtab-threads" class="archived-subtab-btn active" data-archived-subtab="threads" aria-selected="true">
@@ -678,6 +707,34 @@
           </div>
         </div>
 
+        <div class="field dossier-auto-review-field">
+          <div class="dossier-auto-review-row">
+            <div class="dossier-auto-review-copy">
+              <div id="lbl-dossier-auto-review" class="settings-sublabel">Manual Review Before Overwrite</div>
+              <div id="desc-dossier-auto-review" class="settings-field-hint"></div>
+            </div>
+            <button
+              type="button"
+              id="btn-dossier-auto-review-switch"
+              class="pt-switch"
+              role="switch"
+              aria-checked="false"
+              aria-labelledby="lbl-dossier-auto-review"
+              aria-describedby="desc-dossier-auto-review"
+            >
+              <span class="pt-switch-track" aria-hidden="true">
+                <span class="pt-switch-thumb"></span>
+              </span>
+              <span id="val-dossier-auto-review" class="pt-switch-label" aria-hidden="true">Auto Overwrite</span>
+            </button>
+          </div>
+          <div id="dossier-auto-review-seg" class="seg-group dossier-auto-review-seg" role="tablist" hidden>
+            <button type="button" role="tab" class="seg-btn active" data-dossier-review="inherit" id="btn-dossier-review-inherit" aria-selected="true">Follow Global</button>
+            <button type="button" role="tab" class="seg-btn" data-dossier-review="false" id="btn-dossier-review-false" aria-selected="false">Auto Overwrite</button>
+            <button type="button" role="tab" class="seg-btn" data-dossier-review="true" id="btn-dossier-review-true" aria-selected="false">Manual Review</button>
+          </div>
+        </div>
+
         <div id="dossier-auto-settings-meta" class="wd-status-meta dossier-auto-meta"></div>
         <div id="dossier-auto-unsupported-hint" class="settings-field-hint" hidden></div>
 
@@ -691,8 +748,23 @@
 
       <div id="settings-appearance-card" class="pt-card appearance-card">
         <div class="settings-card-hdr">
-          <span id="lbl-appearance-hdr" class="settings-card-title">Companion &amp; Motion</span>
+          <span id="lbl-appearance-hdr" class="settings-card-title">Appearance, Companion &amp; Motion</span>
           <button type="button" id="btn-appearance-reset" class="row-act">Reset Defaults</button>
+        </div>
+
+        <div class="field settings-model-group">
+          <div id="lbl-appearance-palette" class="settings-group-label">Light Palette (Dark uses Deep Obsidian)</div>
+          <div id="set-appearance-palette-seg" class="seg-group appearance-palette-seg" role="radiogroup" aria-labelledby="lbl-appearance-palette">
+            <button type="button" role="radio" class="seg-btn active" data-light-palette="slate" id="btn-palette-slate" aria-checked="true">Slate Frost</button>
+            <button type="button" role="radio" class="seg-btn" data-light-palette="warm" id="btn-palette-warm" aria-checked="false">Warm Paper</button>
+          </div>
+          <div id="desc-appearance-palette" class="settings-field-hint"></div>
+        </div>
+
+        <div class="field settings-model-group">
+          <div id="lbl-appearance-task-actions" class="settings-group-label">Pinned Task Card Buttons</div>
+          <div id="set-appearance-task-actions" class="appearance-task-actions-grid" role="group" aria-labelledby="lbl-appearance-task-actions"></div>
+          <div id="desc-appearance-task-actions" class="settings-field-hint"></div>
         </div>
 
         <div class="field settings-model-group">
@@ -993,6 +1065,23 @@
         <button type="button" id="pt-modal-alt" class="btn-secondary" hidden></button>
         <button type="button" id="pt-modal-confirm" class="btn-solid"></button>
       </div>
+    </div>
+  </div>
+
+  <!-- ==================== REPORT PREVIEW & COORDINATOR BRIEF MODAL ==================== -->
+  <div id="pt-brief-modal-backdrop" class="pt-modal-backdrop pt-brief-backdrop" hidden>
+    <div id="pt-brief-modal" class="pt-modal pt-brief-modal" role="dialog" aria-modal="true" aria-labelledby="pt-brief-modal-title">
+      <div class="pt-modal-hdr pt-brief-modal-hdr">
+        <div class="pt-brief-title-wrap">
+          <span id="pt-brief-modal-title" class="pt-modal-title"></span>
+          <span id="pt-brief-modal-sub" class="pt-brief-modal-sub mono"></span>
+        </div>
+        <button type="button" id="pt-brief-modal-close" class="icon-ghost-btn" aria-label="Close">
+          <svg class="ico ico-sm" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div id="pt-brief-modal-toolbar" class="pt-brief-modal-toolbar" hidden></div>
+      <div id="pt-brief-modal-body" class="pt-modal-body pt-brief-modal-body"></div>
     </div>
   </div>
 

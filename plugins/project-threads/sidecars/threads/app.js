@@ -14,7 +14,7 @@
   const CHAT_POLL_HIDDEN_MS = 10_000;
   const DOSSIER_BG_REFRESH_POLL_MS = 2500;
   const DOSSIER_BG_REFRESH_POLL_BLURRED_MS = 10_000;
-  const EXPECTED_SERVER_API_REVISION = 26;
+  const EXPECTED_SERVER_API_REVISION = 27;
   const LEGACY_TOPIC_ID_RE = /^legacy(?:-[a-z0-9]+)*$/i;
   const SAFE_CODEX_SESSION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{7,127}$/;
   function isValidConversationIdFormat(raw) {
@@ -112,7 +112,43 @@
       liveTipStale: 'Reconnecting to sidecar…',
       tabThreads: 'Threads',
       tabLibrary: 'Library',
+      tabReports: 'Reports',
       tabArchived: 'Archived',
+      coordBriefTag: 'Latest Brief',
+      coordBriefViewAll: (n) => (n > 0 ? `Briefs (${n})` : 'Briefs'),
+      coordBriefFeedTitle: 'Coordinator Recent Reports',
+      coordBriefIncludeRetired: (n) => (n > 0 ? `Include retired coordinators (${n})` : 'Include retired coordinators'),
+      coordBriefRetiredTag: 'Retired Coord',
+      coordBriefSearchPh: 'Filter by thread, task, or keyword...',
+      coordBriefEmpty: 'No coordinator completion reports found yet.',
+      coordBriefLocateBtn: 'Locate Thread',
+      coordBriefBackBtn: 'Back',
+      threadBriefBtn: 'Brief',
+      threadBriefTip: 'View coordinator report and thread artifacts',
+      threadReportsBtn: (n) => `Reports (${n})`,
+      threadBriefTabCoord: (n) => `Coordinator Brief (${n})`,
+      threadBriefTabArtifacts: (n) => `Artifacts & Output (${n})`,
+      threadBriefFullOutputTitle: 'Full Thread Output',
+      threadBriefNoCoord: 'No coordinator report matched this thread.',
+      threadBriefNoReports: 'No report files or links detected for this thread.',
+      reportsSearchPh: 'Search reports, files, thr-NNN...',
+      reportsAllTasks: 'All Tasks',
+      reportsIncludeArchived: 'Include archived history',
+      reportsRefreshBtn: 'Refresh',
+      reportsSummary: (total) => `${total} reports`,
+      reportsBackfillHint: (n) => `${n} older archived threads not yet indexed`,
+      reportsBackfillBtn: 'Scan More History',
+      reportsEmpty: 'No reports discovered yet for this project.',
+      reportsPreviewBtn: 'Preview',
+      reportsOpenMainBtn: 'Open in Main',
+      reportsOpenExtBtn: 'Open Externally',
+      reportsCopyPathBtn: 'Copy Path',
+      reportsLoading: 'Scanning reports...',
+      reportsOpenedExtToast: 'Opened with system app',
+      reportsOpenExtErrToast: 'Failed to open externally',
+      dossierAutoBadge: 'Auto',
+      gcTrackDossierBtn: 'Dossier',
+      gcTrackCustomBtn: 'Custom',
       newBtn: 'New',
       drawerTitle: 'New background thread',
       closeTip: 'Close',
@@ -1452,6 +1488,7 @@
       dossierAutoUnsupportedErr:
         'Sidecar backend is outdated (missing dossier auto-update support). Reload the plugin or Antigravity window.',
       dossierBgSrcAutoPill: 'Auto',
+      dossierBgSrcCoordPill: 'Coordinator',
       dossierBgSrcManualPill: 'Manual',
       dossierBgAutoRunningText: (tid) =>
         tid ? `Auto-updating dossier in background (${tid})` : 'Auto-updating dossier in background',
@@ -1475,6 +1512,49 @@
         task_reopened: 'Task reopened',
         doc_attached: 'Doc attached',
       },
+      dossierAutoReviewLabel: 'Manual Review Before Overwrite',
+      dossierAutoReviewDescGlobal:
+        'When enabled, both automatic and manual AI dossier updates stage a draft for diff review in View D instead of overwriting directly. Deterministic timeline sync still auto-appends.',
+      dossierAutoReviewDescProject: (proj) =>
+        `Overrides manual review policy for "${proj}" only.`,
+      dossierAutoReviewAutoLabel: 'Auto Overwrite',
+      dossierAutoReviewManualLabel: 'Manual Review',
+      dossierAutoReviewFollow: (lbl) => `Follow Global (${lbl})`,
+      dossierAutoReviewUnsupported:
+        'Manual review toggle requires backend rev 27 (task_dossier_review_approval).',
+      coordTaskPendingReviewBadge: 'Pending Review',
+      coordTaskPendingReviewTip:
+        'Pending AI dossier update awaiting review. Click to inspect diff in Dossier.',
+      dossierReviewCardTitle: 'AI Dossier Draft Pending Review',
+      dossierReviewStaleWarn:
+        'Current dossier changed after this draft was generated (timeline sync or manual edit). Review the diff carefully before overwriting.',
+      dossierReviewDraftMissingErr:
+        'The staged draft file on disk is missing or failed integrity check and cannot be applied. Discard this draft and refresh again.',
+      dossierReviewConflictNotice:
+        'The dossier or candidate draft changed while reviewing. Diff has been refreshed to the latest version.',
+      dossierReviewMetaGenerated: 'Generated',
+      dossierReviewMetaModel: 'Model',
+      dossierReviewMetaSummary: 'Summary',
+      dossierReviewDiffEmpty:
+        'No line differences detected between current dossier and candidate draft.',
+      dossierReviewFoldLabel: (n) => `Show ${n} unchanged lines`,
+      dossierReviewUnfoldHideLabel: (n) => `Collapse ${n} unchanged lines`,
+      dossierReviewApplyBtn: 'Confirm Overwrite',
+      dossierReviewApplyStaleConfirmBtn: 'Click Again to Confirm Overwrite',
+      dossierReviewApplyingBtn: 'Applying…',
+      dossierReviewCancelConfirmBtn: 'Cancel',
+      dossierReviewStaleConfirmHint:
+        'Baseline changed: click again to confirm overwriting newer dossier changes, or click Cancel.',
+      dossierReviewDiscardBtn: 'Discard Draft',
+      dossierReviewDiscardingBtn: 'Discarding…',
+      dossierReviewAppliedToast: 'Dossier updated from reviewed AI draft',
+      dossierReviewDiscardedToast: 'Pending dossier draft discarded',
+      dossierReviewReadyToast: 'AI dossier draft ready for review in Overview',
+      dossierReviewNoChangeToast: 'Dossier already up to date (no changes needed)',
+      dossierReviewUnsupported:
+        'Dossier review approval requires backend rev 27 (task_dossier_review_approval).',
+      dossierReviewDiffAddStat: (n) => `+${n}`,
+      dossierReviewDiffDelStat: (n) => `-${n}`,
       ctxWindowTitle: 'Context window',
       ctxRingBtnTip: (pctText, tokText) =>
         pctText && tokText
@@ -1618,12 +1698,42 @@
         'Sidecar backend is outdated (missing thread_worktree_merge_request capability). Reload APT or the Antigravity window.',
       mergeWtNoCoordErr: 'No active Coordinator is bound to handle this merge request.',
       gcSkinNames: {
+        'whale-chan': 'Whale-chan (Animated)',
+        aurora: 'Fluid Aurora',
+        wave: 'Minimal Wave',
+        gyro: 'Quantum Gyro',
+        neural: 'Neural Mesh',
+        matrix: 'Matrix LED',
+        radar: 'Sonar Radar',
+        dna: 'Double Helix',
+        spark: 'Forge Sparks',
+        ring: 'Glow Ring',
+        cyberpet: 'Coding Cat',
         orb: 'Dot Matrix Orb',
         pixel: 'Pixel Buddy',
         geo: 'Minimal Prism',
         fluid: 'Fluid Spirit',
         pulse: 'Minimal Pulse',
         bot: 'Micro Bot',
+      },
+      gcSkinDescs: {
+        'whale-chan': '3-state original maid sprite',
+        aurora: 'Fluid gradient breathing orb',
+        wave: '5-bar damped equalizer',
+        gyro: 'Dual orbital rings & particles',
+        neural: 'Pulsing multi-node mesh',
+        matrix: '3x3 LED wave matrix',
+        radar: 'Coordinator sonar sweep',
+        dna: 'Phase-shifted double helix',
+        spark: 'Rising embers / idle star',
+        ring: 'Live progress ring readout',
+        cyberpet: 'Typing paws / napping idle',
+        orb: 'Classic dot matrix orbit',
+        pixel: 'Classic 9x9 pixel face',
+        geo: 'Classic geometric prism',
+        fluid: 'Classic fluid spirit',
+        pulse: 'Classic waveform pulse',
+        bot: 'Classic micro robot',
       },
       gcSkinSwitchTip: (curName, nextName) =>
         `Skin: ${curName} (click to choose, Shift+click -> ${nextName})`,
@@ -1697,6 +1807,23 @@
       gcPillRunningTip: 'Expand and scroll to Working Threads',
       gcPillMergeable: (n) => `${n} mergeable`,
       gcPillMergeableTip: 'Locate first merge-ready worktree thread',
+      gcPillAlertDegraded: 'Sync degraded',
+      gcPillAlertStalled: (n) => `${n} stalled`,
+      gcPillAlertBoth: (n) => `Degraded, ${n} stalled`,
+      gcPillAlertTip: 'Inspect active alert or degraded status',
+      gcTracksRegionAria: 'Parallel task and thread progress tracks',
+      gcTracksMoreBtn: (n) => `+${n} more`,
+      gcTracksCollapseBtn: 'Collapse',
+      gcTracksMoreTip: (n) => `Show ${n} more parallel track${n === 1 ? '' : 's'}`,
+      gcTracksCollapseTip: 'Collapse extra parallel tracks',
+      gcTrackSelectTip: (label, isSelected) =>
+        isSelected
+          ? `Focused: ${label} (click again to return to overview)`
+          : `Click to pin and focus: ${label}`,
+      gcTrackNextTodo: (todo) => `Next: ${todo}`,
+      gcFocusTaskTip: 'Open task dossier and todo checklist',
+      gcFocusThreadViewBTip: 'Open thread conversation (View B)',
+      gcTrackReadyCountLabel: (done, total) => `Done ${done}/${total}`,
       gcPokeLines: {
         unbound: [
           'Bind a coordinator above so we can team up right away!',
@@ -1762,6 +1889,29 @@
         on: 'On',
         off: 'Off',
       },
+      appearancePaletteLabel: 'Light Palette',
+      appearancePaletteDesc: 'Choose light-mode palette; dark mode automatically uses Deep Obsidian.',
+      appearancePaletteOpts: {
+        slate: 'Slate Frost',
+        warm: 'Warm Paper',
+      },
+      appearanceTaskActionsLabel: 'Pinned Task Card Buttons',
+      appearanceTaskActionsDesc: 'Checked actions stay visible on task cards; unchecked items tuck into the overflow menu.',
+      taskActionPinLabels: {
+        complete: 'Complete',
+        archive: 'Archive',
+        dispatch: '+ Dispatch',
+        dossier: 'Dossier',
+        edit: 'Edit',
+        link: 'Link',
+      },
+      overflowMoreTip: 'More actions',
+      overflowAllPinned: 'All actions pinned',
+      expandAllCardsBtn: 'Expand All',
+      expandRunningOnlyBtn: 'Running Only',
+      expandAllCardsTip: 'Expand all active thread cards',
+      expandRunningOnlyTip: 'Collapse ready threads and keep running/attention expanded',
+      overviewRunningInline: (n) => `${n} running`,
     },
 
     'zh-CN': {
@@ -1772,7 +1922,43 @@
       liveTipStale: '正在重新连接侧边栏服务…',
       tabThreads: '线程',
       tabLibrary: '知识库',
+      tabReports: '报告',
       tabArchived: '已归档',
+      coordBriefTag: '最近汇报',
+      coordBriefViewAll: (n) => (n > 0 ? `全部汇报 (${n})` : '查看汇报'),
+      coordBriefFeedTitle: '主控最近汇报时间线',
+      coordBriefIncludeRetired: (n) => (n > 0 ? `含历史退休主控 (${n})` : '含历史退休主控'),
+      coordBriefRetiredTag: '历史主控',
+      coordBriefSearchPh: '按线程号、任务号或关键词筛选...',
+      coordBriefEmpty: '暂未匹配到主控汇报记录。',
+      coordBriefLocateBtn: '定位线程',
+      coordBriefBackBtn: '返回',
+      threadBriefBtn: '汇报',
+      threadBriefTip: '查看主控最近汇报与本线程产物报告',
+      threadReportsBtn: (n) => `报告 (${n})`,
+      threadBriefTabCoord: (n) => `主控汇报 (${n})`,
+      threadBriefTabArtifacts: (n) => `产物报告与输出 (${n})`,
+      threadBriefFullOutputTitle: '线程完整输出',
+      threadBriefNoCoord: '暂未在主控会话中匹配到该线程的汇报卡片。',
+      threadBriefNoReports: '该线程暂未检测到 .md / HTML / Confluence 报告产物。',
+      reportsSearchPh: '搜报告标题、路径、thr-NNN...',
+      reportsAllTasks: '全部任务',
+      reportsIncludeArchived: '包含已归档历史',
+      reportsRefreshBtn: '刷新',
+      reportsSummary: (total) => `共 ${total} 份报告`,
+      reportsBackfillHint: (n) => `还有 ${n} 条更早历史线程未建立索引`,
+      reportsBackfillBtn: '继续回溯历史',
+      reportsEmpty: '当前项目暂未发现报告产物。',
+      reportsPreviewBtn: '预览',
+      reportsOpenMainBtn: '主窗打开',
+      reportsOpenExtBtn: '系统打开',
+      reportsCopyPathBtn: '复制路径',
+      reportsLoading: '正在扫描并建立报告索引...',
+      reportsOpenedExtToast: '已调用系统默认程序打开',
+      reportsOpenExtErrToast: '系统打开失败',
+      dossierAutoBadge: '自动',
+      gcTrackDossierBtn: '卷宗',
+      gcTrackCustomBtn: '其他指令',
       newBtn: '新建',
       drawerTitle: '新建后台工作线程',
       closeTip: '关闭',
@@ -3082,6 +3268,7 @@
       dossierAutoUnsupportedErr:
         '当前 Sidecar 后端版本过旧（暂不支持档案自动更新配置），请重载插件或 Antigravity 窗口。',
       dossierBgSrcAutoPill: '自动',
+      dossierBgSrcCoordPill: '总控',
       dossierBgSrcManualPill: '手动',
       dossierBgAutoRunningText: (tid) =>
         tid ? `后台正在自动整理档案 ${tid}` : '后台正在自动整理档案',
@@ -3105,6 +3292,47 @@
         task_reopened: '任务重开',
         doc_attached: '关联文档',
       },
+      dossierAutoReviewLabel: 'AI 更新需人工审核',
+      dossierAutoReviewDescGlobal:
+        '开启后，自动与手动 AI 更新档案均先暂存候选草稿，在任务档案抽屉核对行级 Diff 后再确认覆盖（默认关闭 = 自动覆盖）；确定性时间线仍零 Token 自动记录。',
+      dossierAutoReviewDescProject: (proj) =>
+        `仅覆盖项目「${proj}」的人工审核策略，或继承全局默认。`,
+      dossierAutoReviewAutoLabel: '自动覆盖',
+      dossierAutoReviewManualLabel: '需人工审核',
+      dossierAutoReviewFollow: (lbl) => `跟随全局（${lbl}）`,
+      dossierAutoReviewUnsupported:
+        '人工审核开关需要后端 rev 27（task_dossier_review_approval）支持，请重载窗口。',
+      coordTaskPendingReviewBadge: '待审阅',
+      coordTaskPendingReviewTip: '存在待审阅的 AI 档案更新草稿，点击打开任务档案核对 Diff',
+      dossierReviewCardTitle: 'AI 档案更新待审阅',
+      dossierReviewStaleWarn:
+        '草稿生成后当前档案已被时间线或人工更新，建议仔细核对 Diff 后再确认覆盖。',
+      dossierReviewDraftMissingErr:
+        '磁盘上的待审阅草稿文件已丢失或校验失败，无法直接覆盖。请点击「舍弃草稿」清理后重新触发整理。',
+      dossierReviewConflictNotice:
+        '审阅期间当前档案或候选草稿已发生变更，Diff 已自动刷新为最新版本，请核对后再操作。',
+      dossierReviewMetaGenerated: '生成于',
+      dossierReviewMetaModel: '模型',
+      dossierReviewMetaSummary: '摘要',
+      dossierReviewDiffEmpty: '当前档案与候选草稿之间未检测到行级差异。',
+      dossierReviewFoldLabel: (n) => `展开 ${n} 行未改动内容`,
+      dossierReviewUnfoldHideLabel: (n) => `收起 ${n} 行未改动内容`,
+      dossierReviewApplyBtn: '确认覆盖',
+      dossierReviewApplyStaleConfirmBtn: '再次点击确认覆盖最新改动',
+      dossierReviewApplyingBtn: '覆盖中…',
+      dossierReviewCancelConfirmBtn: '取消',
+      dossierReviewStaleConfirmHint:
+        '基准已过期：再次点击将直接覆盖期间新增的档案改动，或点击取消。',
+      dossierReviewDiscardBtn: '舍弃草稿',
+      dossierReviewDiscardingBtn: '舍弃中…',
+      dossierReviewAppliedToast: '已按审阅结果确认覆盖任务档案',
+      dossierReviewDiscardedToast: '已舍弃待审阅草稿',
+      dossierReviewReadyToast: 'AI 档案更新草稿已生成，请在概览中审阅 Diff',
+      dossierReviewNoChangeToast: '任务档案内容已最新，无需覆盖',
+      dossierReviewUnsupported:
+        '档案审阅确认需要后端 rev 27（task_dossier_review_approval）支持，请重载窗口。',
+      dossierReviewDiffAddStat: (n) => `+${n}`,
+      dossierReviewDiffDelStat: (n) => `-${n}`,
       ctxWindowTitle: '上下文窗口',
       ctxRingBtnTip: (pctText, tokText) =>
         pctText && tokText
@@ -3246,12 +3474,42 @@
         '当前 Sidecar 后端版本滞后（缺少 thread_worktree_merge_request 能力）。请在插件管理器中重开 APT 或重载 Antigravity 窗口。',
       mergeWtNoCoordErr: '当前项目尚未绑定活跃总控，无法发起合入请求。',
       gcSkinNames: {
+        'whale-chan': '鲸鱼娘（精绘动态）',
+        aurora: '流体极光球',
+        wave: '极简声波',
+        gyro: '量子双轴环',
+        neural: '神经突触网',
+        matrix: '点阵矩阵屏',
+        radar: '声纳扫描扇',
+        dna: '双螺旋光链',
+        spark: '锻造荧光火',
+        ring: '流光进度环',
+        cyberpet: '敲代码像素猫',
         orb: '点阵星环',
         pixel: '像素表情',
         geo: '极简几何',
         fluid: '灵动生命体',
         pulse: '极简脉搏',
         bot: '微表情机器人',
+      },
+      gcSkinDescs: {
+        'whale-chan': '蓝青卷发/鲸鳍耳/女仆装三态',
+        aurora: '流光渐变呼吸极光球',
+        wave: '升级版 5 轨阻尼均衡柱',
+        gyro: '双椭圆轨道 + 粒子公转',
+        neural: '多节点脉冲呼应并发线程',
+        matrix: '3x3 极客 LED 波浪点亮',
+        radar: '总控后台雷达扫频与回波',
+        dna: '错相正弦双链优雅起伏',
+        spark: '微粒升腾 / 就绪凝成星芒',
+        ring: '实时百分比 + 外圈微光',
+        cyberpet: '运行敲键盘 / 就绪眯眼打盹',
+        orb: '经典点阵轨道星环',
+        pixel: '经典 9x9 像素小表情',
+        geo: '经典极简菱形几何',
+        fluid: '经典灵动流体精灵',
+        pulse: '经典声波脉搏条',
+        bot: '经典微表情机器人',
       },
       gcSkinSwitchTip: (curName, nextName) =>
         `当前皮肤：${curName}（点击挑选，Shift+点击切至${nextName}）`,
@@ -3319,6 +3577,23 @@
       gcPillRunningTip: '展开并定位到工作线程列表',
       gcPillMergeable: (n) => `${n} 可合入`,
       gcPillMergeableTip: '定位到首个待合入 Worktree 线程',
+      gcPillAlertDegraded: '同步降级',
+      gcPillAlertStalled: (n) => `${n} 异常`,
+      gcPillAlertBoth: (n) => `同步降级，${n} 异常`,
+      gcPillAlertTip: '查看当前异常线程或后端降级状态',
+      gcTracksRegionAria: '并行任务与线程进度轨',
+      gcTracksMoreBtn: (n) => `+${n} 更多`,
+      gcTracksCollapseBtn: '收起',
+      gcTracksMoreTip: (n) => `展开其余 ${n} 条并行轨`,
+      gcTracksCollapseTip: '收起多余并行轨',
+      gcTrackSelectTip: (label, isSelected) =>
+        isSelected
+          ? `已锁定聚焦：${label}（再次点击返回总览）`
+          : `点击置顶聚焦：${label}`,
+      gcTrackNextTodo: (todo) => `下一项：${todo}`,
+      gcFocusTaskTip: '打开任务全貌档案与待办清单',
+      gcFocusThreadViewBTip: '直达该线程详情对话（View B）',
+      gcTrackReadyCountLabel: (done, total) => `就绪 ${done}/${total}`,
       gcPokeLines: {
         unbound: [
           '点右上角绑定总控，就能和我并肩作战啦！',
@@ -3382,6 +3657,29 @@
         on: '开启',
         off: '关闭',
       },
+      appearancePaletteLabel: '浅色配色方案',
+      appearancePaletteDesc: '切换浅色模式底色（深色模式自动采用 Deep Obsidian 深邃墨黑）。',
+      appearancePaletteOpts: {
+        slate: 'Slate Frost 静谧冷灰',
+        warm: 'Warm Paper 温润纸白',
+      },
+      appearanceTaskActionsLabel: '任务卡片外露按钮定制',
+      appearanceTaskActionsDesc: '勾选的动作直接留在任务卡片外侧，未勾选项自动收纳至右侧菜单。',
+      taskActionPinLabels: {
+        complete: '完成',
+        archive: '归档',
+        dispatch: '+ 派发线程',
+        dossier: '档案',
+        edit: '编辑',
+        link: '关联线程',
+      },
+      overflowMoreTip: '更多操作',
+      overflowAllPinned: '所有操作均已外露',
+      expandAllCardsBtn: '全部展开',
+      expandRunningOnlyBtn: '仅展执行中',
+      expandAllCardsTip: '展开全部活跃工作线程卡片',
+      expandRunningOnlyTip: '收起已就绪线程，仅保留执行中与需关注线程展开',
+      overviewRunningInline: (n) => `${n} 运行中`,
     },
 
     'zh-TW': {
@@ -3392,7 +3690,43 @@
       liveTipStale: '正在重新連線側邊欄服務…',
       tabThreads: '執行緒',
       tabLibrary: '知識庫',
+      tabReports: '報告',
       tabArchived: '已封存',
+      coordBriefTag: '最近回報',
+      coordBriefViewAll: (n) => (n > 0 ? `全部回報 (${n})` : '檢視回報'),
+      coordBriefFeedTitle: '總控最近回報時間軸',
+      coordBriefIncludeRetired: (n) => (n > 0 ? `含歷史退休總控 (${n})` : '含歷史退休總控'),
+      coordBriefRetiredTag: '歷史總控',
+      coordBriefSearchPh: '依執行緒、任務或關鍵字篩選...',
+      coordBriefEmpty: '尚無匹配的總控回報紀錄。',
+      coordBriefLocateBtn: '定位執行緒',
+      coordBriefBackBtn: '返回',
+      threadBriefBtn: '回報',
+      threadBriefTip: '檢視總控最近回報與此執行緒報告產物',
+      threadReportsBtn: (n) => `報告 (${n})`,
+      threadBriefTabCoord: (n) => `總控回報 (${n})`,
+      threadBriefTabArtifacts: (n) => `報告產物與輸出 (${n})`,
+      threadBriefFullOutputTitle: '執行緒完整輸出',
+      threadBriefNoCoord: '尚未在總控會話中匹配到此執行緒的回報卡片。',
+      threadBriefNoReports: '此執行緒尚未偵測到報告檔案或連結。',
+      reportsSearchPh: '搜尋報告標題、路徑、thr-NNN...',
+      reportsAllTasks: '全部任務',
+      reportsIncludeArchived: '包含已封存歷史',
+      reportsRefreshBtn: '重新整理',
+      reportsSummary: (total) => `共 ${total} 份報告`,
+      reportsBackfillHint: (n) => `尚有 ${n} 個更早歷史執行緒未建立索引`,
+      reportsBackfillBtn: '繼續回溯歷史',
+      reportsEmpty: '目前專案尚未發現報告產物。',
+      reportsPreviewBtn: '預覽',
+      reportsOpenMainBtn: '主視窗開啟',
+      reportsOpenExtBtn: '系統開啟',
+      reportsCopyPathBtn: '複製路徑',
+      reportsLoading: '正在掃描並建立報告索引...',
+      reportsOpenedExtToast: '已呼叫系統預設程式開啟',
+      reportsOpenExtErrToast: '系統開啟失敗',
+      dossierAutoBadge: '自動',
+      gcTrackDossierBtn: '卷宗',
+      gcTrackCustomBtn: '其他指令',
       newBtn: '新增',
       drawerTitle: '新增背景工作執行緒',
       closeTip: '關閉',
@@ -4702,6 +5036,7 @@
       dossierAutoUnsupportedErr:
         '目前 Sidecar 後端版本過舊（暫不支援檔案自動更新設定），請重載外掛或 Antigravity 視窗。',
       dossierBgSrcAutoPill: '自動',
+      dossierBgSrcCoordPill: '總控',
       dossierBgSrcManualPill: '手動',
       dossierBgAutoRunningText: (tid) =>
         tid ? `背景正在自動整理檔案 ${tid}` : '背景正在自動整理檔案',
@@ -4725,6 +5060,47 @@
         task_reopened: '任務重開',
         doc_attached: '關聯文件',
       },
+      dossierAutoReviewLabel: 'AI 更新需人工審核',
+      dossierAutoReviewDescGlobal:
+        '開啟後，自動與手動 AI 更新檔案均先暫存候選草稿，於任務檔案抽屜核對行級 Diff 後再確認覆寫（預設關閉 = 自動覆寫）；確定性時間線仍零 Token 自動紀錄。',
+      dossierAutoReviewDescProject: (proj) =>
+        `僅覆寫專案「${proj}」的人工審核策略，或繼承全域預設。`,
+      dossierAutoReviewAutoLabel: '自動覆寫',
+      dossierAutoReviewManualLabel: '需人工審核',
+      dossierAutoReviewFollow: (lbl) => `跟隨全域（${lbl}）`,
+      dossierAutoReviewUnsupported:
+        '人工審核開關需要後端 rev 27（task_dossier_review_approval）支援，請重新載入視窗。',
+      coordTaskPendingReviewBadge: '待審閱',
+      coordTaskPendingReviewTip: '存在待審閱的 AI 檔案更新草稿，點擊開啟任務檔案核對 Diff',
+      dossierReviewCardTitle: 'AI 檔案更新待審閱',
+      dossierReviewStaleWarn:
+        '草稿產生後目前檔案已被時間線或人工更新，建議仔細核對 Diff 後再確認覆寫。',
+      dossierReviewDraftMissingErr:
+        '磁碟上的待審閱草稿檔案已遺失或校驗失敗，無法直接覆寫。請點擊「捨棄草稿」清理後重新觸發整理。',
+      dossierReviewConflictNotice:
+        '審閱期間目前檔案或候選草稿已發生變更，Diff 已自動重新整理為最新版本，請核對後再操作。',
+      dossierReviewMetaGenerated: '產生於',
+      dossierReviewMetaModel: '模型',
+      dossierReviewMetaSummary: '摘要',
+      dossierReviewDiffEmpty: '目前檔案與候選草稿之間未偵測到行級差異。',
+      dossierReviewFoldLabel: (n) => `展開 ${n} 行未變動內容`,
+      dossierReviewUnfoldHideLabel: (n) => `收起 ${n} 行未變動內容`,
+      dossierReviewApplyBtn: '確認覆寫',
+      dossierReviewApplyStaleConfirmBtn: '再次點擊確認覆寫最新異動',
+      dossierReviewApplyingBtn: '覆寫中…',
+      dossierReviewCancelConfirmBtn: '取消',
+      dossierReviewStaleConfirmHint:
+        '基準已過期：再次點擊將直接覆寫期間新增的檔案異動，或點擊取消。',
+      dossierReviewDiscardBtn: '捨棄草稿',
+      dossierReviewDiscardingBtn: '捨棄中…',
+      dossierReviewAppliedToast: '已依審閱結果確認覆寫任務檔案',
+      dossierReviewDiscardedToast: '已捨棄待審閱草稿',
+      dossierReviewReadyToast: 'AI 檔案更新草稿已產生，請於概覽中審閱 Diff',
+      dossierReviewNoChangeToast: '任務檔案內容已最新，無需覆寫',
+      dossierReviewUnsupported:
+        '檔案審閱確認需要後端 rev 27（task_dossier_review_approval）支援，請重新載入視窗。',
+      dossierReviewDiffAddStat: (n) => `+${n}`,
+      dossierReviewDiffDelStat: (n) => `-${n}`,
       ctxWindowTitle: '上下文視窗',
       ctxRingBtnTip: (pctText, tokText) =>
         pctText && tokText
@@ -4866,12 +5242,42 @@
         '目前 Sidecar 後端版本滯後（缺少 thread_worktree_merge_request 能力）。請在外掛管理器中重開 APT 或重新載入 Antigravity 視窗。',
       mergeWtNoCoordErr: '目前專案尚未綁定活躍總控，無法發起合入請求。',
       gcSkinNames: {
+        'whale-chan': '鯨魚娘（精繪動態）',
+        aurora: '流體極光球',
+        wave: '極簡聲波',
+        gyro: '量子雙軸環',
+        neural: '神經突觸網',
+        matrix: '點陣矩陣屏',
+        radar: '聲納掃描扇',
+        dna: '雙螺旋光鏈',
+        spark: '鍛造螢光火',
+        ring: '流光進度環',
+        cyberpet: '敲程式像素貓',
         orb: '點陣星環',
         pixel: '像素表情',
         geo: '極簡幾何',
         fluid: '靈動生命體',
         pulse: '極簡脈搏',
         bot: '微表情機器人',
+      },
+      gcSkinDescs: {
+        'whale-chan': '藍青捲髮/鯨鰭耳/女僕裝三態',
+        aurora: '流光漸層呼吸極光球',
+        wave: '升級版 5 軌阻尼均衡柱',
+        gyro: '雙橢圓軌道 + 粒子公轉',
+        neural: '多節點脈衝呼應並行執行緒',
+        matrix: '3x3 極客 LED 波浪點亮',
+        radar: '總控背景雷達掃頻與回波',
+        dna: '錯相正弦雙鏈優雅起伏',
+        spark: '微粒升騰 / 就緒凝成星芒',
+        ring: '即時百分比 + 外圈微光',
+        cyberpet: '執行敲鍵盤 / 就緒瞇眼打盹',
+        orb: '經典點陣軌道星環',
+        pixel: '經典 9x9 像素小表情',
+        geo: '經典極簡菱形幾何',
+        fluid: '經典靈動流體精靈',
+        pulse: '經典聲波脈搏條',
+        bot: '經典微表情機器人',
       },
       gcSkinSwitchTip: (curName, nextName) =>
         `目前皮膚：${curName}（點擊挑選，Shift+點擊切至${nextName}）`,
@@ -4939,6 +5345,23 @@
       gcPillRunningTip: '展開並定位到工作執行緒清單',
       gcPillMergeable: (n) => `${n} 可合入`,
       gcPillMergeableTip: '定位到首個待合入 Worktree 執行緒',
+      gcPillAlertDegraded: '同步降級',
+      gcPillAlertStalled: (n) => `${n} 異常`,
+      gcPillAlertBoth: (n) => `同步降級，${n} 異常`,
+      gcPillAlertTip: '查看目前異常執行緒或後端降級狀態',
+      gcTracksRegionAria: '並行任務與執行緒進度軌',
+      gcTracksMoreBtn: (n) => `+${n} 更多`,
+      gcTracksCollapseBtn: '收起',
+      gcTracksMoreTip: (n) => `展開其餘 ${n} 條並行軌`,
+      gcTracksCollapseTip: '收起多餘並行軌',
+      gcTrackSelectTip: (label, isSelected) =>
+        isSelected
+          ? `已鎖定聚焦：${label}（再次點擊返回總覽）`
+          : `點擊置頂聚焦：${label}`,
+      gcTrackNextTodo: (todo) => `下一項：${todo}`,
+      gcFocusTaskTip: '開啟任務全貌檔案與待辦清單',
+      gcFocusThreadViewBTip: '直達該執行緒詳情對話（View B）',
+      gcTrackReadyCountLabel: (done, total) => `就緒 ${done}/${total}`,
       gcPokeLines: {
         unbound: [
           '點右上角綁定總控，就能和我並肩作戰啦！',
@@ -5002,6 +5425,29 @@
         on: '開啟',
         off: '關閉',
       },
+      appearancePaletteLabel: '淺色配色方案',
+      appearancePaletteDesc: '切換淺色模式底色（深色模式自動套用 Deep Obsidian 深邃墨黑）。',
+      appearancePaletteOpts: {
+        slate: 'Slate Frost 靜謐冷灰',
+        warm: 'Warm Paper 溫潤紙白',
+      },
+      appearanceTaskActionsLabel: '任務卡片外露按鈕自訂',
+      appearanceTaskActionsDesc: '勾選的動作直接留在任務卡片外側，未勾選項自動收納至右側選單。',
+      taskActionPinLabels: {
+        complete: '完成',
+        archive: '封存',
+        dispatch: '+ 派發執行緒',
+        dossier: '檔案',
+        edit: '編輯',
+        link: '關聯執行緒',
+      },
+      overflowMoreTip: '更多操作',
+      overflowAllPinned: '所有操作皆已外露',
+      expandAllCardsBtn: '全部展開',
+      expandRunningOnlyBtn: '僅展執行中',
+      expandAllCardsTip: '展開全部活躍工作執行緒卡片',
+      expandRunningOnlyTip: '收起已就緒執行緒，僅保留執行中與需關注執行緒展開',
+      overviewRunningInline: (n) => `${n} 執行中`,
     },
   };
 
@@ -5222,6 +5668,10 @@
   const dossierTodoSelectedKeys = new Set();
   let dossierTodoBulkDraft = '';
   let dossierTodoConflictNotice = '';
+  let dossierReviewConflictNotice = '';
+  let dossierReviewBusyAction = '';
+  let dossierReviewStaleConfirmKey = '';
+  const dossierReviewDiffExpandedSet = new Set();
   let dossierTodoImeComposing = false;
   let dossierTodoDragState = null;
   let deferredDossierSnapshot = null;
@@ -5247,21 +5697,48 @@
   let lastBoardKey = '';
   let lastBoardHeaderKey = '';
   const GOAL_COMPANION_SKIN_STORAGE_KEY = 'apt.companionSkin';
-  const GOAL_COMPANION_SKINS = ['orb', 'pixel', 'geo', 'fluid', 'pulse', 'bot'];
+  const GOAL_COMPANION_DEFAULT_SKIN = 'whale-chan';
+  const GOAL_COMPANION_PRIMARY_FX = [
+    'whale-chan',
+    'aurora',
+    'wave',
+    'gyro',
+    'neural',
+    'matrix',
+    'radar',
+    'dna',
+    'spark',
+    'ring',
+    'cyberpet',
+  ];
+  const GOAL_COMPANION_SKINS = [
+    ...GOAL_COMPANION_PRIMARY_FX,
+    'orb',
+    'pixel',
+    'geo',
+    'fluid',
+    'pulse',
+    'bot',
+  ];
   const MOTION_PREFERENCE_STORAGE_KEY = 'apt.motionPreference';
   const GOAL_COMPANION_MOTION_PREFS = ['normal', 'soft', 'off'];
+  const LIGHT_PALETTE_STORAGE_KEY = 'apt.lightPalette';
+  const LIGHT_PALETTES = ['slate', 'warm'];
+  const PINNED_TASK_ACTIONS_STORAGE_KEY = 'apt.pinnedTaskActions';
+  const ALL_PINNABLE_TASK_ACTIONS = ['complete', 'archive', 'dispatch', 'dossier', 'edit', 'link'];
+  const DEFAULT_PINNED_TASK_ACTIONS = ['complete', 'archive'];
   function readGoalCompanionSkinPref() {
     try {
       const storage = typeof getSafeLocalStorage === 'function' ? getSafeLocalStorage() : null;
-      if (!storage) return 'orb';
+      if (!storage) return GOAL_COMPANION_DEFAULT_SKIN;
       const raw = String(storage.getItem(GOAL_COMPANION_SKIN_STORAGE_KEY) || '').trim();
-      return GOAL_COMPANION_SKINS.includes(raw) ? raw : 'orb';
+      return GOAL_COMPANION_SKINS.includes(raw) ? raw : GOAL_COMPANION_DEFAULT_SKIN;
     } catch {
-      return 'orb';
+      return GOAL_COMPANION_DEFAULT_SKIN;
     }
   }
   function writeGoalCompanionSkinPref(skin) {
-    const normalized = GOAL_COMPANION_SKINS.includes(skin) ? skin : 'orb';
+    const normalized = GOAL_COMPANION_SKINS.includes(skin) ? skin : GOAL_COMPANION_DEFAULT_SKIN;
     try {
       const storage = typeof getSafeLocalStorage === 'function' ? getSafeLocalStorage() : null;
       if (!storage) return false;
@@ -5412,10 +5889,86 @@
   let goalCompanionSkin = readGoalCompanionSkinPref();
   let motionPreference = readMotionPreference();
   applyMotionPreference(motionPreference);
+  function readLightPalettePref() {
+    try {
+      const storage = typeof getSafeLocalStorage === 'function' ? getSafeLocalStorage() : null;
+      if (!storage) return 'slate';
+      const raw = String(storage.getItem(LIGHT_PALETTE_STORAGE_KEY) || '').trim();
+      return LIGHT_PALETTES.includes(raw) ? raw : 'slate';
+    } catch {
+      return 'slate';
+    }
+  }
+  function writeLightPalettePref(palette) {
+    const normalized = LIGHT_PALETTES.includes(palette) ? palette : 'slate';
+    try {
+      const storage = typeof getSafeLocalStorage === 'function' ? getSafeLocalStorage() : null;
+      if (!storage) return false;
+      storage.setItem(LIGHT_PALETTE_STORAGE_KEY, normalized);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  function applyLightPalette(palette) {
+    const normalized = LIGHT_PALETTES.includes(palette) ? palette : 'slate';
+    const root = typeof document !== 'undefined' ? document.documentElement : null;
+    if (!root) return normalized;
+    if (root.dataset) root.dataset.lightPalette = normalized;
+    if (typeof root.setAttribute === 'function') {
+      if (typeof root.getAttribute !== 'function' || root.getAttribute('data-light-palette') !== normalized) {
+        root.setAttribute('data-light-palette', normalized);
+      }
+    }
+    return normalized;
+  }
+  function normalizePinnedTaskActionsList(rawList) {
+    const allowed = new Set(ALL_PINNABLE_TASK_ACTIONS);
+    const list = Array.isArray(rawList) ? rawList : DEFAULT_PINNED_TASK_ACTIONS;
+    const seen = new Set();
+    const out = [];
+    for (const item of list) {
+      const id = String(item || '').trim();
+      if (allowed.has(id) && !seen.has(id)) {
+        seen.add(id);
+        out.push(id);
+      }
+    }
+    return out;
+  }
+  function readPinnedTaskActionsPref() {
+    try {
+      const storage = typeof getSafeLocalStorage === 'function' ? getSafeLocalStorage() : null;
+      if (!storage) return [...DEFAULT_PINNED_TASK_ACTIONS];
+      const raw = storage.getItem(PINNED_TASK_ACTIONS_STORAGE_KEY);
+      if (raw === null || raw === undefined || raw === '') return [...DEFAULT_PINNED_TASK_ACTIONS];
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [...DEFAULT_PINNED_TASK_ACTIONS];
+      return normalizePinnedTaskActionsList(parsed);
+    } catch {
+      return [...DEFAULT_PINNED_TASK_ACTIONS];
+    }
+  }
+  function writePinnedTaskActionsPref(list) {
+    const normalized = normalizePinnedTaskActionsList(list);
+    try {
+      const storage = typeof getSafeLocalStorage === 'function' ? getSafeLocalStorage() : null;
+      if (!storage) return false;
+      storage.setItem(PINNED_TASK_ACTIONS_STORAGE_KEY, JSON.stringify(normalized));
+      return true;
+    } catch {
+      return false;
+    }
+  }
   let statusTintMode = readStatusTintMode();
   applyStatusTintMode(statusTintMode);
+  let lightPalette = readLightPalettePref();
+  applyLightPalette(lightPalette);
+  let pinnedTaskActions = readPinnedTaskActionsPref();
   let lastGoalCompanionKey = '';
   let goalCompanionLastState = null;
+  let goalCompanionSelectedTrackKey = null;
+  let goalCompanionTracksExpanded = false;
   let goalCompanionPokeCount = 0;
   let goalCompanionPokeActive = false;
   let goalCompanionPokeMood = '';
@@ -5603,6 +6156,7 @@
   let dossierAutoDirtyByUser = false;
   let dossierAutoDraftMode = '';
   let dossierAutoDraftCooldownMin = '';
+  let dossierAutoDraftRequireReview = '';
   let dossierAutoToastTimer = null;
   let externalCodexExpanded = false;
   let externalCodexLoading = false;
@@ -5799,6 +6353,12 @@
   const elDossierAutoStatusBadge = document.getElementById('dossier-auto-status-badge');
   const elSetDossierAutoMode = document.getElementById('set-dossier-auto-mode');
   const elSetDossierAutoCooldown = document.getElementById('set-dossier-auto-cooldown');
+  const elBtnDossierAutoReviewSwitch = document.getElementById('btn-dossier-auto-review-switch');
+  const elValDossierAutoReview = document.getElementById('val-dossier-auto-review');
+  const elDossierAutoReviewSeg = document.getElementById('dossier-auto-review-seg');
+  const elBtnDossierReviewInherit = document.getElementById('btn-dossier-review-inherit');
+  const elBtnDossierReviewFalse = document.getElementById('btn-dossier-review-false');
+  const elBtnDossierReviewTrue = document.getElementById('btn-dossier-review-true');
   const elDossierAutoSettingsMeta = document.getElementById('dossier-auto-settings-meta');
   const elDossierAutoUnsupportedHint = document.getElementById('dossier-auto-unsupported-hint');
   const elBtnDossierAutoSave = document.getElementById('btn-dossier-auto-save');
@@ -6175,6 +6735,11 @@
     if (typeof dossierAutoDirtyByUser !== 'undefined') dossierAutoDirtyByUser = false;
     if (typeof dossierAutoDraftMode !== 'undefined') dossierAutoDraftMode = '';
     if (typeof dossierAutoDraftCooldownMin !== 'undefined') dossierAutoDraftCooldownMin = '';
+    if (typeof dossierAutoDraftRequireReview !== 'undefined') dossierAutoDraftRequireReview = '';
+    if (typeof dossierReviewConflictNotice !== 'undefined') dossierReviewConflictNotice = '';
+    if (typeof dossierReviewBusyAction !== 'undefined') dossierReviewBusyAction = '';
+    if (typeof dossierReviewStaleConfirmKey !== 'undefined') dossierReviewStaleConfirmKey = '';
+    if (typeof dossierReviewDiffExpandedSet !== 'undefined') dossierReviewDiffExpandedSet.clear();
     if (typeof resetSettingsRowDrafts === 'function') resetSettingsRowDrafts('project');
     clearToast();
     return true;
@@ -6209,6 +6774,7 @@
               lastSnap.threads.some((th) => th && th.conversationId === cleanNext))),
       );
       if (!belongsToCurrentBoard) {
+        if (typeof resetProjectReportsUiState === 'function') resetProjectReportsUiState();
         if (typeof hideMigrationTransitionBanner === 'function') hideMigrationTransitionBanner();
         if (typeof cancelingThreadIds !== 'undefined') cancelingThreadIds.clear();
         if (typeof expandedUserQuoteKeys !== 'undefined') expandedUserQuoteKeys.clear();
@@ -6275,6 +6841,13 @@
     if (typeof dossierAutoDirtyByUser !== 'undefined') dossierAutoDirtyByUser = false;
         if (typeof dossierAutoDraftMode !== 'undefined') dossierAutoDraftMode = '';
         if (typeof dossierAutoDraftCooldownMin !== 'undefined') dossierAutoDraftCooldownMin = '';
+        if (typeof dossierAutoDraftRequireReview !== 'undefined') dossierAutoDraftRequireReview = '';
+        if (typeof dossierReviewConflictNotice !== 'undefined') dossierReviewConflictNotice = '';
+        if (typeof dossierReviewBusyAction !== 'undefined') dossierReviewBusyAction = '';
+        if (typeof dossierReviewStaleConfirmKey !== 'undefined') dossierReviewStaleConfirmKey = '';
+        if (typeof dossierReviewDiffExpandedSet !== 'undefined') {
+          dossierReviewDiffExpandedSet.clear();
+        }
         if (typeof resetSettingsRowDrafts === 'function') resetSettingsRowDrafts('project');
         clearToast({ onlyTone: 'err' });
       } else if (openThreadId && lastRenderedItems === null && !threadRefreshInFlight) {
@@ -6668,7 +7241,18 @@
 
     document.getElementById('lbl-tab-threads').textContent = t.tabThreads;
     document.getElementById('lbl-tab-library').textContent = t.tabLibrary;
+    const lblReportsTab = document.getElementById('lbl-tab-reports');
+    if (lblReportsTab) lblReportsTab.textContent = t.tabReports;
     document.getElementById('lbl-tab-archived').textContent = t.tabArchived;
+    const reportsSearchEl = document.getElementById('reports-search-input');
+    if (reportsSearchEl) reportsSearchEl.placeholder = t.reportsSearchPh;
+    const lblRepArch = document.getElementById('lbl-reports-include-archived');
+    if (lblRepArch) lblRepArch.textContent = t.reportsIncludeArchived;
+    const btnRepRef = document.getElementById('btn-reports-refresh');
+    if (btnRepRef) btnRepRef.textContent = t.reportsRefreshBtn;
+    if (typeof renderCoordRecentReportBar === 'function' && typeof lastSnap !== 'undefined' && lastSnap) {
+      renderCoordRecentReportBar(lastSnap);
+    }
     if (typeof syncArchivedFilterBar === 'function') {
       const inlineArch = (lastSnap?.threads || cachedThreads || []).filter((x) => x && x.archived);
       const archSnapshot =
@@ -10866,7 +11450,10 @@
       const rawPath = String(item.path || (item.kind !== 'url' ? item.filePath || item.target || '' : '')).trim();
       const label = String(item.label || item.title || '').trim();
       const docId = String(item.docId || item.id || '').trim();
-      if (rawUrl || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawPath)) {
+      const isAutoDiscovered = Boolean(item.autoDiscovered);
+      const sourceThreads = Array.isArray(item.sourceThreads) ? item.sourceThreads : [];
+      const isWinDrivePath = /^[a-zA-Z]:[\\/]/.test(rawPath);
+      if (rawUrl || (!isAutoDiscovered && !isWinDrivePath && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawPath))) {
         const checkUrl = validateSafeDossierUrl(rawUrl || rawPath);
         if (!checkUrl.ok || seen.has(`url:${checkUrl.value}`)) continue;
         seen.add(`url:${checkUrl.value}`);
@@ -10880,9 +11467,12 @@
           label,
           uri: '',
           fileUri: '',
+          autoDiscovered: isAutoDiscovered,
+          sourceThreads,
         });
       } else if (rawPath) {
-        const checkPath = validateSafeRepoDocPath(rawPath);
+        const normPath = isAutoDiscovered ? rawPath.replace(/\\/g, '/') : '';
+        const checkPath = isAutoDiscovered ? { ok: Boolean(normPath), value: normPath } : validateSafeRepoDocPath(rawPath);
         if (!checkPath.ok || seen.has(`file:${checkPath.value}`)) continue;
         seen.add(`file:${checkPath.value}`);
         const rawDocKind = String(item.docKind || item.kind || 'file').trim().toLowerCase() || 'file';
@@ -10899,6 +11489,8 @@
           uri: docUri,
           fileUri: docUri,
           exists: item.exists !== false,
+          autoDiscovered: isAutoDiscovered,
+          sourceThreads,
         });
       }
     }
@@ -11052,6 +11644,19 @@
         `<span class="pt-ctask-cnt is-roadmap${rmDone >= rmTotal ? ' is-done' : ''} tabular" title="${esc(rmTitle)}">${esc(t.coordTaskRoadmapBadge(rmDone, rmTotal))}</span>`,
       );
     }
+    const reviewCap =
+      typeof supportsTaskDossierReviewApproval === 'function' && supportsTaskDossierReviewApproval();
+    const hasPendingReview = Boolean(
+      reviewCap &&
+        (task.dossierPendingReview?.status === 'pending_review' ||
+          (task.lastDossierRefresh?.status === 'pending_review' &&
+            !String(task.lastDossierRefresh?.dismissedAt || '').trim())),
+    );
+    if (hasPendingReview && t.coordTaskPendingReviewBadge) {
+      countChips.push(
+        `<button type="button" class="pt-ctask-cnt is-review" data-action="coord-task-dossier-review" data-task-key="${esc(taskKey)}" title="${esc(t.coordTaskPendingReviewTip || t.coordTaskPendingReviewBadge)}">${esc(t.coordTaskPendingReviewBadge)}</button>`,
+      );
+    }
 
     const summaryHtml = task.summary
       ? `<div class="pt-ctask-summary">${esc(task.summary)}</div>`
@@ -11061,29 +11666,94 @@
         ? renderCoordTaskDocsHtml(task, taskKey, t)
         : '';
 
-    const actions = [
-      `<button type="button" class="row-act act-primary" data-action="coord-task-dispatch" data-task-key="${esc(taskKey)}" title="${esc(t.coordTaskActDispatchTip)}"${isBusy ? ' disabled' : ''}>${esc(t.coordTaskActDispatch)}</button>`,
+    const pinnedSet = new Set(
+      typeof getPinnedTaskActions === 'function'
+        ? getPinnedTaskActions()
+        : typeof pinnedTaskActions !== 'undefined' && Array.isArray(pinnedTaskActions)
+          ? pinnedTaskActions
+          : ['complete', 'archive'],
+    );
+    const isCompletedTask = String(task.status || '').toLowerCase() === 'completed';
+    const taskActionDefs = [
+      {
+        pinId: 'complete',
+        action: isCompletedTask ? 'coord-task-reopen' : 'coord-task-complete',
+        label: isCompletedTask ? t.coordTaskActReopen : t.coordTaskActComplete,
+        btnCls: isCompletedTask ? 'row-act' : 'row-act act-check',
+        menuTone: isCompletedTask ? '' : 'is-ok',
+        title: '',
+      },
+      {
+        pinId: 'archive',
+        action: 'coord-task-archive',
+        label: t.coordTaskActArchive,
+        btnCls: 'row-act',
+        menuTone: 'is-danger',
+        title: '',
+      },
+      {
+        pinId: 'dispatch',
+        action: 'coord-task-dispatch',
+        label: t.coordTaskActDispatch,
+        btnCls: 'row-act act-primary',
+        menuTone: 'is-accent',
+        title: t.coordTaskActDispatchTip || '',
+      },
     ];
     if (typeof supportsCoordinatorTaskDossier === 'function' && supportsCoordinatorTaskDossier()) {
-      actions.push(
-        `<button type="button" class="row-act act-dossier" data-action="coord-task-dossier" data-task-key="${esc(taskKey)}" title="${esc(t.coordTaskActDossierTip)}"${isBusy ? ' disabled' : ''}>${esc(t.coordTaskActDossier)}</button>`,
-      );
+      taskActionDefs.push({
+        pinId: 'dossier',
+        action: 'coord-task-dossier',
+        label: t.coordTaskActDossier,
+        btnCls: 'row-act act-dossier',
+        menuTone: '',
+        title: t.coordTaskActDossierTip || '',
+      });
     }
-    actions.push(
-      `<button type="button" class="row-act" data-action="coord-task-edit" data-task-key="${esc(taskKey)}"${isBusy ? ' disabled' : ''}>${esc(t.coordTaskActEdit)}</button>`,
-      `<button type="button" class="row-act" data-action="coord-task-link" data-task-key="${esc(taskKey)}"${isBusy ? ' disabled' : ''}>${esc(t.coordTaskActLink)}</button>`,
+    taskActionDefs.push(
+      {
+        pinId: 'edit',
+        action: 'coord-task-edit',
+        label: t.coordTaskActEdit,
+        btnCls: 'row-act',
+        menuTone: '',
+        title: '',
+      },
+      {
+        pinId: 'link',
+        action: 'coord-task-link',
+        label: t.coordTaskActLink,
+        btnCls: 'row-act',
+        menuTone: '',
+        title: '',
+      },
     );
-    if (String(task.status || '').toLowerCase() === 'completed') {
-      actions.push(
-        `<button type="button" class="row-act" data-action="coord-task-reopen" data-task-key="${esc(taskKey)}"${isBusy ? ' disabled' : ''}>${esc(t.coordTaskActReopen)}</button>`,
-      );
-    } else {
-      actions.push(
-        `<button type="button" class="row-act act-check" data-action="coord-task-complete" data-task-key="${esc(taskKey)}"${isBusy ? ' disabled' : ''}>${esc(t.coordTaskActComplete)}</button>`,
-      );
+    const actions = [];
+    const taskOverflowItems = [];
+    const busyAttr = isBusy ? ' disabled' : '';
+    for (const def of taskActionDefs) {
+      const titleAttr = def.title ? ` title="${esc(def.title)}"` : '';
+      if (pinnedSet.has(def.pinId)) {
+        actions.push(
+          `<button type="button" class="${def.btnCls}" data-action="${esc(def.action)}" data-task-key="${esc(taskKey)}"${titleAttr}${busyAttr}>${esc(def.label)}</button>`,
+        );
+      } else {
+        taskOverflowItems.push(
+          `<button type="button" class="pt-overflow-item${def.menuTone ? ` ${def.menuTone}` : ''}" role="menuitem" data-action="${esc(def.action)}" data-task-key="${esc(taskKey)}"${titleAttr}${busyAttr}>${esc(def.label)}</button>`,
+        );
+      }
     }
+    const taskMenuId = `pt-task-menu-${esc(taskKey.replace(/[^a-zA-Z0-9_-]/g, '_'))}`;
+    const dotsSvg = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>';
     actions.push(
-      `<button type="button" class="row-act" data-action="coord-task-archive" data-task-key="${esc(taskKey)}"${isBusy ? ' disabled' : ''}>${esc(t.coordTaskActArchive)}</button>`,
+      `<div class="pt-overflow-wrap">` +
+        `<button type="button" class="pt-overflow-trigger" data-action="toggle-overflow-menu" data-overflow-target="${taskMenuId}" aria-haspopup="menu" aria-expanded="false" aria-controls="${taskMenuId}" title="${esc(t.overflowMoreTip || 'More actions')}"${busyAttr}>${dotsSvg}</button>` +
+        `<div id="${taskMenuId}" class="pt-overflow-menu" role="menu" hidden>` +
+        (taskOverflowItems.length
+          ? taskOverflowItems.join('')
+          : `<div class="pt-overflow-empty">${esc(t.overflowAllPinned || 'All actions pinned')}</div>`) +
+        `</div>` +
+        `</div>`,
     );
 
     const threadsHtml = threadsForTask.length
@@ -11146,15 +11816,20 @@
     return `
       <div class="pt-ctask-card is-${esc(statusSlug)}${isCollapsed ? ' collapsed' : ''}" data-task-key="${esc(taskKey)}" data-task-local-id="${esc(localId)}" data-task-visual-status="${esc(taskVisualStatus)}">
         <div class="pt-ctask-hdr" data-action="coord-task-toggle" data-task-key="${esc(taskKey)}" role="button" tabindex="0" aria-expanded="${isCollapsed ? 'false' : 'true'}">
-          <div class="pt-ctask-hdr-main">
-            <span class="pt-ctask-chev" aria-hidden="true">${ICONS.chevronRight || ''}</span>
-            <span class="pt-ctask-id mono">${esc(localId)}</span>
-            <span class="pt-ctask-title" title="${esc(task.title || localId)}">${esc(task.title || localId)}</span>
-            <span class="pt-ctask-status ${stInfo.cls}">${esc(stInfo.label)}</span>
-            ${issueHtml}
-          </div>
-          <div class="pt-ctask-counts">
-            ${countChips.join('')}
+          <div class="pt-ctask-hdr-col">
+            <div class="pt-ctask-hdr-main">
+              <span class="pt-ctask-chev" aria-hidden="true">${ICONS.chevronRight || ''}</span>
+              <span class="pt-ctask-dot" aria-hidden="true"></span>
+              <span class="pt-ctask-id mono">${esc(localId)}</span>
+              <span class="pt-ctask-title" title="${esc(task.title || localId)}">${esc(task.title || localId)}</span>
+            </div>
+            <div class="pt-ctask-meta-inline">
+              <span class="pt-ctask-status ${stInfo.cls}">${esc(stInfo.label)}</span>
+              ${issueHtml}
+              <div class="pt-ctask-counts">
+                ${countChips.join('')}
+              </div>
+            </div>
           </div>
         </div>
         <div class="pt-ctask-body"${isCollapsed ? ' hidden' : ''}>
@@ -12632,6 +13307,14 @@
           }
           return;
         }
+        if (action === 'coord-task-dossier-review') {
+          e.stopPropagation?.();
+          const tkKey = String(actionEl.dataset?.taskKey || '').trim();
+          if (tkKey && typeof openTaskDossierDrawer === 'function') {
+            openTaskDossierDrawer(tkKey, { view: 'overview', focusReview: true });
+          }
+          return;
+        }
         if (action === 'coord-arch-task-threads') {
           e.stopPropagation?.();
           const tkKey = actionEl.dataset?.taskKey || '';
@@ -12667,7 +13350,7 @@
         if (
           !hdrEl ||
           e.target?.closest?.(
-            'a.pt-ctask-issue, a.pt-ctask-doc-pill, [data-action="coord-task-dossier"], [data-action="coord-task-dossier-doc"]',
+            'a.pt-ctask-issue, a.pt-ctask-doc-pill, [data-action="coord-task-dossier"], [data-action="coord-task-dossier-doc"], [data-action="coord-task-dossier-review"]',
           )
         ) {
           return;
@@ -12905,6 +13588,30 @@
     `;
   }
 
+  function renderDossierTriggerSourcePillHtml(triggerSource, autoReason = '', t = L()) {
+    const rawSrc = String(triggerSource || '').trim().toLowerCase();
+    const normSrc =
+      rawSrc === 'auto' ? 'auto' : rawSrc === 'coordinator' ? 'coordinator' : 'manual';
+    const isAuto = normSrc === 'auto';
+    const cleanReason = String(autoReason || '').trim().toLowerCase();
+    const reasonLabel =
+      isAuto && cleanReason ? String(t.dossierAutoReasonLabels?.[cleanReason] || '') : '';
+    const srcPillTitle = reasonLabel ? ` title="${esc(reasonLabel)}"` : '';
+    const clsSuffix =
+      normSrc === 'auto'
+        ? 'is-auto'
+        : normSrc === 'coordinator'
+          ? 'is-coordinator'
+          : 'is-manual';
+    const srcLabel =
+      normSrc === 'auto'
+        ? t.dossierBgSrcAutoPill
+        : normSrc === 'coordinator'
+          ? t.dossierBgSrcCoordPill
+          : t.dossierBgSrcManualPill;
+    return `<span class="pt-dossier-bg-src-pill ${clsSuffix}"${srcPillTitle}>${esc(srcLabel)}</span>`;
+  }
+
   function renderTaskDossierBgBar() {
     const barEl =
       typeof elDossierBgRefreshBar !== 'undefined' && elDossierBgRefreshBar
@@ -12923,6 +13630,9 @@
       !bg ||
       dismissed ||
       status === 'applied' ||
+      status === 'ok' ||
+      status === 'pending_review' ||
+      status === 'discarded' ||
       (status !== 'running' &&
         status !== 'conflict' &&
         status !== 'failed' &&
@@ -12940,7 +13650,13 @@
     const t = L();
     const tid = String(bg.threadId || '').trim();
     const dispId = String(bg.localId || tid || '').trim();
-    const triggerSource = bg.triggerSource === 'auto' ? 'auto' : 'manual';
+    const rawTriggerSource = String(bg.triggerSource || '').trim().toLowerCase();
+    const triggerSource =
+      rawTriggerSource === 'auto'
+        ? 'auto'
+        : rawTriggerSource === 'coordinator'
+          ? 'coordinator'
+          : 'manual';
     const isAuto = triggerSource === 'auto';
     const autoReason = String(bg.autoReason || '').trim().toLowerCase();
     const reasonLabel = isAuto && autoReason ? String(t.dossierAutoReasonLabels?.[autoReason] || '') : '';
@@ -12967,15 +13683,14 @@
       canApply,
       Boolean(dossierActionBusy),
     ]);
-    barEl.className = `pt-dossier-bg-bar is-${status}${isAuto ? ' is-auto' : ' is-manual'}`;
+    barEl.className = `pt-dossier-bg-bar is-${status} is-${triggerSource}`;
     barEl.hidden = false;
     if (lastDossierBgBarSig === sig && barEl.innerHTML) {
       return;
     }
     lastDossierBgBarSig = sig;
 
-    const srcPillTitle = reasonLabel ? ` title="${esc(reasonLabel)}"` : '';
-    const srcPillHtml = `<span class="pt-dossier-bg-src-pill ${isAuto ? 'is-auto' : 'is-manual'}"${srcPillTitle}>${esc(isAuto ? t.dossierBgSrcAutoPill : t.dossierBgSrcManualPill)}</span>`;
+    const srcPillHtml = renderDossierTriggerSourcePillHtml(triggerSource, autoReason, t);
 
     let dotHtml = '<span class="sdot" aria-hidden="true"></span>';
     let titleHtml = '';
@@ -13547,6 +14262,10 @@
     dossierTodoSelectedKeys.clear();
     dossierTodoBulkDraft = '';
     dossierTodoConflictNotice = '';
+    if (typeof dossierReviewConflictNotice !== 'undefined') dossierReviewConflictNotice = '';
+    if (typeof dossierReviewBusyAction !== 'undefined') dossierReviewBusyAction = '';
+    if (typeof dossierReviewStaleConfirmKey !== 'undefined') dossierReviewStaleConfirmKey = '';
+    if (typeof dossierReviewDiffExpandedSet !== 'undefined') dossierReviewDiffExpandedSet.clear();
     dossierTodoImeComposing = false;
   }
 
@@ -13760,6 +14479,349 @@
     return `<div id="dossier-overview-todos" class="pt-dossier-todos-body pt-dossier-todos-interactive">${conflictBannerHtml}${staticFallbackHtml}${toolbarHtml}${rowsHtml}${bulkBarHtml}</div>`;
   }
 
+  function getActiveDossierPendingReview() {
+    if (typeof supportsTaskDossierReviewApproval !== 'function' || !supportsTaskDossierReviewApproval()) {
+      return null;
+    }
+    const pr = dossierData?.pendingReview;
+    if (!pr || typeof pr !== 'object' || pr.status !== 'pending_review') return null;
+    return pr;
+  }
+
+  function splitDossierDiffLines(rawText) {
+    const norm = String(rawText ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    if (!norm) return [];
+    const lines = norm.split('\n');
+    if (lines.length > 0 && lines[lines.length - 1] === '') {
+      lines.pop();
+    }
+    return lines;
+  }
+
+  function computeDossierLineDiff(currentText, candidateText) {
+    const oldLines = splitDossierDiffLines(currentText);
+    const newLines = splitDossierDiffLines(candidateText);
+    const oldLen = oldLines.length;
+    const newLen = newLines.length;
+    let prefix = 0;
+    while (prefix < oldLen && prefix < newLen && oldLines[prefix] === newLines[prefix]) {
+      prefix += 1;
+    }
+    let suffix = 0;
+    while (
+      suffix < oldLen - prefix &&
+      suffix < newLen - prefix &&
+      oldLines[oldLen - 1 - suffix] === newLines[newLen - 1 - suffix]
+    ) {
+      suffix += 1;
+    }
+
+    const out = [];
+    for (let i = 0; i < prefix; i += 1) {
+      out.push({ type: 'equal', oldLine: i + 1, newLine: i + 1, text: oldLines[i] });
+    }
+
+    const midOld = oldLines.slice(prefix, oldLen - suffix);
+    const midNew = newLines.slice(prefix, newLen - suffix);
+    const m = midOld.length;
+    const n = midNew.length;
+
+    if (m === 0 && n === 0) {
+      // Identical content
+    } else if (m === 0) {
+      for (let j = 0; j < n; j += 1) {
+        out.push({ type: 'add', oldLine: null, newLine: prefix + j + 1, text: midNew[j] });
+      }
+    } else if (n === 0) {
+      for (let i = 0; i < m; i += 1) {
+        out.push({ type: 'del', oldLine: prefix + i + 1, newLine: null, text: midOld[i] });
+      }
+    } else if (m * n <= 250_000) {
+      const cols = n + 1;
+      const dp =
+        typeof Int32Array === 'function'
+          ? new Int32Array((m + 1) * cols)
+          : new Array((m + 1) * cols).fill(0);
+      for (let i = m - 1; i >= 0; i -= 1) {
+        const rowOff = i * cols;
+        const nextRowOff = (i + 1) * cols;
+        const aLine = midOld[i];
+        for (let j = n - 1; j >= 0; j -= 1) {
+          if (aLine === midNew[j]) {
+            dp[rowOff + j] = dp[nextRowOff + j + 1] + 1;
+          } else {
+            const down = dp[nextRowOff + j];
+            const right = dp[rowOff + j + 1];
+            dp[rowOff + j] = down >= right ? down : right;
+          }
+        }
+      }
+      let i = 0;
+      let j = 0;
+      while (i < m && j < n) {
+        if (midOld[i] === midNew[j]) {
+          out.push({
+            type: 'equal',
+            oldLine: prefix + i + 1,
+            newLine: prefix + j + 1,
+            text: midOld[i],
+          });
+          i += 1;
+          j += 1;
+        } else if (dp[(i + 1) * cols + j] >= dp[i * cols + j + 1]) {
+          out.push({ type: 'del', oldLine: prefix + i + 1, newLine: null, text: midOld[i] });
+          i += 1;
+        } else {
+          out.push({ type: 'add', oldLine: null, newLine: prefix + j + 1, text: midNew[j] });
+          j += 1;
+        }
+      }
+      while (i < m) {
+        out.push({ type: 'del', oldLine: prefix + i + 1, newLine: null, text: midOld[i] });
+        i += 1;
+      }
+      while (j < n) {
+        out.push({ type: 'add', oldLine: null, newLine: prefix + j + 1, text: midNew[j] });
+        j += 1;
+      }
+    } else {
+      for (let i = 0; i < m; i += 1) {
+        out.push({ type: 'del', oldLine: prefix + i + 1, newLine: null, text: midOld[i] });
+      }
+      for (let j = 0; j < n; j += 1) {
+        out.push({ type: 'add', oldLine: null, newLine: prefix + j + 1, text: midNew[j] });
+      }
+    }
+
+    for (let k = 0; k < suffix; k += 1) {
+      const oi = oldLen - suffix + k;
+      const ni = newLen - suffix + k;
+      out.push({ type: 'equal', oldLine: oi + 1, newLine: ni + 1, text: oldLines[oi] });
+    }
+    return out;
+  }
+
+  function groupDossierDiffHunks(diffLines, { contextLines = 3, minCollapse = 5 } = {}) {
+    const lines = Array.isArray(diffLines) ? diffLines : [];
+    const total = lines.length;
+    if (total === 0) return [];
+    const keepVisible = new Array(total).fill(false);
+    let hasChanges = false;
+    for (let i = 0; i < total; i += 1) {
+      if (lines[i] && lines[i].type !== 'equal') {
+        hasChanges = true;
+        const start = Math.max(0, i - contextLines);
+        const end = Math.min(total - 1, i + contextLines);
+        for (let k = start; k <= end; k += 1) {
+          keepVisible[k] = true;
+        }
+      }
+    }
+    if (!hasChanges) {
+      if (total >= minCollapse) {
+        return [{ type: 'collapsed', id: 'fold-0', lines }];
+      }
+      return [{ type: 'lines', lines }];
+    }
+
+    let idx = 0;
+    while (idx < total) {
+      if (!keepVisible[idx]) {
+        let end = idx;
+        while (end < total && !keepVisible[end]) end += 1;
+        if (end - idx < minCollapse) {
+          for (let k = idx; k < end; k += 1) keepVisible[k] = true;
+        }
+        idx = end;
+      } else {
+        idx += 1;
+      }
+    }
+
+    const segments = [];
+    let foldSeq = 0;
+    let cur = 0;
+    while (cur < total) {
+      if (keepVisible[cur]) {
+        const chunk = [];
+        while (cur < total && keepVisible[cur]) {
+          chunk.push(lines[cur]);
+          cur += 1;
+        }
+        segments.push({ type: 'lines', lines: chunk });
+      } else {
+        const chunk = [];
+        while (cur < total && !keepVisible[cur]) {
+          chunk.push(lines[cur]);
+          cur += 1;
+        }
+        segments.push({ type: 'collapsed', id: `fold-${foldSeq++}`, lines: chunk });
+      }
+    }
+    return segments;
+  }
+
+  function renderTaskDossierReviewDiffRowHtml(line) {
+    const kind = line.type === 'add' ? 'is-add' : line.type === 'del' ? 'is-del' : 'is-ctx';
+    const sign = line.type === 'add' ? '+' : line.type === 'del' ? '-' : ' ';
+    const oldNum = Number.isInteger(line.oldLine) ? String(line.oldLine) : '';
+    const newNum = Number.isInteger(line.newLine) ? String(line.newLine) : '';
+    const textVal = line.text === '' ? ' ' : line.text;
+    return `<div class="pt-dossier-diff-line ${kind}"><span class="pt-dossier-diff-ln is-old tabular" aria-hidden="true">${esc(oldNum)}</span><span class="pt-dossier-diff-ln is-new tabular" aria-hidden="true">${esc(newNum)}</span><span class="pt-dossier-diff-sign" aria-hidden="true">${sign}</span><span class="pt-dossier-diff-code mono">${esc(textVal)}</span></div>`;
+  }
+
+  function getDossierReviewConfirmKey(pr, taskKey = typeof openDossierTaskKey !== 'undefined' ? openDossierTaskKey : '') {
+    if (!pr || pr.status !== 'pending_review') return '';
+    const candSha = String(pr.candidateSha256 || '').trim();
+    const curSha = String(pr.currentSha256 || '').trim();
+    const cleanKey = String(taskKey || '').trim();
+    if (!candSha || !curSha) return '';
+    return `${cleanKey}::${candSha}::${curSha}`;
+  }
+
+  function renderTaskDossierReviewPanelHtml(d, pr, t = L()) {
+    if (!pr || pr.status !== 'pending_review') return '';
+    const isAuto = String(pr.triggerSource || '').trim().toLowerCase() === 'auto';
+    const autoReason = String(pr.autoReason || '').trim().toLowerCase();
+    const reasonLabel =
+      isAuto && autoReason ? String(t.dossierAutoReasonLabels?.[autoReason] || '') : '';
+    const srcPillHtml = renderDossierTriggerSourcePillHtml(pr.triggerSource, pr.autoReason, t);
+    const dispTid = String(pr.localId || pr.threadId || '').trim();
+    const tidHtml = dispTid ? `<span class="tid-pill mono">${esc(dispTid)}</span>` : '';
+
+    const isDraftMissing = Boolean(pr.draftMissing || pr.checksumMismatch);
+    const currentText = d && d.exists ? String(d.content || d.markdown || '') : '';
+    const candidateText = isDraftMissing ? '' : String(pr.candidateContent || '');
+    const candSha = String(pr.candidateSha256 || '').trim();
+    const curSha = String(pr.currentSha256 ?? d?.contentSha256 ?? '').trim();
+
+    let addCount = 0;
+    let delCount = 0;
+    let diffBodyHtml = '';
+    if (!isDraftMissing) {
+      const diffLines = computeDossierLineDiff(currentText, candidateText);
+      for (const ln of diffLines) {
+        if (ln.type === 'add') addCount += 1;
+        else if (ln.type === 'del') delCount += 1;
+      }
+      if (addCount === 0 && delCount === 0) {
+        diffBodyHtml = `<div class="pt-dossier-diff-empty">${esc(t.dossierReviewDiffEmpty)}</div>`;
+      } else {
+        const segments = groupDossierDiffHunks(diffLines, { contextLines: 3, minCollapse: 5 });
+        const segHtml = segments
+          .map((seg) => {
+            if (seg.type === 'collapsed') {
+              const foldKey = `${candSha.slice(0, 12)}:${curSha.slice(0, 12)}:${seg.id}`;
+              const expanded =
+                typeof dossierReviewDiffExpandedSet !== 'undefined' &&
+                dossierReviewDiffExpandedSet.has(foldKey);
+              const count = seg.lines.length;
+              const foldLabel = expanded
+                ? t.dossierReviewUnfoldHideLabel(count)
+                : t.dossierReviewFoldLabel(count);
+              const foldBtn = `<button type="button" class="pt-dossier-diff-fold-btn${expanded ? ' is-expanded' : ''}" data-action="dossier-review-toggle-fold" data-fold-key="${esc(foldKey)}" aria-expanded="${expanded ? 'true' : 'false'}">${esc(foldLabel)}</button>`;
+              if (!expanded) return foldBtn;
+              return `${foldBtn}<div class="pt-dossier-diff-fold-lines">${seg.lines.map(renderTaskDossierReviewDiffRowHtml).join('')}</div>`;
+            }
+            return seg.lines.map(renderTaskDossierReviewDiffRowHtml).join('');
+          })
+          .join('');
+        diffBodyHtml = `<div class="pt-dossier-diff-box" role="region" aria-label="${esc(t.dossierReviewCardTitle)}">${segHtml}</div>`;
+      }
+    }
+
+    const statsHtml =
+      !isDraftMissing && (addCount > 0 || delCount > 0)
+        ? `<span class="pt-dossier-diff-stats tabular"><span class="pt-dossier-diff-stat is-add">${esc(t.dossierReviewDiffAddStat(addCount))}</span><span class="pt-dossier-diff-stat is-del">${esc(t.dossierReviewDiffDelStat(delCount))}</span></span>`
+        : '';
+
+    const metaItems = [];
+    const genIso = String(pr.generatedAt || pr.finishedAt || pr.updatedAt || '').trim();
+    if (genIso) {
+      metaItems.push(
+        `<span class="pt-dossier-review-meta-item"><span class="pt-dossier-meta-lbl">${esc(t.dossierReviewMetaGenerated)}</span> <span class="o2-time" data-rel-ts="${esc(genIso)}" data-rel-fmt="ago">${esc(relTimeAgo(genIso))}</span></span>`,
+      );
+    }
+    if (pr.model) {
+      metaItems.push(
+        `<span class="pt-dossier-review-meta-item"><span class="pt-dossier-meta-lbl">${esc(t.dossierReviewMetaModel)}</span> <code class="pt-dossier-review-model mono">${esc(pr.model)}</code></span>`,
+      );
+    }
+    if (reasonLabel) {
+      metaItems.push(
+        `<span class="pt-dossier-review-meta-item">${esc(reasonLabel)}</span>`,
+      );
+    }
+    const metaHtml = metaItems.length
+      ? `<div class="pt-dossier-review-meta">${metaItems.join('')}</div>`
+      : '';
+    const summaryHtml = pr.summary
+      ? `<div class="pt-dossier-review-summary"><span class="pt-dossier-meta-lbl">${esc(t.dossierReviewMetaSummary)}</span><span>${esc(pr.summary)}</span></div>`
+      : '';
+
+    const conflictHtml =
+      typeof dossierReviewConflictNotice !== 'undefined' && dossierReviewConflictNotice
+        ? `<div class="pt-dossier-review-alert is-conflict" role="alert"><span class="pt-dossier-review-alert-text">${esc(dossierReviewConflictNotice)}</span><button type="button" class="row-act" data-action="dossier-review-dismiss-conflict">${esc(t.dossierBgCloseBtn)}</button></div>`
+        : '';
+    const confirmKey = getDossierReviewConfirmKey({
+      status: pr.status,
+      candidateSha256: candSha,
+      currentSha256: curSha,
+    });
+    const isStaleArmed = Boolean(
+      pr.staleBase &&
+        !isDraftMissing &&
+        confirmKey &&
+        typeof dossierReviewStaleConfirmKey !== 'undefined' &&
+        dossierReviewStaleConfirmKey === confirmKey,
+    );
+    const staleHtml = pr.staleBase
+      ? `<div class="pt-dossier-review-alert is-stale${isStaleArmed ? ' is-armed' : ''}" role="status">${esc(isStaleArmed ? t.dossierReviewStaleConfirmHint : t.dossierReviewStaleWarn)}</div>`
+      : '';
+    const missingHtml = isDraftMissing
+      ? `<div class="pt-dossier-review-alert is-missing" role="alert">${esc(t.dossierReviewDraftMissingErr)}</div>`
+      : '';
+
+    const isApplying = dossierActionBusy && dossierReviewBusyAction === 'apply';
+    const isDiscarding = dossierActionBusy && dossierReviewBusyAction === 'discard';
+    const applyDisabledAttr = dossierActionBusy || isDraftMissing ? ' disabled' : '';
+    const discardDisabledAttr = dossierActionBusy ? ' disabled' : '';
+    const applyBtnClass = isStaleArmed ? 'btn-danger is-stale-confirm' : 'btn-solid';
+    const applyBtnLabel = isApplying
+      ? t.dossierReviewApplyingBtn
+      : isStaleArmed
+        ? t.dossierReviewApplyStaleConfirmBtn
+        : t.dossierReviewApplyBtn;
+    const cancelConfirmHtml = isStaleArmed
+      ? `<button type="button" id="btn-dossier-review-cancel-confirm" class="btn-secondary is-stale-cancel" data-action="dossier-review-cancel-confirm"${discardDisabledAttr}>${esc(t.dossierReviewCancelConfirmBtn)}</button>`
+      : '';
+
+    return `
+      <section id="dossier-review-panel" class="pt-card pt-dossier-review-card${pr.staleBase ? ' is-stale' : ''}${isDraftMissing ? ' is-missing' : ''}" data-candidate-sha="${esc(candSha)}" data-current-sha="${esc(curSha)}">
+        <div class="pt-dossier-review-hdr">
+          <div class="pt-dossier-review-title-wrap">
+            <span class="sdot warn" aria-hidden="true"></span>
+            <span class="pt-dossier-review-title">${esc(t.dossierReviewCardTitle)}</span>
+            ${srcPillHtml}
+            ${tidHtml}
+          </div>
+          ${statsHtml}
+        </div>
+        ${metaHtml}
+        ${summaryHtml}
+        ${conflictHtml}
+        ${staleHtml}
+        ${missingHtml}
+        ${diffBodyHtml}
+        <div class="pt-dossier-review-actions">
+          <button type="button" id="btn-dossier-review-apply" class="${applyBtnClass}" data-action="dossier-review-apply" data-stale-armed="${isStaleArmed ? '1' : '0'}" data-expected-current-sha="${esc(curSha)}" data-expected-candidate-sha="${esc(candSha)}"${applyDisabledAttr}>${esc(applyBtnLabel)}</button>
+          ${cancelConfirmHtml}
+          <button type="button" id="btn-dossier-review-discard" class="btn-secondary" data-action="dossier-review-discard" data-expected-candidate-sha="${esc(candSha)}"${discardDisabledAttr}>${esc(isDiscarding ? t.dossierReviewDiscardingBtn : t.dossierReviewDiscardBtn)}</button>
+        </div>
+      </section>
+    `;
+  }
+
   function renderTaskDossierOverviewPane() {
     const pane =
       typeof elDossierPaneOverview !== 'undefined' && elDossierPaneOverview
@@ -13841,6 +14903,14 @@
       typeof supportsTaskDossierBackgroundRefresh === 'function' &&
       supportsTaskDossierBackgroundRefresh();
     const bgRunning = Boolean(bgCap && getActiveDossierBgRefresh()?.status === 'running');
+    const reviewCap =
+      typeof supportsTaskDossierReviewApproval === 'function' &&
+      supportsTaskDossierReviewApproval();
+    const activePendingReview = reviewCap ? getActiveDossierPendingReview() : null;
+    const expandedFoldsSig =
+      activePendingReview && typeof dossierReviewDiffExpandedSet !== 'undefined'
+        ? [...dossierReviewDiffExpandedSet].sort().join(',')
+        : '';
     const mdContent = String(d.content || d.markdown || '').trim();
     const selectedSig = useInteractiveTodos
       ? [...dossierTodoSelectedIndices].sort((a, b) => a - b).join(',')
@@ -13873,6 +14943,17 @@
       dossierError || '',
       bgCap,
       bgRunning,
+      reviewCap,
+      Boolean(activePendingReview),
+      String(activePendingReview?.candidateSha256 || ''),
+      String(activePendingReview?.currentSha256 || ''),
+      String(activePendingReview?.generatedAt || ''),
+      Boolean(activePendingReview?.staleBase),
+      Boolean(activePendingReview?.draftMissing || activePendingReview?.checksumMismatch),
+      typeof dossierReviewConflictNotice !== 'undefined' ? String(dossierReviewConflictNotice || '') : '',
+      typeof dossierReviewBusyAction !== 'undefined' ? String(dossierReviewBusyAction || '') : '',
+      typeof dossierReviewStaleConfirmKey !== 'undefined' ? String(dossierReviewStaleConfirmKey || '') : '',
+      expandedFoldsSig,
       Boolean(dossierActionBusy),
       String(d.contentSha256 || ''),
       d.exists ? mdContent.length : 0,
@@ -13972,6 +15053,9 @@
     const inlineWarnHtml = dossierError
       ? `<div class="msg-err pt-dossier-inline-err">${esc(dossierError)}</div>`
       : '';
+    const reviewPanelHtml = activePendingReview
+      ? renderTaskDossierReviewPanelHtml(d, activePendingReview, t)
+      : '';
 
     if (!d.exists) {
       const busyAttr = dossierActionBusy ? ' disabled' : '';
@@ -13988,6 +15072,7 @@
           `;
       pane.innerHTML = `
         ${inlineWarnHtml}
+        ${reviewPanelHtml}
         ${metaCardHtml}
         <div class="pt-card pt-dossier-empty-card">
           <div class="pt-dossier-empty-title">${esc(t.dossierEmptyTitle)}</div>
@@ -14010,6 +15095,7 @@
       </div>`;
     pane.innerHTML = `
       ${inlineWarnHtml}
+      ${reviewPanelHtml}
       ${metaCardHtml}
       ${mdCardHtml}
     `;
@@ -14163,15 +15249,19 @@
       ? `<div class="pt-dossier-doc-list">${docsList
           .map((doc) => {
             const label = formatDossierDocShortLabel(doc);
+            const autoSrc = Array.isArray(doc.sourceThreads) && doc.sourceThreads.length ? doc.sourceThreads.slice(0, 2).join(', ') : '';
+            const autoBadgeHtml = doc.autoDiscovered
+              ? `<span class="pt-dossier-auto-badge">${esc(t.dossierAutoBadge || 'Auto')}${autoSrc ? ` ${esc(autoSrc)}` : ''}</span>`
+              : '';
             if (doc.kind === 'url') {
               return `
                 <div class="pt-card pt-dossier-doc-item is-url">
                   <div class="pt-dossier-doc-main">
-                    <a class="pt-dossier-doc-link" href="${esc(doc.url)}" target="_blank" rel="noopener noreferrer" title="${esc(doc.url)}">${esc(label)} ↗</a>
+                    <a class="pt-dossier-doc-link" href="${esc(doc.url)}" target="_blank" rel="noopener noreferrer" title="${esc(doc.url)}">${esc(label)} ↗</a>${autoBadgeHtml}
                     <div class="pt-dossier-doc-sub mono">${esc(doc.url)}</div>
                   </div>
                   <div class="pt-dossier-doc-acts">
-                    <button type="button" class="row-act act-danger" data-action="dossier-detach-doc" data-doc-target="${esc(doc.url)}" data-doc-url="${esc(doc.url)}" data-doc-kind="${esc(doc.docKind || 'url')}" data-doc-id="${esc(doc.docId || '')}"${busyAttr}>${esc(t.dossierDocDetachBtn)}</button>
+                    ${doc.autoDiscovered ? '' : `<button type="button" class="row-act act-danger" data-action="dossier-detach-doc" data-doc-target="${esc(doc.url)}" data-doc-url="${esc(doc.url)}" data-doc-kind="${esc(doc.docKind || 'url')}" data-doc-id="${esc(doc.docId || '')}"${busyAttr}>${esc(t.dossierDocDetachBtn)}</button>`}
                   </div>
                 </div>
               `;
@@ -14180,13 +15270,13 @@
             const rowUri = String(doc.fileUri || doc.uri || '').trim();
             return `
               <div class="pt-card pt-dossier-doc-item${isSelected ? ' is-selected' : ''}">
-                <button type="button" class="pt-dossier-doc-select-btn" data-action="dossier-select-doc" data-doc-path="${esc(doc.path)}" data-doc-id="${esc(doc.docId || '')}" title="${esc(doc.path)}">
-                  <span class="pt-dossier-doc-title">${esc(label)}</span>
+                <button type="button" class="pt-dossier-doc-select-btn" data-action="dossier-select-doc" data-doc-path="${esc(doc.path)}" data-doc-abs="${esc(doc.absPath || '')}" data-doc-id="${esc(doc.docId || '')}" title="${esc(doc.path)}">
+                  <span class="pt-dossier-doc-title">${esc(label)}${autoBadgeHtml}</span>
                   <span class="pt-dossier-doc-sub mono">${esc(doc.path)}</span>
                 </button>
                 <div class="pt-dossier-doc-acts">
                   <button type="button" class="row-act" data-action="dossier-open-doc-main" data-doc-path="${esc(doc.absPath || doc.path)}" data-doc-uri="${esc(rowUri)}">${esc(t.dossierDocOpenMainBtn)}</button>
-                  <button type="button" class="row-act act-danger" data-action="dossier-detach-doc" data-doc-target="${esc(doc.path)}" data-doc-path="${esc(doc.path)}" data-doc-kind="${esc(doc.docKind || 'file')}" data-doc-id="${esc(doc.docId || '')}"${busyAttr}>${esc(t.dossierDocDetachBtn)}</button>
+                  ${doc.autoDiscovered ? '' : `<button type="button" class="row-act act-danger" data-action="dossier-detach-doc" data-doc-target="${esc(doc.path)}" data-doc-path="${esc(doc.path)}" data-doc-kind="${esc(doc.docKind || 'file')}" data-doc-id="${esc(doc.docId || '')}"${busyAttr}>${esc(t.dossierDocDetachBtn)}</button>`}
                 </div>
               </div>
             `;
@@ -14315,6 +15405,44 @@
       .toLowerCase();
     const nextThreadId = String(nextBg?.threadId || '').trim();
 
+    let resolvedPendingReview =
+      'pendingReview' in nextData
+        ? nextData.pendingReview
+        : prevSameTask && 'pendingReview' in prevSameTask
+          ? prevSameTask.pendingReview
+          : null;
+    if (
+      !('pendingReview' in nextData) &&
+      resolvedPendingReview &&
+      typeof resolvedPendingReview === 'object' &&
+      nextData.dossier &&
+      typeof nextData.dossier.contentSha256 === 'string'
+    ) {
+      const latestCurSha = nextData.dossier.contentSha256;
+      resolvedPendingReview = {
+        ...resolvedPendingReview,
+        currentSha256: latestCurSha,
+        staleBase: latestCurSha !== String(resolvedPendingReview.baseSha256 || ''),
+      };
+    }
+
+    if (typeof dossierReviewStaleConfirmKey !== 'undefined' && dossierReviewStaleConfirmKey) {
+      const nextConfirmKey =
+        typeof getDossierReviewConfirmKey === 'function'
+          ? getDossierReviewConfirmKey(resolvedPendingReview, cleanKey)
+          : '';
+      if (
+        !resolvedPendingReview ||
+        !resolvedPendingReview.staleBase ||
+        resolvedPendingReview.draftMissing ||
+        resolvedPendingReview.checksumMismatch ||
+        !nextConfirmKey ||
+        dossierReviewStaleConfirmKey !== nextConfirmKey
+      ) {
+        dossierReviewStaleConfirmKey = '';
+      }
+    }
+
     dossierData = {
       ...(prevSameTask && typeof prevSameTask === 'object' ? prevSameTask : {}),
       ...nextData,
@@ -14325,22 +15453,46 @@
         : prevSameTask && 'backgroundRefresh' in prevSameTask
           ? { backgroundRefresh: prevSameTask.backgroundRefresh }
           : {}),
+      pendingReview: resolvedPendingReview,
     };
     dossierDataTaskKey = cleanKey;
     dossierError = '';
     dossierLoading = false;
 
+    const sameBgThread = !prevThreadId || !nextThreadId || prevThreadId === nextThreadId;
     const transitionedRunningToApplied = Boolean(
       allowTransitionToast &&
         prevStatus === 'running' &&
         nextStatus === 'applied' &&
-        (!prevThreadId || !nextThreadId || prevThreadId === nextThreadId),
+        sameBgThread,
+    );
+    const transitionedRunningToPendingReview = Boolean(
+      allowTransitionToast &&
+        prevStatus === 'running' &&
+        nextStatus === 'pending_review' &&
+        sameBgThread,
+    );
+    const transitionedRunningToOk = Boolean(
+      allowTransitionToast &&
+        prevStatus === 'running' &&
+        nextStatus === 'ok' &&
+        sameBgThread,
     );
     if (transitionedRunningToApplied) {
       if (typeof lastBoardKey !== 'undefined') lastBoardKey = '';
       if (typeof lastThreadsCardsRenderKey !== 'undefined') lastThreadsCardsRenderKey = '';
       if (typeof refreshBoard === 'function') refreshBoard(true);
       flashToast(L().dossierBgAppliedToast, 'ok', 3200);
+    } else if (transitionedRunningToPendingReview) {
+      if (typeof lastBoardKey !== 'undefined') lastBoardKey = '';
+      if (typeof lastThreadsCardsRenderKey !== 'undefined') lastThreadsCardsRenderKey = '';
+      if (typeof refreshBoard === 'function') refreshBoard(true);
+      flashToast(L().dossierReviewReadyToast, 'ok', 3200);
+    } else if (transitionedRunningToOk) {
+      if (typeof lastBoardKey !== 'undefined') lastBoardKey = '';
+      if (typeof lastThreadsCardsRenderKey !== 'undefined') lastThreadsCardsRenderKey = '';
+      if (typeof refreshBoard === 'function') refreshBoard(true);
+      flashToast(L().dossierReviewNoChangeToast, 'ok', 2800);
     }
     if (openDossierTaskKey === cleanKey) {
       renderTaskDossierScreen();
@@ -14501,12 +15653,16 @@
     return true;
   }
 
-  async function loadTaskDossierDoc(taskKey = openDossierTaskKey, docPath = '', docId = '') {
+  async function loadTaskDossierDoc(taskKey = openDossierTaskKey, docPath = '', docId = '', absTarget = '') {
     const cleanKey = String(taskKey || '').trim();
     const cleanDocId = String(docId || '').trim();
-    const pathCheck = validateSafeRepoDocPath(docPath);
+    const isAutoDoc = cleanDocId.startsWith('auto:');
+    const pathCheck = isAutoDoc
+      ? { ok: Boolean(String(docPath || '').trim()), value: String(docPath || '').trim() }
+      : validateSafeRepoDocPath(docPath);
     if (!cleanKey || !pathCheck.ok) return null;
     const cleanPath = pathCheck.value;
+    const fetchTarget = isAutoDoc ? String(absTarget || cleanPath).trim() : cleanPath;
     if (typeof supportsCoordinatorTaskDossier !== 'function' || !supportsCoordinatorTaskDossier()) {
       return null;
     }
@@ -14527,7 +15683,7 @@
       const qs = new URLSearchParams(
         buildScopePayload({
           taskId: cleanKey,
-          target: cleanPath,
+          target: fetchTarget,
           ...(cleanDocId ? { docId: cleanDocId } : {}),
         }),
       );
@@ -14808,6 +15964,48 @@
     if (toastMsg) flashToast(toastMsg, 'warn', 4200);
   }
 
+  async function handleDossierReviewConflict(targetTaskKey, payload = null, fallbackMsg = '') {
+    const cleanKey = String(targetTaskKey || '').trim();
+    if (payload && typeof payload === 'object') {
+      inspectServerInfo(payload, { expectServerInfo: false });
+    }
+    const noticeMsg = String(
+      L().dossierReviewConflictNotice || payload?.error || fallbackMsg || '',
+    ).trim();
+    if (typeof dossierReviewConflictNotice !== 'undefined') {
+      dossierReviewConflictNotice = noticeMsg;
+    }
+    if (typeof dossierReviewStaleConfirmKey !== 'undefined') {
+      dossierReviewStaleConfirmKey = '';
+    }
+    if (openDossierTaskKey === cleanKey) {
+      if (
+        payload &&
+        typeof payload === 'object' &&
+        (payload.task || payload.dossier || 'pendingReview' in payload || 'backgroundRefresh' in payload)
+      ) {
+        applyDossierDataSnapshot(
+          {
+            ...(payload.task ? { task: payload.task } : {}),
+            ...(payload.dossier ? { dossier: payload.dossier } : {}),
+            ...('backgroundRefresh' in payload
+              ? { backgroundRefresh: payload.backgroundRefresh }
+              : {}),
+            ...('pendingReview' in payload ? { pendingReview: payload.pendingReview } : {}),
+          },
+          cleanKey,
+          { allowTransitionToast: false },
+        );
+      } else {
+        await loadTaskDossier(cleanKey, { silent: true });
+      }
+      if (typeof lastBoardKey !== 'undefined') lastBoardKey = '';
+      if (typeof lastThreadsCardsRenderKey !== 'undefined') lastThreadsCardsRenderKey = '';
+      if (typeof refreshBoard === 'function') refreshBoard(true);
+    }
+    if (noticeMsg) flashToast(noticeMsg, 'warn', 4200);
+  }
+
   function buildOptimisticTodoToggleSnapshot(baseData, { todoIndex, lineIndex, checked }) {
     if (!baseData || typeof baseData !== 'object') return null;
     const d = baseData.dossier && typeof baseData.dossier === 'object' ? baseData.dossier : null;
@@ -14897,6 +16095,16 @@
       flashToast(t.dossierTodoReorderUnsupported, 'warn', 4200);
       return null;
     }
+    const isReviewAction =
+      action === 'apply_pending_review' || action === 'discard_pending_review';
+    if (
+      isReviewAction &&
+      (typeof supportsTaskDossierReviewApproval !== 'function' ||
+        !supportsTaskDossierReviewApproval())
+    ) {
+      flashToast(t.dossierReviewUnsupported, 'warn', 4200);
+      return null;
+    }
     const targetTaskKey = String(openDossierTaskKey || '').trim();
     if (!targetTaskKey || dossierActionBusy) return null;
     const reqEpoch = typeof scopeEpoch !== 'undefined' ? scopeEpoch : 0;
@@ -14947,9 +16155,12 @@
     let didSucceed = false;
     let updatedAttachErrInPlace = false;
     dossierActionBusy = true;
+    if (isReviewAction && typeof dossierReviewBusyAction !== 'undefined') {
+      dossierReviewBusyAction = action === 'apply_pending_review' ? 'apply' : 'discard';
+    }
     if (triggerBtn) triggerBtn.disabled = true;
     if (action === 'attach_doc') setDossierAttachFormBusy(true);
-    if (isTodoEditAction || isTodoAdvanceAction || isTodoReorderAction) {
+    if (isTodoEditAction || isTodoAdvanceAction || isTodoReorderAction || isReviewAction) {
       renderTaskDossierScreen();
     } else {
       syncTaskDossierHeader();
@@ -14975,10 +16186,34 @@
       }
       if (
         res?.errorCode === 'dossier_conflict' ||
-        (res?.statusCode === 409 && res?.dossier)
+        (res?.statusCode === 409 && (res?.dossier || 'pendingReview' in (res || {})))
       ) {
         rollbackOptimisticToggle();
-        await handleDossierTodoConflict(targetTaskKey, res, res?.error);
+        if (isReviewAction) {
+          await handleDossierReviewConflict(targetTaskKey, res, res?.error);
+        } else {
+          await handleDossierTodoConflict(targetTaskKey, res, res?.error);
+        }
+        return null;
+      }
+      if (
+        !res?.ok &&
+        isReviewAction &&
+        (res?.errorCode === 'draft_missing' || res?.errorCode === 'draft_checksum_mismatch')
+      ) {
+        if (res?.dossier || res?.task || 'pendingReview' in (res || {})) {
+          applyDossierDataSnapshot(
+            {
+              ...(res.task ? { task: res.task } : {}),
+              ...(res.dossier ? { dossier: res.dossier } : {}),
+              ...('backgroundRefresh' in res ? { backgroundRefresh: res.backgroundRefresh } : {}),
+              ...('pendingReview' in res ? { pendingReview: res.pendingReview } : {}),
+            },
+            targetTaskKey,
+            { allowTransitionToast: false },
+          );
+        }
+        flashToast(res?.error || L().dossierReviewDraftMissingErr, 'err', 4200);
         return null;
       }
       if (
@@ -15113,6 +16348,7 @@
             ...(res.task ? { task: res.task } : {}),
             ...(res.dossier ? { dossier: res.dossier } : {}),
             ...('backgroundRefresh' in res ? { backgroundRefresh: res.backgroundRefresh } : {}),
+            ...('pendingReview' in res ? { pendingReview: res.pendingReview } : {}),
           },
           targetTaskKey,
           { allowTransitionToast: false },
@@ -15124,6 +16360,16 @@
             if (typeof lastThreadsCardsRenderKey !== 'undefined') lastThreadsCardsRenderKey = '';
             if (typeof refreshBoard === 'function') refreshBoard(true);
             flashToast(L().dossierBgAppliedToast, 'ok', 3200);
+          } else if (res.backgroundRefresh?.status === 'pending_review') {
+            if (typeof lastBoardKey !== 'undefined') lastBoardKey = '';
+            if (typeof lastThreadsCardsRenderKey !== 'undefined') lastThreadsCardsRenderKey = '';
+            if (typeof refreshBoard === 'function') refreshBoard(true);
+            flashToast(L().dossierReviewReadyToast, 'ok', 3200);
+          } else if (res.backgroundRefresh?.status === 'ok') {
+            if (typeof lastBoardKey !== 'undefined') lastBoardKey = '';
+            if (typeof lastThreadsCardsRenderKey !== 'undefined') lastThreadsCardsRenderKey = '';
+            if (typeof refreshBoard === 'function') refreshBoard(true);
+            flashToast(L().dossierReviewNoChangeToast, 'ok', 2800);
           } else {
             flashToast(
               res.deduplicated ? L().dossierBgDeduplicatedToast : L().dossierBgStartedToast,
@@ -15139,6 +16385,37 @@
           if (typeof refreshBoard === 'function') refreshBoard(true);
           flashToast(L().dossierBgAppliedToast, 'ok', 3200);
         }
+        return res;
+      }
+      if (isReviewAction) {
+        if (typeof dossierReviewConflictNotice !== 'undefined') dossierReviewConflictNotice = '';
+        if (typeof dossierReviewStaleConfirmKey !== 'undefined') dossierReviewStaleConfirmKey = '';
+        if (typeof dossierReviewDiffExpandedSet !== 'undefined') dossierReviewDiffExpandedSet.clear();
+        if ('backgroundRefresh' in res || 'pendingReview' in res || res.task || res.dossier) {
+          applyDossierDataSnapshot(
+            {
+              ...(res.task ? { task: res.task } : {}),
+              ...(res.dossier ? { dossier: res.dossier } : {}),
+              ...('backgroundRefresh' in res ? { backgroundRefresh: res.backgroundRefresh } : {}),
+              ...('pendingReview' in res ? { pendingReview: res.pendingReview } : {}),
+            },
+            targetTaskKey,
+            { allowTransitionToast: false },
+          );
+        } else {
+          await loadTaskDossier(targetTaskKey, { silent: true });
+        }
+        if (reqEpoch !== (typeof scopeEpoch !== 'undefined' ? scopeEpoch : 0)) return res;
+        if (typeof lastBoardKey !== 'undefined') lastBoardKey = '';
+        if (typeof lastThreadsCardsRenderKey !== 'undefined') lastThreadsCardsRenderKey = '';
+        if (typeof refreshBoard === 'function') refreshBoard(true);
+        flashToast(
+          action === 'apply_pending_review'
+            ? L().dossierReviewAppliedToast
+            : L().dossierReviewDiscardedToast,
+          'ok',
+          3200,
+        );
         return res;
       }
       if (typeof lastBoardKey !== 'undefined') lastBoardKey = '';
@@ -15164,14 +16441,46 @@
       const errCode = String(err?.errorCode || errPayload?.errorCode || '').trim();
       if (
         errCode === 'dossier_conflict' ||
-        (err?.status === 409 && errPayload?.dossier)
+        (err?.status === 409 && (errPayload?.dossier || 'pendingReview' in (errPayload || {})))
       ) {
         rollbackOptimisticToggle();
         if (
           reqEpoch === (typeof scopeEpoch !== 'undefined' ? scopeEpoch : 0) &&
           openDossierTaskKey === targetTaskKey
         ) {
-          await handleDossierTodoConflict(targetTaskKey, errPayload, err?.message);
+          if (isReviewAction) {
+            await handleDossierReviewConflict(targetTaskKey, errPayload, err?.message);
+          } else {
+            await handleDossierTodoConflict(targetTaskKey, errPayload, err?.message);
+          }
+        }
+        return null;
+      }
+      if (
+        isReviewAction &&
+        (errCode === 'draft_missing' || errCode === 'draft_checksum_mismatch')
+      ) {
+        if (
+          reqEpoch === (typeof scopeEpoch !== 'undefined' ? scopeEpoch : 0) &&
+          openDossierTaskKey === targetTaskKey
+        ) {
+          if (errPayload && (errPayload.dossier || errPayload.task || 'pendingReview' in errPayload)) {
+            applyDossierDataSnapshot(
+              {
+                ...(errPayload.task ? { task: errPayload.task } : {}),
+                ...(errPayload.dossier ? { dossier: errPayload.dossier } : {}),
+                ...('backgroundRefresh' in errPayload
+                  ? { backgroundRefresh: errPayload.backgroundRefresh }
+                  : {}),
+                ...('pendingReview' in errPayload
+                  ? { pendingReview: errPayload.pendingReview }
+                  : {}),
+              },
+              targetTaskKey,
+              { allowTransitionToast: false },
+            );
+          }
+          flashToast(err?.message || L().dossierReviewDraftMissingErr, 'err', 4200);
         }
         return null;
       }
@@ -15221,6 +16530,7 @@
       return null;
     } finally {
       dossierActionBusy = false;
+      if (typeof dossierReviewBusyAction !== 'undefined') dossierReviewBusyAction = '';
       if (reqEpoch === (typeof scopeEpoch !== 'undefined' ? scopeEpoch : 0) && openDossierTaskKey === targetTaskKey) {
         if (triggerBtn) triggerBtn.disabled = false;
         if (action === 'attach_doc' && !didSucceed && updatedAttachErrInPlace && dossierAttachFormOpen) {
@@ -15236,7 +16546,13 @@
 
   async function openTaskDossierDrawer(
     taskKey,
-    { view = 'overview', docPath = '', docId = '', fromThreadReturn = false } = {},
+    {
+      view = 'overview',
+      docPath = '',
+      docId = '',
+      fromThreadReturn = false,
+      focusReview = false,
+    } = {},
   ) {
     const t = L();
     if (typeof supportsCoordinatorTaskDossier !== 'function' || !supportsCoordinatorTaskDossier()) {
@@ -15330,6 +16646,23 @@
       tasksToRun.push(loadTaskDossierDoc(cleanKey, docCheck.value, dossierDocId));
     }
     await Promise.all(tasksToRun);
+    if (
+      focusReview &&
+      openDossierTaskKey === cleanKey &&
+      dossierActiveView === 'overview' &&
+      typeof document !== 'undefined'
+    ) {
+      const reviewPanel = document.getElementById('dossier-review-panel');
+      if (reviewPanel) {
+        reviewPanel.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+        const applyBtn = document.getElementById('btn-dossier-review-apply');
+        if (applyBtn && !applyBtn.disabled) {
+          applyBtn.focus?.();
+        } else {
+          document.getElementById('btn-dossier-review-discard')?.focus?.();
+        }
+      }
+    }
     return true;
   }
 
@@ -16376,6 +17709,84 @@
           runTaskDossierAction('refresh_by_coordinator', {}, actionEl);
           return;
         }
+        if (action === 'dossier-review-toggle-fold') {
+          const foldKey = String(actionEl.dataset?.foldKey || '').trim();
+          if (foldKey && typeof dossierReviewDiffExpandedSet !== 'undefined') {
+            if (dossierReviewDiffExpandedSet.has(foldKey)) {
+              dossierReviewDiffExpandedSet.delete(foldKey);
+            } else {
+              dossierReviewDiffExpandedSet.add(foldKey);
+            }
+            renderTaskDossierOverviewPane();
+          }
+          return;
+        }
+        if (action === 'dossier-review-dismiss-conflict') {
+          if (typeof dossierReviewConflictNotice !== 'undefined') {
+            dossierReviewConflictNotice = '';
+          }
+          renderTaskDossierOverviewPane();
+          return;
+        }
+        if (action === 'dossier-review-apply') {
+          if (dossierActionBusy) return;
+          const pr = getActiveDossierPendingReview();
+          if (!pr || pr.draftMissing || pr.checksumMismatch) return;
+          const confirmKey =
+            typeof getDossierReviewConfirmKey === 'function' ? getDossierReviewConfirmKey(pr) : '';
+          if (
+            pr.staleBase &&
+            confirmKey &&
+            typeof dossierReviewStaleConfirmKey !== 'undefined' &&
+            dossierReviewStaleConfirmKey !== confirmKey
+          ) {
+            dossierReviewStaleConfirmKey = confirmKey;
+            renderTaskDossierOverviewPane();
+            return;
+          }
+          if (typeof dossierReviewStaleConfirmKey !== 'undefined') {
+            dossierReviewStaleConfirmKey = '';
+          }
+          const expectedCurrentSha256 = String(
+            actionEl.dataset?.expectedCurrentSha ??
+              pr.currentSha256 ??
+              dossierData?.dossier?.contentSha256 ??
+              '',
+          );
+          const expectedCandidateSha256 = String(
+            actionEl.dataset?.expectedCandidateSha || pr.candidateSha256 || '',
+          ).trim();
+          await runTaskDossierAction(
+            'apply_pending_review',
+            { expectedCurrentSha256, expectedCandidateSha256 },
+            actionEl,
+          );
+          return;
+        }
+        if (action === 'dossier-review-cancel-confirm') {
+          if (dossierActionBusy) return;
+          if (typeof dossierReviewStaleConfirmKey !== 'undefined') {
+            dossierReviewStaleConfirmKey = '';
+          }
+          renderTaskDossierOverviewPane();
+          return;
+        }
+        if (action === 'dossier-review-discard') {
+          if (dossierActionBusy) return;
+          if (typeof dossierReviewStaleConfirmKey !== 'undefined') {
+            dossierReviewStaleConfirmKey = '';
+          }
+          const pr = getActiveDossierPendingReview();
+          const expectedCandidateSha256 = String(
+            actionEl.dataset?.expectedCandidateSha || pr?.candidateSha256 || '',
+          ).trim();
+          await runTaskDossierAction(
+            'discard_pending_review',
+            expectedCandidateSha256 ? { expectedCandidateSha256 } : {},
+            actionEl,
+          );
+          return;
+        }
         if (action === 'dossier-todo-dismiss-conflict') {
           dossierTodoConflictNotice = '';
           renderTaskDossierOverviewPane();
@@ -16664,9 +18075,10 @@
         }
         if (action === 'dossier-select-doc' || action === 'dossier-retry-doc') {
           const p = String(actionEl.dataset?.docPath || '').trim();
+          const absP = String(actionEl.dataset?.docAbs || '').trim();
           const docId = String(actionEl.dataset?.docId || '').trim();
           if (p && openDossierTaskKey) {
-            loadTaskDossierDoc(openDossierTaskKey, p, docId);
+            loadTaskDossierDoc(openDossierTaskKey, p, docId, absP);
           }
           return;
         }
@@ -18155,6 +19567,13 @@
     );
   }
 
+  function supportsTaskDossierReviewApproval() {
+    return (
+      typeof serverCapabilities !== 'undefined' &&
+      serverCapabilities.has('task_dossier_review_approval')
+    );
+  }
+
   function supportsThreadContextDetail() {
     return (
       typeof serverCapabilities !== 'undefined' &&
@@ -18237,6 +19656,9 @@
       typeof supportsTaskDossierTodoAdvance === 'function' && supportsTaskDossierTodoAdvance();
     const prevDossierTodoReorderCap =
       typeof supportsTaskDossierTodoReorder === 'function' && supportsTaskDossierTodoReorder();
+    const prevDossierReviewCap =
+      typeof supportsTaskDossierReviewApproval === 'function' &&
+      supportsTaskDossierReviewApproval();
     const prevAttachCap =
       typeof supportsThreadAttachments === 'function' && supportsThreadAttachments();
     const prevMergeReqCap =
@@ -18644,7 +20066,9 @@
       (typeof supportsTaskDossierTodoAdvance === 'function' &&
         supportsTaskDossierTodoAdvance()) !== prevDossierTodoAdvCap ||
       (typeof supportsTaskDossierTodoReorder === 'function' &&
-        supportsTaskDossierTodoReorder()) !== prevDossierTodoReorderCap
+        supportsTaskDossierTodoReorder()) !== prevDossierTodoReorderCap ||
+      (typeof supportsTaskDossierReviewApproval === 'function' &&
+        supportsTaskDossierReviewApproval()) !== prevDossierReviewCap
     ) {
       if (typeof lastBoardKey !== 'undefined') lastBoardKey = '';
       if (typeof lastThreadsCardsRenderKey !== 'undefined') lastThreadsCardsRenderKey = '';
@@ -20536,6 +21960,15 @@
     acts.push(
       `<button type="button" class="row-act" data-action="preview" data-id="${esc(th.threadId)}">${esc(t.actPreview)}</button>`,
     );
+    const rowRepCount = Number(th.reportCount) || 0;
+    if (rowRepCount > 0) {
+      acts.push(
+        `<button type="button" class="row-act act-reports-pill" data-action="thread-reports" data-id="${esc(th.threadId)}">${esc(typeof t.threadReportsBtn === 'function' ? t.threadReportsBtn(rowRepCount) : `Reports (${rowRepCount})`)}</button>`,
+      );
+    }
+    acts.push(
+      `<button type="button" class="row-act" data-action="thread-brief" data-id="${esc(th.threadId)}" title="${esc(t.threadBriefTip || 'Brief')}">${esc(t.threadBriefBtn || 'Brief')}</button>`,
+    );
     if (
       typeof canOpenThreadInMain === 'function'
         ? canOpenThreadInMain(th)
@@ -20673,10 +22106,15 @@
     }
     const tasksChevHtml =
       typeof ICONS !== 'undefined' && ICONS.chevronRight ? ICONS.chevronRight : '';
+    const runInlineHtml =
+      isCollapsed && runCount > 0
+        ? `<span class="overview-live-run-inline">${esc(typeof t.overviewRunningInline === 'function' ? t.overviewRunningInline(runCount) : `${runCount} running`)}</span>`
+        : '';
     return `
       <button type="button" class="overview-live-hdr tasks-hdr" data-action="toggle-tasks" aria-expanded="${isCollapsed ? 'false' : 'true'}">
         ${ringSvg}
         <span class="tasks-hdr-title">${t.tasksHdrHtml(doneCount, totalCount)}</span>
+        ${runInlineHtml}
         <span class="tasks-hdr-right">
           ${waitChipHtml}
           <span class="tasks-chev" aria-hidden="true">${tasksChevHtml}</span>
@@ -20880,11 +22318,21 @@
     `;
   }
 
+  function isThreadDefaultOpen(th) {
+    if (!th || typeof th !== 'object' || th.archived) return false;
+    if (th.bucket === 'working' || th.bucket === 'waiting') return true;
+    if (th.waitingReason === 'error' || th.waitingReason === 'confirm') return true;
+    if (Boolean(th.watchdog?.stalled)) return true;
+    if (Boolean(th.codex?.abnormalExit) && !th.canceledAt) return true;
+    return false;
+  }
+
   function isThreadCardOpen(th) {
+    if (!th || typeof th !== 'object') return false;
     if (threadOpenState.has(th.threadId)) {
       return Boolean(threadOpenState.get(th.threadId));
     }
-    return true;
+    return isThreadDefaultOpen(th);
   }
 
   function renderSegmentedMbar(th, isWorking) {
@@ -22381,11 +23829,31 @@
           : taskLocalId;
       taskBadgeHtml = `<button type="button" class="pt-ctask-thread-badge mono" data-action="coord-task-thread-badge" data-task-key="${esc(taskObj?.taskKey || rawThreadTaskId)}" data-id="${esc(th.threadId)}" title="${esc(taskBadgeTitle)}">${esc(taskLocalId)}</button>`;
     }
+    const collapsedTokensText =
+      th.usage && Number(th.usage.totalTokens) > 0
+        ? formatTokenMillions(Number(th.usage.totalTokens))
+        : '';
+    const collapsedDurInfo =
+      typeof buildThreadDurationTelemetry === 'function'
+        ? buildThreadDurationTelemetry(th, Date.now(), t)
+        : null;
+    const collapsedDurText = collapsedDurInfo?.text || '';
+    const collapsedTelemetryParts = [collapsedTokensText, collapsedDurText].filter(Boolean);
+    const collapsedMetaHtml = collapsedTelemetryParts.length
+      ? `<span class="o2-th-collapsed-meta" data-action="fold-th" data-id="${esc(th.threadId)}" title="${esc(t.foldTip)}">${esc(collapsedTelemetryParts.join(' / '))}</span>`
+      : '';
+    const eyeMicroSvg = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>';
+    const archMicroSvg = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>';
+    const collapsedHoverActsHtml =
+      `<span class="o2-th-hover-acts">` +
+      `<button type="button" class="o2-th-micro-btn" data-action="preview" data-id="${esc(th.threadId)}" title="${esc(t.actPreview)}" aria-label="${esc(t.actPreview)}">${eyeMicroSvg}</button>` +
+      `<button type="button" class="o2-th-micro-btn" data-action="archive" data-id="${esc(th.threadId)}" data-wt="${th.worktreePath ? '1' : '0'}" title="${esc(t.actArchive)}" aria-label="${esc(t.actArchive)}">${archMicroSvg}</button>` +
+      `</span>`;
     let rightMetaHtml = '';
     if (sp && sp.total > 0) {
-      rightMetaHtml = `${mbarHtml}<span>${sp.done}/${sp.total}</span>${taskBadgeHtml}${engineBadgeHtml}${o2TidHtml}`;
+      rightMetaHtml = `${mbarHtml}<span>${sp.done}/${sp.total}</span>${collapsedMetaHtml}${collapsedHoverActsHtml}${taskBadgeHtml}${engineBadgeHtml}${o2TidHtml}`;
     } else {
-      rightMetaHtml = `${taskBadgeHtml}${engineBadgeHtml}${o2TidHtml}${
+      rightMetaHtml = `${collapsedMetaHtml}${collapsedHoverActsHtml}${taskBadgeHtml}${engineBadgeHtml}${o2TidHtml}${
         ago
           ? `<span class="o2-time" data-rel-ts="${esc(relTs)}" data-rel-fmt="short">${esc(ago)}</span>`
           : ''
@@ -22434,47 +23902,65 @@
       : '';
 
     const actions = [];
-    if (canOpenInMain) {
-      actions.push(
-        `<button type="button" class="row-act act-primary" data-action="popout" data-id="${esc(th.threadId)}" title="${esc(t.popoutTip)}">${esc(t.actPopoutMain)}</button>`,
-      );
-      actions.push(
-        `<button type="button" class="row-act" data-action="preview" data-id="${esc(th.threadId)}">${esc(t.actPreview)}</button>`,
-      );
-    } else {
-      actions.push(
-        `<button type="button" class="row-act act-primary" data-action="preview" data-id="${esc(th.threadId)}">${esc(t.actPreview)}</button>`,
-      );
-    }
+    const thOverflowItems = [];
+    actions.push(
+      `<button type="button" class="row-act" data-action="preview" data-id="${esc(th.threadId)}">${esc(t.actPreview)}</button>`,
+    );
     if (isWaiting && !isErrorState) {
       actions.push(
         `<button type="button" class="row-act act-mark-read" data-action="mark-read" data-id="${esc(th.threadId)}" title="${esc(t.actMarkReadTip)}">${ICONS.check}</button>`,
       );
     }
+    const cardRepCount = Number(th.reportCount) || 0;
+    const briefTsMs = th.latestCoordReportAt ? Date.parse(th.latestCoordReportAt) : 0;
+    const isFreshBrief = Boolean(briefTsMs > 0 && Date.now() - briefTsMs < 10 * 60 * 1000);
+    const briefTipParts = [t.threadBriefTip || 'Brief'];
+    if (th.latestCoordReportHeadline) briefTipParts.push(th.latestCoordReportHeadline);
+    if (cardRepCount > 0) {
+      actions.push(
+        `<button type="button" class="row-act act-reports-pill" data-action="thread-reports" data-id="${esc(th.threadId)}">${esc(typeof t.threadReportsBtn === 'function' ? t.threadReportsBtn(cardRepCount) : `Reports (${cardRepCount})`)}</button>`,
+      );
+    }
     actions.push(
-      `<button type="button" class="row-act" data-action="sync-th" data-id="${esc(th.threadId)}" title="${esc(t.syncTip)}">${esc(t.syncCoord)}</button>`,
+      `<button type="button" class="row-act" data-action="archive" data-id="${esc(th.threadId)}" data-wt="${th.worktreePath ? '1' : '0'}">${esc(t.actArchive)}</button>`,
+    );
+    if (canOpenInMain) {
+      thOverflowItems.push(
+        `<button type="button" class="pt-overflow-item is-accent" role="menuitem" data-action="popout" data-id="${esc(th.threadId)}" title="${esc(t.popoutTip)}">${esc(t.actPopoutMain)} ↗</button>`,
+      );
+    }
+    thOverflowItems.push(
+      `<button type="button" class="pt-overflow-item${isFreshBrief ? ' is-ok' : ''}" role="menuitem" data-action="thread-brief" data-id="${esc(th.threadId)}" title="${esc(briefTipParts.join(' - '))}">${esc(t.threadBriefBtn || 'Brief')}</button>`,
+    );
+    thOverflowItems.push(
+      `<button type="button" class="pt-overflow-item" role="menuitem" data-action="sync-th" data-id="${esc(th.threadId)}" title="${esc(t.syncTip)}">${esc(t.syncCoord)}</button>`,
     );
     const mergeBtnState =
       typeof getThreadMergeButtonState === 'function'
         ? getThreadMergeButtonState(th, typeof lastSnap !== 'undefined' ? lastSnap : null)
         : { visible: false, disabled: true, isDirty: false, title: '' };
     if (mergeBtnState.visible) {
-      actions.push(
-        `<button type="button" class="row-act act-merge${mergeBtnState.isDirty ? ' is-dirty' : ''}" data-action="merge-wt" data-id="${esc(th.threadId)}" title="${esc(mergeBtnState.title || t.mergeWtTip || '')}"${mergeBtnState.disabled ? ' disabled' : ''}>${esc(t.btnMergeWt)}</button>`,
+      thOverflowItems.push(
+        `<button type="button" class="pt-overflow-item${mergeBtnState.isDirty ? ' is-danger' : ' is-accent'}" role="menuitem" data-action="merge-wt" data-id="${esc(th.threadId)}" title="${esc(mergeBtnState.title || t.mergeWtTip || '')}"${mergeBtnState.disabled ? ' disabled' : ''}>${esc(t.btnMergeWt)}</button>`,
       );
     }
     if (th.worktreePath) {
-      actions.push(
-        `<button type="button" class="row-act" data-action="copy-wt" data-wt="${esc(th.worktreePath)}">${esc(t.actFolder)}</button>`,
+      thOverflowItems.push(
+        `<button type="button" class="pt-overflow-item" role="menuitem" data-action="copy-wt" data-wt="${esc(th.worktreePath)}">${esc(t.actFolder)}</button>`,
       );
     }
     if (coordTasksEnabled && !th.archived) {
-      actions.push(
-        `<button type="button" class="row-act" data-action="coord-thread-task-modal" data-id="${esc(th.threadId)}" title="${esc(t.coordThreadAssignTaskTip)}">${esc(t.coordThreadAssignTaskBtn)}</button>`,
+      thOverflowItems.push(
+        `<button type="button" class="pt-overflow-item" role="menuitem" data-action="coord-thread-task-modal" data-id="${esc(th.threadId)}" title="${esc(t.coordThreadAssignTaskTip)}">${esc(t.coordThreadAssignTaskBtn)}</button>`,
       );
     }
+    const thMenuId = `pt-th-menu-${esc(String(th.threadId || '').replace(/[^a-zA-Z0-9_-]/g, '_'))}`;
+    const thDotsSvg = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>';
     actions.push(
-      `<button type="button" class="row-act" data-action="archive" data-id="${esc(th.threadId)}" data-wt="${th.worktreePath ? '1' : '0'}">${esc(t.actArchive)}</button>`,
+      `<div class="pt-overflow-wrap">` +
+        `<button type="button" class="pt-overflow-trigger" data-action="toggle-overflow-menu" data-overflow-target="${thMenuId}" aria-haspopup="menu" aria-expanded="false" aria-controls="${thMenuId}" title="${esc(t.overflowMoreTip || 'More actions')}">${thDotsSvg}</button>` +
+        `<div id="${thMenuId}" class="pt-overflow-menu" role="menu" hidden>${thOverflowItems.join('')}</div>` +
+        `</div>`,
     );
 
     const rawCardModelRef = th.modelDisplayName || th.resolvedModel || th.model;
@@ -22554,7 +24040,7 @@
               : isWorking
                 ? 'running'
                 : 'ready';
-    const cardCls = `o2-th ${stateCls}${isStalled ? ' stalled' : ''}${isOpen ? ' open' : ''}${isActiveMain ? ' active-main' : ''}${hasPendingDecision ? ' has-decision' : ''}`;
+    const cardCls = `o2-th ${stateCls}${isStalled ? ' stalled' : ''}${isOpen ? ' open' : ''}${isActiveMain ? ' active-main' : ''}${hasPendingDecision ? ' has-decision' : ''}${isFreshBrief ? ' has-fresh-report' : ''}`;
 
     return `
       <div class="${cardCls}" data-th-card="${esc(th.threadId)}" data-thread-status="${esc(threadVisualStatus)}">
@@ -22743,6 +24229,102 @@
     if (prevMode !== meta.mode) {
       const icoEl = bulkBtn.querySelector?.('.o2-bulk-fold-ico');
       if (icoEl) icoEl.innerHTML = meta.iconHtml;
+    }
+    return true;
+  }
+
+  let ptOverflowGlobalBound = false;
+  function closeAllOverflowMenus() {
+    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
+    for (const menu of [...document.querySelectorAll('.pt-overflow-menu:not([hidden])')]) {
+      menu.hidden = true;
+      menu.style.left = '';
+      menu.style.top = '';
+    }
+    for (const trig of [...document.querySelectorAll('.pt-overflow-trigger[aria-expanded="true"]')]) {
+      trig.setAttribute?.('aria-expanded', 'false');
+    }
+  }
+  function bindOverflowGlobalCloseOnce() {
+    if (ptOverflowGlobalBound || typeof document === 'undefined') return;
+    ptOverflowGlobalBound = true;
+    document.addEventListener(
+      'click',
+      (e) => {
+        if (e.target?.closest?.('.pt-overflow-wrap')) return;
+        closeAllOverflowMenus();
+      },
+      true,
+    );
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeAllOverflowMenus();
+    });
+    document.addEventListener(
+      'scroll',
+      (e) => {
+        if (e.target?.closest?.('.pt-overflow-menu')) return;
+        closeAllOverflowMenus();
+      },
+      true,
+    );
+  }
+  function positionOverflowMenu(menuEl, triggerEl) {
+    if (!menuEl || !triggerEl || typeof triggerEl.getBoundingClientRect !== 'function') return;
+    const rect = triggerEl.getBoundingClientRect();
+    const winW = (typeof window !== 'undefined' && window.innerWidth) || 480;
+    const winH = (typeof window !== 'undefined' && window.innerHeight) || 720;
+    const menuW = Math.max(152, menuEl.offsetWidth || 168);
+    const menuH = Math.max(40, menuEl.offsetHeight || 160);
+    let left = rect.right - menuW;
+    if (left < 8) left = Math.min(rect.left, Math.max(8, winW - menuW - 8));
+    left = Math.max(8, Math.min(winW - menuW - 8, left));
+    let top = rect.bottom + 4;
+    if (top + menuH > winH - 8 && rect.top - menuH - 4 >= 8) {
+      top = rect.top - menuH - 4;
+    }
+    top = Math.max(8, Math.min(winH - menuH - 8, top));
+    menuEl.style.left = `${Math.round(left)}px`;
+    menuEl.style.top = `${Math.round(top)}px`;
+  }
+  function toggleOverflowMenu(triggerEl) {
+    if (!triggerEl) return false;
+    bindOverflowGlobalCloseOnce();
+    const targetId = String(triggerEl.dataset?.overflowTarget || '').trim();
+    const menuEl =
+      (targetId && typeof document !== 'undefined' ? document.getElementById(targetId) : null) ||
+      triggerEl.parentElement?.querySelector?.('.pt-overflow-menu');
+    if (!menuEl) return false;
+    const wasOpen = !menuEl.hidden;
+    closeAllOverflowMenus();
+    if (wasOpen) return false;
+    menuEl.hidden = false;
+    triggerEl.setAttribute?.('aria-expanded', 'true');
+    positionOverflowMenu(menuEl, triggerEl);
+    return true;
+  }
+  function toggleThreadsExpandMode({ container = null } = {}) {
+    const snap = typeof lastSnap !== 'undefined' ? lastSnap : null;
+    if (!snap) return false;
+    const active = (Array.isArray(snap.threads) ? snap.threads : []).filter(
+      (x) => x && !x.archived && x.purpose !== 'task_dossier_refresh',
+    );
+    if (!active.length) return false;
+    const allExpanded = active.every((th) => isThreadCardOpen(th));
+    if (allExpanded) {
+      for (const th of active) {
+        if (th?.threadId) threadOpenState.set(th.threadId, isThreadDefaultOpen(th));
+      }
+    } else {
+      if (typeof collapsedTaskIds !== 'undefined') collapsedTaskIds.clear();
+      if (typeof ungroupedTasksCollapsed !== 'undefined') ungroupedTasksCollapsed = false;
+      for (const th of active) {
+        if (th?.threadId) threadOpenState.set(th.threadId, true);
+      }
+    }
+    if (typeof lastThreadsCardsRenderKey !== 'undefined') lastThreadsCardsRenderKey = '';
+    if (typeof renderBoard === 'function') renderBoard(snap);
+    if (container && typeof syncO2ThreadsHeaderInPlace === 'function') {
+      syncO2ThreadsHeaderInPlace(container, active, null, snap);
     }
     return true;
   }
@@ -22995,6 +24577,15 @@
       ? `<div class="pt-ctask-hdr-right">${controlsHtml}${batchBtnHtml}</div>`
       : batchBtnHtml;
 
+    const allActiveCardsExpanded =
+      active.length > 0 && active.every((th) => typeof isThreadCardOpen === 'function' && isThreadCardOpen(th));
+    const expandModeHidden = isCollapsed || active.length === 0;
+    const expandModeLabel = allActiveCardsExpanded
+      ? t.expandRunningOnlyBtn || 'Running Only'
+      : t.expandAllCardsBtn || 'Expand All';
+    const expandModeTip = allActiveCardsExpanded
+      ? t.expandRunningOnlyTip || expandModeLabel
+      : t.expandAllCardsTip || expandModeLabel;
     return `
       <section id="o2-threads-section" class="o2-threads${isCollapsed ? ' collapsed' : ''}">
         <div class="o2-h">
@@ -23004,6 +24595,7 @@
               <span class="o2-h-text">${esc(t.secThreads)}</span>
               <em class="tabular">${active.length}</em>
             </button>
+            <button type="button" id="btn-threads-expand-mode" class="o2-expand-mode-btn" data-action="toggle-threads-expand-mode" data-expand-all="${allActiveCardsExpanded ? '1' : '0'}" title="${esc(expandModeTip)}" aria-label="${esc(expandModeTip)}"${expandModeHidden ? ' hidden disabled' : ''}>${esc(expandModeLabel)}</button>
             <button type="button" id="btn-threads-bulk-fold" class="o2-bulk-fold-btn" data-action="threads-bulk-fold" data-fold-mode="${esc(bulkMeta.mode)}" title="${esc(bulkMeta.tip)}" aria-label="${esc(bulkMeta.tip)}"${bulkMeta.hidden ? ' hidden disabled' : ''}>
               <span class="o2-bulk-fold-ico" aria-hidden="true">${bulkMeta.iconHtml}</span>
               <span class="o2-bulk-fold-lbl">${esc(bulkMeta.label)}</span>
@@ -23044,6 +24636,27 @@
     }
     if (typeof syncThreadsBulkFoldButton === 'function') {
       syncThreadsBulkFoldButton(cardsEl, snap, active, meta.bulkMeta || null);
+    }
+    const expandModeBtn = cardsEl.querySelector('#btn-threads-expand-mode');
+    if (expandModeBtn) {
+      const tLoc = L();
+      const activeArr = Array.isArray(active) ? active : [];
+      const allExp =
+        activeArr.length > 0 &&
+        activeArr.every((th) => typeof isThreadCardOpen === 'function' && isThreadCardOpen(th));
+      const hideExpBtn = Boolean(meta.isCollapsed) || activeArr.length === 0;
+      expandModeBtn.hidden = hideExpBtn;
+      expandModeBtn.disabled = hideExpBtn;
+      expandModeBtn.dataset.expandAll = allExp ? '1' : '0';
+      const expLbl = allExp
+        ? tLoc.expandRunningOnlyBtn || 'Running Only'
+        : tLoc.expandAllCardsBtn || 'Expand All';
+      const expTip = allExp
+        ? tLoc.expandRunningOnlyTip || expLbl
+        : tLoc.expandAllCardsTip || expLbl;
+      expandModeBtn.textContent = expLbl;
+      expandModeBtn.title = expTip;
+      expandModeBtn.setAttribute?.('aria-label', expTip);
     }
     const batchBtn = cardsEl.querySelector('#btn-batch-archive-worktrees');
     if (batchBtn) {
@@ -24871,6 +26484,24 @@
           }
           return;
         }
+        if (action === 'toggle-overflow-menu') {
+          e.stopPropagation?.();
+          if (typeof toggleOverflowMenu === 'function') {
+            toggleOverflowMenu(actionEl);
+          }
+          return;
+        }
+        if (actionEl.closest?.('.pt-overflow-menu') && typeof closeAllOverflowMenus === 'function') {
+          closeAllOverflowMenus();
+        }
+        if (action === 'toggle-threads-expand-mode' || actionEl.id === 'btn-threads-expand-mode') {
+          e.stopPropagation?.();
+          if (actionEl.disabled || actionEl.hidden) return;
+          if (typeof toggleThreadsExpandMode === 'function') {
+            toggleThreadsExpandMode({ container });
+          }
+          return;
+        }
         if (action === 'threads-bulk-fold' || actionEl.id === 'btn-threads-bulk-fold') {
           e.stopPropagation?.();
           if (actionEl.disabled || actionEl.hidden) return;
@@ -25032,6 +26663,14 @@
           const tkKey = String(actionEl.dataset?.taskKey || '').trim();
           if (tkKey && typeof openTaskDossierDrawer === 'function') {
             openTaskDossierDrawer(tkKey);
+          }
+          return;
+        }
+        if (action === 'coord-task-dossier-review') {
+          e.stopPropagation?.();
+          const tkKey = String(actionEl.dataset?.taskKey || '').trim();
+          if (tkKey && typeof openTaskDossierDrawer === 'function') {
+            openTaskDossierDrawer(tkKey, { view: 'overview', focusReview: true });
           }
           return;
         }
@@ -25312,6 +26951,20 @@
           openThreadDrawer(actionEl.dataset?.id);
           return;
         }
+        if (action === 'thread-brief') {
+          e.stopPropagation?.();
+          if (typeof openThreadBriefModal === 'function') {
+            openThreadBriefModal(actionEl.dataset?.id, { initialTab: 'coord' });
+          }
+          return;
+        }
+        if (action === 'thread-reports') {
+          e.stopPropagation?.();
+          if (typeof openThreadBriefModal === 'function') {
+            openThreadBriefModal(actionEl.dataset?.id, { initialTab: 'reports' });
+          }
+          return;
+        }
         if (action === 'popout') {
           e.stopPropagation?.();
           popoutThreadToMain(actionEl.dataset?.id);
@@ -25343,6 +26996,12 @@
           }
           if (typeof syncThreadsBulkFoldButton === 'function') {
             syncThreadsBulkFoldButton(container, typeof lastSnap !== 'undefined' ? lastSnap : null);
+          }
+          if (typeof syncO2ThreadsHeaderInPlace === 'function' && typeof lastSnap !== 'undefined' && lastSnap) {
+            const actList = (Array.isArray(lastSnap.threads) ? lastSnap.threads : []).filter(
+              (x) => x && !x.archived && x.purpose !== 'task_dossier_refresh',
+            );
+            syncO2ThreadsHeaderInPlace(container, actList, null, lastSnap);
           }
           return;
         }
@@ -25474,7 +27133,10 @@
           e.target?.closest?.('.o2-fold-btn') ||
           e.target?.closest?.('.o2-th-actions') ||
           e.target?.closest?.('.o2-stall-acts') ||
-          e.target?.closest?.('.pt-ctask-thread-badge')
+          e.target?.closest?.('.pt-ctask-thread-badge') ||
+          e.target?.closest?.('.pt-overflow-wrap') ||
+          e.target?.closest?.('.o2-th-hover-acts') ||
+          e.target?.closest?.('.o2-th-collapsed-meta')
         ) {
           return;
         }
@@ -25633,6 +27295,7 @@
 
   const GOAL_COMPANION_MAX_EXACT_SEGS = 16;
   const GOAL_COMPANION_SEG_COUNT = 16;
+  const GOAL_COMPANION_MAX_COLLAPSED_TRACKS = 3;
 
   function resolveGoalCompanionSegCount(total) {
     const rawTotal = Number(total);
@@ -25655,22 +27318,39 @@
   }
 
   function getGoalCompanionSkin() {
+    const fallback =
+      typeof GOAL_COMPANION_DEFAULT_SKIN !== 'undefined' ? GOAL_COMPANION_DEFAULT_SKIN : 'whale-chan';
     const raw =
-      typeof goalCompanionSkin !== 'undefined' ? String(goalCompanionSkin || '').trim() : 'orb';
+      typeof goalCompanionSkin !== 'undefined' ? String(goalCompanionSkin || '').trim() : fallback;
     const list =
       typeof GOAL_COMPANION_SKINS !== 'undefined' && Array.isArray(GOAL_COMPANION_SKINS)
         ? GOAL_COMPANION_SKINS
-        : ['orb', 'pixel', 'geo', 'fluid', 'pulse', 'bot'];
-    return list.includes(raw) ? raw : 'orb';
+        : ['whale-chan', 'aurora', 'wave', 'gyro', 'neural', 'matrix', 'radar', 'dna', 'spark', 'ring', 'cyberpet', 'orb', 'pixel', 'geo', 'fluid', 'pulse', 'bot'];
+    return list.includes(raw) ? raw : fallback;
   }
 
   function getNextGoalCompanionSkin(skin = getGoalCompanionSkin()) {
     const list =
-      typeof GOAL_COMPANION_SKINS !== 'undefined' && Array.isArray(GOAL_COMPANION_SKINS)
-        ? GOAL_COMPANION_SKINS
-        : ['orb', 'pixel', 'geo', 'fluid', 'pulse', 'bot'];
+      typeof GOAL_COMPANION_PRIMARY_FX !== 'undefined' && Array.isArray(GOAL_COMPANION_PRIMARY_FX)
+        ? GOAL_COMPANION_PRIMARY_FX
+        : typeof GOAL_COMPANION_SKINS !== 'undefined' && Array.isArray(GOAL_COMPANION_SKINS)
+          ? GOAL_COMPANION_SKINS
+          : ['whale-chan', 'aurora', 'wave', 'gyro', 'neural', 'matrix', 'radar', 'dna', 'spark', 'ring', 'cyberpet'];
     const idx = list.indexOf(skin);
-    return list[(idx >= 0 ? idx + 1 : 1) % list.length];
+    return list[(idx >= 0 ? idx + 1 : 0) % list.length];
+  }
+
+  function getLightPalette() {
+    const raw = typeof lightPalette !== 'undefined' ? String(lightPalette || '').trim() : 'slate';
+    const list = typeof LIGHT_PALETTES !== 'undefined' && Array.isArray(LIGHT_PALETTES) ? LIGHT_PALETTES : ['slate', 'warm'];
+    return list.includes(raw) ? raw : 'slate';
+  }
+
+  function getPinnedTaskActions() {
+    if (typeof pinnedTaskActions !== 'undefined' && Array.isArray(pinnedTaskActions)) {
+      return [...pinnedTaskActions];
+    }
+    return ['complete', 'archive'];
   }
 
   function getMotionPreference() {
@@ -25853,6 +27533,8 @@
     }
     if (typeof lastGoalCompanionKey !== 'undefined') lastGoalCompanionKey = '';
     if (typeof goalCompanionLastState !== 'undefined') goalCompanionLastState = null;
+    if (typeof goalCompanionSelectedTrackKey !== 'undefined') goalCompanionSelectedTrackKey = null;
+    if (typeof goalCompanionTracksExpanded !== 'undefined') goalCompanionTracksExpanded = false;
     if (typeof goalCompanionPokeActive !== 'undefined') goalCompanionPokeActive = false;
     if (typeof goalCompanionPokeMood !== 'undefined') goalCompanionPokeMood = '';
     if (typeof goalCompanionPokeCount !== 'undefined') goalCompanionPokeCount = 0;
@@ -25862,20 +27544,874 @@
     if (typeof goalCompanionPokeComboOrder !== 'undefined') goalCompanionPokeComboOrder = 0;
   }
 
+  function isGoalCompanionThreadWorking(th) {
+    return Boolean(
+      th &&
+        !th.archived &&
+        (th.bucket === 'working' ||
+          th.runState === 'RUN_STATE_RUNNING' ||
+          Boolean(th.hasPendingBgTask)),
+    );
+  }
+
   function isGoalCompanionThreadMergeable(th) {
     if (!th || typeof th !== 'object') return false;
     if (th.archived || th.purpose === 'task_dossier_refresh') return false;
     if (!String(th.worktreePath || '').trim()) return false;
     if (th.git?.exists === false) return false;
-    const isRunning =
-      th.bucket === 'working' ||
-      th.runState === 'RUN_STATE_RUNNING' ||
-      Boolean(th.hasPendingBgTask);
-    if (isRunning) return false;
+    if (isGoalCompanionThreadWorking(th)) return false;
     const dirtyCount = Number(th?.git?.dirtyCount) || 0;
     const aheadCount = Number(th?.git?.aheadCount) || 0;
     const isMerged = typeof th?.git?.merged === 'boolean' ? th.git.merged : aheadCount === 0;
     return dirtyCount > 0 || (!isMerged && aheadCount > 0);
+  }
+
+  function isGoalCompanionThreadErrorOrStalled(th) {
+    if (!th || typeof th !== 'object' || th.archived) return false;
+    if (Boolean(th.watchdog?.stalled)) return true;
+    const isWorking = isGoalCompanionThreadWorking(th);
+    return Boolean(
+      !isWorking &&
+        (th.waitingReason === 'error' || (Boolean(th.codex?.abnormalExit) && !th.canceledAt)),
+    );
+  }
+
+  function resolveGoalCompanionThreadLabel(th) {
+    if (!th || typeof th !== 'object') return '';
+    const disp =
+      typeof resolveThreadDisplayId === 'function'
+        ? resolveThreadDisplayId(th)
+        : String(th.localId || th.displayId || th.threadId || '').trim();
+    const title = String(th.title || th.displayTitle || '').trim();
+    if (disp && title) return `${disp} ${title}`;
+    return title || disp;
+  }
+
+  function resolveGoalCompanionWorkingActivity(th) {
+    if (!th || typeof th !== 'object') return '';
+    const stepTitle = String(th?.stepsProgress?.currentTitle || '').trim();
+    if (stepTitle) return stepTitle;
+    if (th.activeToolObj) {
+      if (typeof formatToolLabel === 'function') {
+        const formatted = formatToolLabel(th.activeToolObj.category, th.activeToolObj.target);
+        if (formatted) return formatted;
+      }
+      const rawTarget = String(th.activeToolObj.target || th.activeToolObj.category || '').trim();
+      if (rawTarget) {
+        return typeof normalizeActivityText === 'function'
+          ? normalizeActivityText(rawTarget)
+          : rawTarget;
+      }
+    }
+    if (th.activeTool) {
+      return typeof normalizeActivityText === 'function'
+        ? normalizeActivityText(th.activeTool)
+        : String(th.activeTool).trim();
+    }
+    return '';
+  }
+
+  function extractGoalCompanionThreadSteps(th) {
+    if (!th || typeof th !== 'object') return { done: 0, total: 0 };
+    const sp = th.stepsProgress;
+    const tot = Math.max(0, Math.floor(Number(sp?.total) || 0));
+    if (tot > 0) {
+      return {
+        done: Math.max(0, Math.min(tot, Math.floor(Number(sp?.done) || 0))),
+        total: tot,
+      };
+    }
+    if (Array.isArray(th.stepsList) && th.stepsList.length > 0) {
+      return {
+        done: th.stepsList.filter((s) => s && (s.status === 'done' || s.status === 'skipped')).length,
+        total: th.stepsList.length,
+      };
+    }
+    return { done: 0, total: 0 };
+  }
+
+  function stripGoalCompanionInlineMd(rawText) {
+    const raw = String(rawText || '').trim();
+    if (!raw) return '';
+    return raw
+      .replace(
+        /`([^`\n]+)`|\*\*([^*\n]+)\*\*|~~([^~\n]+)~~|\[([^\]]+)\]\((?:https?|file):\/\/[^\s)]+\)/g,
+        (_, code, bold, strike, linkLabel) =>
+          code !== undefined
+            ? code
+            : bold !== undefined
+              ? bold
+              : strike !== undefined
+                ? strike
+                : linkLabel,
+      )
+      .replace(/`/g, '')
+      .trim();
+  }
+
+  function resolveGoalCompanionProgressJumpTarget({
+    source = '',
+    taskKey = '',
+    threadId = '',
+    focusKind = '',
+    focusTarget = '',
+    dossierSupported = typeof supportsCoordinatorTaskDossier !== 'function' ||
+      Boolean(supportsCoordinatorTaskDossier()),
+  } = {}) {
+    const src = String(source || '').trim();
+    const cleanTaskKey = String(taskKey || '').trim();
+    const cleanThreadId = String(threadId || '').trim();
+    const fKind = String(focusKind || '').trim();
+    const fTarget = String(focusTarget || '').trim();
+    const threadTarget = (tid) => ({
+      kind: fTarget === 'view-b' ? 'view-b' : 'thread',
+      taskKey: '',
+      threadId: tid,
+    });
+    if (src === 'coordinator') {
+      return { kind: 'coordinator', taskKey: '', threadId: '' };
+    }
+    if (src === 'tasks' || src === 'task_todos' || src === 'task_threads') {
+      if (cleanTaskKey && dossierSupported) {
+        return { kind: 'task', taskKey: cleanTaskKey, threadId: '' };
+      }
+      if (cleanThreadId) return threadTarget(cleanThreadId);
+      return { kind: 'coordinator', taskKey: '', threadId: '' };
+    }
+    if (src === 'steps' || src === 'task_steps') {
+      if (cleanThreadId) return threadTarget(cleanThreadId);
+      if (cleanTaskKey && dossierSupported) {
+        return { kind: 'task', taskKey: cleanTaskKey, threadId: '' };
+      }
+      return { kind: 'coordinator', taskKey: '', threadId: '' };
+    }
+    if (src === 'ready') {
+      if (fKind === 'task' && cleanTaskKey && dossierSupported) {
+        return { kind: 'task', taskKey: cleanTaskKey, threadId: '' };
+      }
+      if (fKind === 'decisions') {
+        return { kind: 'decisions', taskKey: '', threadId: '' };
+      }
+      if (cleanThreadId) return threadTarget(cleanThreadId);
+      if (cleanTaskKey && dossierSupported) {
+        return { kind: 'task', taskKey: cleanTaskKey, threadId: '' };
+      }
+      return { kind: 'coordinator', taskKey: '', threadId: '' };
+    }
+    if (src === 'tracking') {
+      if (fKind === 'task' && cleanTaskKey && dossierSupported) {
+        return { kind: 'task', taskKey: cleanTaskKey, threadId: '' };
+      }
+      if (fKind === 'decisions') {
+        return { kind: 'decisions', taskKey: '', threadId: '' };
+      }
+      if (fKind === 'thread' && cleanThreadId) return threadTarget(cleanThreadId);
+      if (cleanTaskKey && dossierSupported) {
+        return { kind: 'task', taskKey: cleanTaskKey, threadId: '' };
+      }
+      if (cleanThreadId) return threadTarget(cleanThreadId);
+      return { kind: 'coordinator', taskKey: '', threadId: '' };
+    }
+    return { kind: 'coordinator', taskKey: '', threadId: '' };
+  }
+
+  function resolveGoalCompanionProgressTip(target, source = '', t = typeof L === 'function' ? L() : {}) {
+    const kind = String(target?.kind || '').trim();
+    const src = String(source || '').trim();
+    if (kind === 'task') {
+      return t.gcProgressTaskTip || 'Open task dossier and todo checklist';
+    }
+    if (kind === 'decisions') {
+      return t.gcFocusDecisionsTip || t.gcPillDecisionsTip || 'Expand and scroll to Pending Decisions';
+    }
+    if (kind === 'view-b') {
+      return t.gcFocusThreadViewBTip || t.gcFocusThreadTip || 'Open thread conversation (View B)';
+    }
+    if (kind === 'thread') {
+      if (src === 'steps' || src === 'task_steps') {
+        return t.gcProgressThreadTip || t.gcFocusThreadTip || 'Locate thread step progress';
+      }
+      return t.gcFocusThreadTip || 'Locate and expand focused thread';
+    }
+    if (src === 'coordinator') {
+      return t.gcProgressCoordTip || t.gcFocusCoordTip || 'Jump to Coordinator step progress';
+    }
+    return t.gcFocusCoordTip || 'Jump to Coordinator conversation';
+  }
+
+  function doesGoalCompanionDecisionBelongToTrack(dec, tr) {
+    if (!dec || !tr) return false;
+    const dTaskId = String(dec.taskId || '').trim();
+    const dTid = String(dec.threadId || '').trim();
+    if (tr.kind === 'task') {
+      if (dTaskId && Array.isArray(tr.claimedTaskIds) && tr.claimedTaskIds.includes(dTaskId)) {
+        return true;
+      }
+      if (dTid && Array.isArray(tr.claimedThreadIds) && tr.claimedThreadIds.includes(dTid)) {
+        return true;
+      }
+      return false;
+    }
+    return Boolean(dTid && tr.threadId && dTid === tr.threadId);
+  }
+
+  function buildGoalCompanionContextPills({
+    alertLabel = '',
+    alertTip = '',
+    alertThreadId = '',
+    decisionsCount = 0,
+    runningCount = 0,
+    mergeableThreads = [],
+    branch = '',
+    taskKey = '',
+  } = {}) {
+    const t = typeof L === 'function' ? L() : {};
+    const pillCandidates = [];
+    const cleanAlertLabel = String(alertLabel || '').trim();
+    if (cleanAlertLabel) {
+      const cleanAlertTid = String(alertThreadId || '').trim();
+      pillCandidates.push({
+        kind: 'alert',
+        action: 'jump-alert',
+        label: cleanAlertLabel,
+        tip: String(alertTip || t.gcPillAlertTip || cleanAlertLabel).trim(),
+        ...(cleanAlertTid ? { threadId: cleanAlertTid } : {}),
+      });
+    }
+    // Redundant top 'N decisions' jump pill removed: inline decision actions live directly on each track row and in #decisions-panel right below.
+    if (runningCount > 0) {
+      pillCandidates.push({
+        kind: 'running',
+        action: 'jump-threads',
+        label:
+          typeof t.gcPillRunning === 'function'
+            ? t.gcPillRunning(runningCount)
+            : `${runningCount} running`,
+        tip: t.gcPillRunningTip || '',
+        count: runningCount,
+        ...(taskKey ? { taskKey } : {}),
+      });
+    }
+    if (Array.isArray(mergeableThreads) && mergeableThreads.length > 0) {
+      pillCandidates.push({
+        kind: 'mergeable',
+        action: 'jump-mergeable',
+        label:
+          typeof t.gcPillMergeable === 'function'
+            ? t.gcPillMergeable(mergeableThreads.length)
+            : `${mergeableThreads.length} mergeable`,
+        tip: t.gcPillMergeableTip || '',
+        count: mergeableThreads.length,
+        threadId: String(mergeableThreads[0]?.threadId || ''),
+      });
+    }
+    const cleanBranch = String(branch || '').trim();
+    if (cleanBranch) {
+      pillCandidates.push({
+        kind: 'branch',
+        action: '',
+        label: cleanBranch,
+        tip:
+          typeof t.gcPillBranchTip === 'function'
+            ? t.gcPillBranchTip(cleanBranch)
+            : cleanBranch,
+        branch: cleanBranch,
+      });
+    }
+    return pillCandidates.slice(0, 3);
+  }
+
+  function parseGoalCompanionTrackSortSeq(badge, fallbackKey = '') {
+    const m = String(badge || fallbackKey || '').match(/(?:tsk|thr)-(\d+)/i);
+    if (m) {
+      const n = Number(m[1]);
+      if (Number.isFinite(n)) return n;
+    }
+    return Number.MAX_SAFE_INTEGER;
+  }
+
+  function sortGoalCompanionParallelTracks(a, b) {
+    if (a.priorityRank !== b.priorityRank) return a.priorityRank - b.priorityRank;
+    const kindDiff = (a.kind === 'task' ? 0 : 1) - (b.kind === 'task' ? 0 : 1);
+    if (kindDiff !== 0) return kindDiff;
+    if (a.sortSeq !== b.sortSeq) return a.sortSeq - b.sortSeq;
+    const badgeCmp = String(a.badge || '').localeCompare(String(b.badge || ''));
+    if (badgeCmp !== 0) return badgeCmp;
+    return String(a.trackKey || '').localeCompare(String(b.trackKey || ''));
+  }
+
+  function buildGoalCompanionParallelTracks(snap, opts = {}) {
+    if (!snap || typeof snap !== 'object') return [];
+    const hasCoord =
+      typeof opts.hasCoord === 'boolean'
+        ? opts.hasCoord
+        : Boolean(snap?.coordinator?.conversationId);
+    if (!hasCoord) return [];
+
+    const t = typeof L === 'function' ? L() : {};
+    const isVisibleActiveThread = (x) =>
+      Boolean(x && !x.archived && x.purpose !== 'task_dossier_refresh');
+    const allBoardThreads = (Array.isArray(snap?.threads) ? snap.threads : []).filter(
+      (x) => x && x.purpose !== 'task_dossier_refresh',
+    );
+    const activeThreads = (
+      Array.isArray(opts.active) ? opts.active : allBoardThreads
+    ).filter(isVisibleActiveThread);
+    const rawDecisions = Array.isArray(opts.decisions)
+      ? opts.decisions
+      : Array.isArray(snap?.decisions)
+        ? snap.decisions
+        : [];
+    const pendingDecisions = rawDecisions.filter(
+      (d) => d && (!d.status || d.status === 'pending'),
+    );
+    const decisionThreadIdSet = new Set(
+      pendingDecisions.map((d) => String(d?.threadId || '').trim()).filter(Boolean),
+    );
+    const activeTasks = Array.isArray(opts.activeTasks)
+      ? opts.activeTasks
+      : typeof getActiveSnapTasks === 'function'
+        ? getActiveSnapTasks(snap)
+        : (Array.isArray(snap?.tasks) ? snap.tasks : []).filter(
+            (tk) => tk && typeof tk === 'object' && tk.status !== 'archived',
+          );
+
+    const sortTaskThreadsByUrgency = (a, b) => {
+      const rankOf = (th) => {
+        if (isGoalCompanionThreadErrorOrStalled(th)) return 0;
+        if (decisionThreadIdSet.has(th.threadId) || th.bucket === 'waiting') return 1;
+        if (isGoalCompanionThreadWorking(th)) return 2;
+        if (isGoalCompanionThreadMergeable(th)) return 3;
+        return 4;
+      };
+      const ra = rankOf(a);
+      const rb = rankOf(b);
+      if (ra !== rb) return ra - rb;
+      const sa = parseGoalCompanionTrackSortSeq(
+        typeof resolveThreadDisplayId === 'function' ? resolveThreadDisplayId(a) : a.localId,
+        a.threadId,
+      );
+      const sb = parseGoalCompanionTrackSortSeq(
+        typeof resolveThreadDisplayId === 'function' ? resolveThreadDisplayId(b) : b.localId,
+        b.threadId,
+      );
+      if (sa !== sb) return sa - sb;
+      return String(a.threadId || '').localeCompare(String(b.threadId || ''));
+    };
+
+    const tracks = [];
+    const enteredTaskKeySet = new Set();
+    const claimedThreadIds = new Set();
+
+    for (const tk of activeTasks) {
+      if (!tk || typeof tk !== 'object') continue;
+      const statusNorm = String(tk.status || 'active').trim().toLowerCase();
+      if (statusNorm !== 'active' && statusNorm !== 'blocked') continue;
+      const tkKey = String(tk.taskKey || tk.id || '').trim();
+      if (!tkKey) continue;
+      const rawLid = String(tk.localId || tk.id || '').trim();
+      const badge =
+        typeof getTaskLocalDisplayId === 'function'
+          ? getTaskLocalDisplayId(tk)
+          : rawLid || tkKey;
+      const title = String(tk.title || badge || tkKey).trim();
+
+      const explicitLinkedIds = new Set(
+        (Array.isArray(tk.threadIds) ? tk.threadIds : [])
+          .map((id) => String(id || '').trim())
+          .filter(Boolean),
+      );
+      const matchesTask = (th) => {
+        if (!th || typeof th !== 'object') return false;
+        const thTaskId = String(th.taskId || '').trim();
+        if (thTaskId && (thTaskId === tkKey || (rawLid && thTaskId === rawLid))) {
+          return true;
+        }
+        return Boolean(th.threadId && explicitLinkedIds.has(String(th.threadId).trim()));
+      };
+
+      const taskActiveThreads = activeThreads.filter(matchesTask);
+      const taskThreadIdSet = new Set(explicitLinkedIds);
+      for (const th of allBoardThreads) {
+        if (matchesTask(th) && th.threadId) {
+          taskThreadIdSet.add(String(th.threadId).trim());
+        }
+      }
+      for (const th of taskActiveThreads) {
+        if (th.threadId) taskThreadIdSet.add(String(th.threadId).trim());
+      }
+
+      const taskDecisions = pendingDecisions.filter((d) => {
+        const dTaskId = String(d?.taskId || '').trim();
+        if (dTaskId && (dTaskId === tkKey || (rawLid && dTaskId === rawLid))) return true;
+        const dTid = String(d?.threadId || '').trim();
+        return Boolean(dTid && taskThreadIdSet.has(dTid));
+      });
+
+      const rmTotal = Math.max(0, Math.floor(Number(tk?.roadmapSummary?.total) || 0));
+      const rmDone = Math.max(0, Math.min(rmTotal, Math.floor(Number(tk?.roadmapSummary?.done) || 0)));
+
+      if (taskActiveThreads.length === 0 && taskDecisions.length === 0 && rmTotal <= 0) {
+        continue;
+      }
+
+      enteredTaskKeySet.add(tkKey);
+      if (rawLid) enteredTaskKeySet.add(rawLid);
+      for (const th of taskActiveThreads) {
+        if (th.threadId) claimedThreadIds.add(String(th.threadId).trim());
+      }
+
+      const sortedTaskThreads = [...taskActiveThreads].sort(sortTaskThreadsByUrgency);
+      const priorityThread = sortedTaskThreads[0] || null;
+      const workingThreads = sortedTaskThreads.filter(isGoalCompanionThreadWorking);
+      const mergeableThreads = sortedTaskThreads.filter(isGoalCompanionThreadMergeable);
+      const hasError = sortedTaskThreads.some(isGoalCompanionThreadErrorOrStalled);
+      const hasDecision = taskDecisions.length > 0;
+      const hasWaiting = sortedTaskThreads.some((th) => th.bucket === 'waiting');
+      const isBlockedTask = statusNorm === 'blocked';
+
+      let trackStatus = 'calm';
+      let mood = 'idle';
+      if (hasError) {
+        trackStatus = 'error';
+        mood = 'alert';
+      } else if (hasDecision || hasWaiting || isBlockedTask) {
+        trackStatus = 'alert';
+        mood = 'waiting';
+      } else if (workingThreads.length >= 2) {
+        trackStatus = 'turbo';
+        mood = 'turbo';
+      } else if (workingThreads.length === 1) {
+        trackStatus = 'working';
+        mood = 'working';
+      } else if (
+        mergeableThreads.length > 0 ||
+        sortedTaskThreads.length > 0 ||
+        (rmTotal > 0 && rmDone >= rmTotal)
+      ) {
+        trackStatus = 'ready';
+        mood = 'ready';
+      }
+
+      let priorityRank = 3;
+      if (hasError || hasDecision) priorityRank = 0;
+      else if (workingThreads.length > 0) priorityRank = 1;
+      else if (hasWaiting || isBlockedTask) priorityRank = 2;
+      else if (rmTotal > 0 && rmDone >= rmTotal && sortedTaskThreads.length === 0) priorityRank = 4;
+
+      let progress = null;
+      let rowCounterText = '';
+      if (rmTotal > 0) {
+        const label =
+          typeof t.gcProgressTodo === 'function'
+            ? t.gcProgressTodo(rmDone, rmTotal)
+            : `Todos ${rmDone}/${rmTotal}`;
+        progress = buildGoalCompanionRatioProgress({
+          source: 'task_todos',
+          done: rmDone,
+          total: rmTotal,
+          mood,
+          label,
+          primaryTaskKey: tkKey,
+        });
+        rowCounterText = `${rmDone}/${rmTotal}`;
+      } else {
+        let stDone = 0;
+        let stTotal = 0;
+        let primaryStepsTid = '';
+        if (workingThreads.length === 1) {
+          const singleSteps = extractGoalCompanionThreadSteps(workingThreads[0]);
+          if (singleSteps.total > 0) {
+            stDone = singleSteps.done;
+            stTotal = singleSteps.total;
+            primaryStepsTid = String(workingThreads[0].threadId || '').trim();
+          }
+        }
+        if (stTotal <= 0) {
+          let firstWorkingIncompleteTid = '';
+          let firstIncompleteTid = '';
+          let firstWorkingStepsTid = '';
+          let firstStepsTid = '';
+          for (const th of sortedTaskThreads) {
+            const steps = extractGoalCompanionThreadSteps(th);
+            if (steps.total <= 0) continue;
+            stTotal += steps.total;
+            stDone += steps.done;
+            const tid = String(th.threadId || '').trim();
+            if (tid) {
+              const isRun = isGoalCompanionThreadWorking(th);
+              if (!firstStepsTid) firstStepsTid = tid;
+              if (isRun && !firstWorkingStepsTid) firstWorkingStepsTid = tid;
+              if (steps.done < steps.total) {
+                if (!firstIncompleteTid) firstIncompleteTid = tid;
+                if (isRun && !firstWorkingIncompleteTid) firstWorkingIncompleteTid = tid;
+              }
+            }
+          }
+          primaryStepsTid =
+            firstWorkingIncompleteTid ||
+            firstIncompleteTid ||
+            firstWorkingStepsTid ||
+            firstStepsTid ||
+            '';
+        }
+
+        if (stTotal > 0) {
+          const label =
+            typeof t.gcProgressSteps === 'function'
+              ? t.gcProgressSteps(stDone, stTotal)
+              : `Steps ${stDone}/${stTotal}`;
+          progress = buildGoalCompanionRatioProgress({
+            source: 'task_steps',
+            done: stDone,
+            total: stTotal,
+            mood,
+            label,
+            primaryTaskKey: tkKey,
+            primaryThreadId: primaryStepsTid,
+          });
+          rowCounterText = `${stDone}/${stTotal}`;
+        } else {
+          const cntArch = Math.max(0, Math.floor(Number(tk?.counts?.archived) || 0));
+          const cntReadyIdle = sortedTaskThreads.filter(
+            (th) =>
+              !isGoalCompanionThreadErrorOrStalled(th) &&
+              !isGoalCompanionThreadWorking(th) &&
+              th.bucket !== 'waiting',
+          ).length;
+          const cntTotal = Math.max(
+            sortedTaskThreads.length + cntArch,
+            Math.floor(Number(tk?.counts?.total) || 0),
+          );
+          const settledCount = Math.min(cntTotal, cntArch + cntReadyIdle);
+          const fallbackTid = String(priorityThread?.threadId || '').trim();
+          if (mood === 'ready' && cntArch === 0) {
+            progress = {
+              source: 'ready',
+              done: 1,
+              total: 1,
+              percent: 100,
+              segCount: GOAL_COMPANION_SEG_COUNT,
+              isExact: false,
+              filledCount: GOAL_COMPANION_SEG_COUNT,
+              activeSegmentIdx: -1,
+              label: t.gcProgressReady || 'All ready',
+              isReadyComplete: true,
+              primaryTaskKey: tkKey,
+              primaryThreadId: fallbackTid,
+            };
+            rowCounterText = '100%';
+          } else if (cntTotal > 0 && settledCount > 0) {
+            const label =
+              typeof t.gcTrackReadyCountLabel === 'function'
+                ? t.gcTrackReadyCountLabel(settledCount, cntTotal)
+                : `Done ${settledCount}/${cntTotal}`;
+            progress = buildGoalCompanionRatioProgress({
+              source: 'task_threads',
+              done: settledCount,
+              total: cntTotal,
+              mood,
+              label,
+              primaryTaskKey: tkKey,
+              primaryThreadId: fallbackTid,
+            });
+            rowCounterText = `${settledCount}/${cntTotal}`;
+          } else {
+            progress = {
+              source: 'tracking',
+              done: 0,
+              total: 0,
+              percent: 0,
+              segCount: GOAL_COMPANION_SEG_COUNT,
+              isExact: false,
+              filledCount: 0,
+              activeSegmentIdx: mood === 'working' || mood === 'turbo' ? 0 : -1,
+              label: t.gcProgressTracking || 'In progress',
+              isReadyComplete: false,
+              primaryTaskKey: tkKey,
+              primaryThreadId: fallbackTid,
+            };
+            rowCounterText =
+              mood === 'working' || mood === 'turbo'
+                ? String(t.gcMoodLabels?.[mood] || t.gcProgressTracking || '0%')
+                : '0%';
+          }
+        }
+      }
+
+      const headline = title && title !== badge ? `${badge} ${title}` : badge;
+      let subtext = '';
+      if (hasDecision) {
+        const firstDec = taskDecisions[0];
+        const decDisplay =
+          typeof getLocalizedDecisionDisplay === 'function'
+            ? getLocalizedDecisionDisplay(firstDec)
+            : null;
+        subtext =
+          String(decDisplay?.title || firstDec?.title || '').trim() ||
+          t.gcWaitingSubDefault ||
+          '';
+      } else if (hasError && priorityThread) {
+        const errLabel = resolveGoalCompanionThreadLabel(priorityThread);
+        subtext =
+          errLabel && typeof t.gcAlertSubStall === 'function'
+            ? t.gcAlertSubStall(errLabel)
+            : String(priorityThread?.codex?.lastError || errLabel || '').trim();
+      } else if (priorityThread && isGoalCompanionThreadWorking(priorityThread)) {
+        const act = resolveGoalCompanionWorkingActivity(priorityThread);
+        const thDisp =
+          typeof resolveThreadDisplayId === 'function'
+            ? resolveThreadDisplayId(priorityThread)
+            : String(priorityThread.localId || priorityThread.threadId || '').trim();
+        subtext = act
+          ? thDisp && act !== thDisp
+            ? `${thDisp} ${act}`
+            : act
+          : resolveGoalCompanionThreadLabel(priorityThread);
+      } else if (priorityThread) {
+        const thLabel = resolveGoalCompanionThreadLabel(priorityThread);
+        subtext =
+          isGoalCompanionThreadMergeable(priorityThread) && typeof t.gcReadySubMerge === 'function'
+            ? t.gcReadySubMerge(thLabel)
+            : thLabel;
+      } else if (tk?.roadmapSummary?.nextTodo) {
+        const nextPlain = stripGoalCompanionInlineMd(tk.roadmapSummary.nextTodo);
+        subtext =
+          nextPlain && typeof t.gcTrackNextTodo === 'function'
+            ? t.gcTrackNextTodo(nextPlain)
+            : nextPlain;
+      } else if (tk?.summary) {
+        subtext = String(tk.summary).trim();
+      } else {
+        subtext = mood === 'ready' ? t.gcReadySubDefault || '' : t.gcIdleSubEmpty || '';
+      }
+
+      let focusKind = 'task';
+      let focusThreadId = '';
+      let focusTarget = 'dossier';
+      if (hasDecision) {
+        focusKind = 'decisions';
+        focusThreadId = String(taskDecisions[0]?.threadId || priorityThread?.threadId || '').trim();
+        focusTarget = 'decisions';
+      } else if (
+        priorityThread &&
+        (hasError || hasWaiting || workingThreads.length === 1)
+      ) {
+        focusKind = 'thread';
+        focusThreadId = String(priorityThread.threadId || '').trim();
+        focusTarget = 'board';
+      }
+
+      const focusTip =
+        focusKind === 'decisions'
+          ? t.gcFocusDecisionsTip || t.gcPillDecisionsTip || 'Expand and scroll to Pending Decisions'
+          : focusKind === 'thread'
+            ? t.gcFocusThreadTip || 'Locate and expand focused thread'
+            : t.gcFocusTaskTip || t.gcProgressTaskTip || 'Open task dossier and todo checklist';
+
+      const progressJumpTarget = resolveGoalCompanionProgressJumpTarget({
+        source: progress.source,
+        taskKey: progress.primaryTaskKey || tkKey,
+        threadId: progress.primaryThreadId || focusThreadId,
+        focusKind,
+        focusTarget,
+      });
+      const progressTip = resolveGoalCompanionProgressTip(progressJumpTarget, progress.source, t);
+
+      const taskBranch = String(
+        priorityThread?.branch ||
+          workingThreads[0]?.branch ||
+          mergeableThreads[0]?.branch ||
+          snap?.currentBranch ||
+          '',
+      ).trim();
+      const claimedTaskIds = rawLid && rawLid !== tkKey ? [tkKey, rawLid] : [tkKey];
+      const trackClaimedThreadIds = [...taskThreadIdSet];
+
+      const pills = buildGoalCompanionContextPills({
+        decisionsCount: taskDecisions.length,
+        runningCount: workingThreads.length,
+        mergeableThreads,
+        branch: taskBranch,
+        taskKey: tkKey,
+      });
+
+      tracks.push({
+        trackKey: `task:${tkKey}`,
+        kind: 'task',
+        taskKey: tkKey,
+        threadId: '',
+        badge,
+        title,
+        status: trackStatus,
+        mood,
+        isRunning: workingThreads.length > 0,
+        priorityRank,
+        sortSeq: parseGoalCompanionTrackSortSeq(badge, tkKey),
+        headline,
+        subtext,
+        focusKind,
+        focusTaskKey: tkKey,
+        focusThreadId,
+        focusTarget,
+        focusTip,
+        progressTip,
+        progress,
+        rowCounterText,
+        pills,
+        ownDecisionsCount: taskDecisions.length,
+        runningCount: workingThreads.length,
+        mergeableThreads,
+        branch: taskBranch,
+        claimedTaskIds,
+        claimedThreadIds: trackClaimedThreadIds,
+      });
+    }
+
+    for (const th of activeThreads) {
+      const tid = String(th?.threadId || '').trim();
+      if (!tid || claimedThreadIds.has(tid)) continue;
+      const thTaskId = String(th.taskId || '').trim();
+      if (thTaskId && enteredTaskKeySet.has(thTaskId)) continue;
+
+      const thDecisions = pendingDecisions.filter(
+        (d) => String(d?.threadId || '').trim() === tid,
+      );
+      const isWorking = isGoalCompanionThreadWorking(th);
+      const isError = isGoalCompanionThreadErrorOrStalled(th);
+      const isWaiting = th.bucket === 'waiting';
+      if (!isWorking && !isError && !isWaiting && thDecisions.length === 0) continue;
+
+      const badge =
+        typeof resolveThreadDisplayId === 'function'
+          ? resolveThreadDisplayId(th)
+          : String(th.localId || th.displayId || tid).trim();
+      const title = String(th.title || th.displayTitle || badge).trim();
+
+      let trackStatus = 'working';
+      let mood = 'working';
+      if (isError) {
+        trackStatus = 'error';
+        mood = 'alert';
+      } else if (thDecisions.length > 0 || isWaiting) {
+        trackStatus = 'alert';
+        mood = 'waiting';
+      }
+
+      const priorityRank = isError || thDecisions.length > 0 ? 0 : isWorking ? 1 : 2;
+      const steps = extractGoalCompanionThreadSteps(th);
+      let progress;
+      let rowCounterText = '';
+      if (steps.total > 0) {
+        const label =
+          typeof t.gcProgressSteps === 'function'
+            ? t.gcProgressSteps(steps.done, steps.total)
+            : `Steps ${steps.done}/${steps.total}`;
+        progress = buildGoalCompanionRatioProgress({
+          source: 'steps',
+          done: steps.done,
+          total: steps.total,
+          mood,
+          label,
+          primaryThreadId: tid,
+        });
+        rowCounterText = `${steps.done}/${steps.total}`;
+      } else {
+        progress = {
+          source: 'tracking',
+          done: 0,
+          total: 0,
+          percent: 0,
+          segCount: GOAL_COMPANION_SEG_COUNT,
+          isExact: false,
+          filledCount: 0,
+          activeSegmentIdx: mood === 'working' ? 0 : -1,
+          label: t.gcProgressTracking || 'In progress',
+          isReadyComplete: false,
+          primaryTaskKey: '',
+          primaryThreadId: tid,
+        };
+        rowCounterText =
+          isWaiting && thDecisions.length === 0
+            ? String(t.stConfirm || t.gcMoodLabels?.[mood] || 'Waiting')
+            : String(t.gcMoodLabels?.[mood] || t.gcProgressTracking || '0%');
+      }
+
+      const headline = title && title !== badge ? `${badge} ${title}` : badge;
+      let subtext = '';
+      if (thDecisions.length > 0) {
+        const firstDec = thDecisions[0];
+        const decDisplay =
+          typeof getLocalizedDecisionDisplay === 'function'
+            ? getLocalizedDecisionDisplay(firstDec)
+            : null;
+        subtext =
+          String(decDisplay?.title || firstDec?.title || '').trim() ||
+          t.gcWaitingSubDefault ||
+          '';
+      } else if (isError) {
+        subtext =
+          String(th.codex?.lastError || '').trim() ||
+          (typeof t.gcAlertSubStall === 'function' ? t.gcAlertSubStall(badge) : badge);
+      } else if (isWorking) {
+        subtext = resolveGoalCompanionWorkingActivity(th) || t.gcWorkingSubDefault || '';
+      } else {
+        subtext = t.gcWaitingSubDefault || '';
+      }
+
+      const mergeableList = isGoalCompanionThreadMergeable(th) ? [th] : [];
+      const threadBranch = String(th.branch || snap?.currentBranch || '').trim();
+      const progressJumpTarget = resolveGoalCompanionProgressJumpTarget({
+        source: progress.source,
+        taskKey: '',
+        threadId: tid,
+        focusKind: 'thread',
+        focusTarget: 'view-b',
+      });
+      const progressTip = resolveGoalCompanionProgressTip(progressJumpTarget, progress.source, t);
+      const pills = buildGoalCompanionContextPills({
+        decisionsCount: thDecisions.length,
+        runningCount: isWorking ? 1 : 0,
+        mergeableThreads: mergeableList,
+        branch: threadBranch,
+      });
+
+      tracks.push({
+        trackKey: `thread:${tid}`,
+        kind: 'thread',
+        taskKey: '',
+        threadId: tid,
+        badge,
+        title,
+        status: trackStatus,
+        mood,
+        isRunning: isWorking,
+        priorityRank,
+        sortSeq: parseGoalCompanionTrackSortSeq(badge, tid),
+        headline,
+        subtext,
+        focusKind: 'thread',
+        focusTaskKey: '',
+        focusThreadId: tid,
+        focusTarget: 'view-b',
+        focusTip:
+          t.gcFocusThreadViewBTip || t.gcFocusThreadTip || 'Open thread conversation (View B)',
+        progressTip,
+        progress,
+        rowCounterText,
+        pills,
+        ownDecisionsCount: thDecisions.length,
+        isWaitingThread: Boolean(isWaiting && !isWorking && !isError && thDecisions.length === 0),
+        runningCount: isWorking ? 1 : 0,
+        mergeableThreads: mergeableList,
+        branch: threadBranch,
+        claimedTaskIds: [],
+        claimedThreadIds: [tid],
+      });
+    }
+
+    tracks.sort(sortGoalCompanionParallelTracks);
+    return tracks;
   }
 
   function buildGoalCompanionCoordLiveSig(coordLive) {
@@ -26104,24 +28640,30 @@
     let firstStepsTid = '';
     for (const th of active) {
       const tid = String(th?.threadId || '').trim();
-      const sp = th?.stepsProgress;
-      const tot = Math.max(0, Number(sp?.total) || 0);
-      let thDone = 0;
-      let thTotal = 0;
-      if (tot > 0) {
-        thTotal = tot;
-        thDone = Math.max(0, Math.min(tot, Number(sp?.done) || 0));
-      } else if (Array.isArray(th?.stepsList) && th.stepsList.length > 0) {
-        thTotal = th.stepsList.length;
-        thDone = th.stepsList.filter(
-          (s) => s && (s.status === 'done' || s.status === 'skipped'),
-        ).length;
-      }
+      const steps =
+        typeof extractGoalCompanionThreadSteps === 'function'
+          ? extractGoalCompanionThreadSteps(th)
+          : (() => {
+              const sp = th?.stepsProgress;
+              const tot = Math.max(0, Number(sp?.total) || 0);
+              if (tot > 0) {
+                return { done: Math.max(0, Math.min(tot, Number(sp?.done) || 0)), total: tot };
+              }
+              if (Array.isArray(th?.stepsList) && th.stepsList.length > 0) {
+                return {
+                  done: th.stepsList.filter((s) => s && (s.status === 'done' || s.status === 'skipped')).length,
+                  total: th.stepsList.length,
+                };
+              }
+              return { done: 0, total: 0 };
+            })();
+      const thDone = steps.done;
+      const thTotal = steps.total;
       if (thTotal > 0) {
         stTotal += thTotal;
         stDone += thDone;
         if (tid) {
-          const isWorkingTh = th.bucket === 'working' || th.runState === 'RUN_STATE_RUNNING';
+          const isWorkingTh = isGoalCompanionThreadWorking(th);
           if (!firstStepsTid) firstStepsTid = tid;
           if (isWorkingTh && !firstWorkingStepsTid) firstWorkingStepsTid = tid;
           if (thDone < thTotal) {
@@ -26216,7 +28758,7 @@
     const working = (
       Array.isArray(opts.working)
         ? opts.working
-        : active.filter((x) => x.bucket === 'working')
+        : active.filter(isGoalCompanionThreadWorking)
     ).filter(isVisibleActiveThread);
     const waiting = (
       Array.isArray(opts.waiting)
@@ -26237,6 +28779,7 @@
       (d) => d && (!d.status || d.status === 'pending'),
     );
     const stalledThreads = active.filter((th) => Boolean(th?.watchdog?.stalled));
+    const alertThreads = active.filter(isGoalCompanionThreadErrorOrStalled);
     const isDegraded = Boolean(snap?.degraded);
     const mergeableThreads = hasCoord
       ? active.filter(isGoalCompanionThreadMergeable)
@@ -26266,11 +28809,190 @@
           : null;
     const coordLiveSig = buildGoalCompanionCoordLiveSig(rawCoordLive);
     const isCoordRunning = Boolean(hasCoord && coordLiveSig?.isRunning);
+    const counts = {
+      active: active.length,
+      working: working.length,
+      waiting: waiting.length,
+      idle: idle.length,
+      decisions: pendingDecisions.length,
+      stalled: stalledThreads.length,
+      mergeable: mergeableThreads.length,
+      archived: archivedCount,
+      doneTasks: doneTasksCount,
+    };
+
+    const tracks =
+      hasCoord && typeof buildGoalCompanionParallelTracks === 'function'
+        ? buildGoalCompanionParallelTracks(snap, {
+            hasCoord,
+            active,
+            activeTasks,
+            decisions: pendingDecisions,
+          })
+        : [];
+
+    const maxCollapsed =
+      typeof GOAL_COMPANION_MAX_COLLAPSED_TRACKS === 'number'
+        ? GOAL_COMPANION_MAX_COLLAPSED_TRACKS
+        : 3;
+
+    let lockedTrack = null;
+    let multiTrack = null;
+    if (tracks.length >= 2) {
+      const rawSelKey =
+        typeof goalCompanionSelectedTrackKey !== 'undefined'
+          ? String(goalCompanionSelectedTrackKey || '').trim()
+          : '';
+      lockedTrack = rawSelKey ? tracks.find((tr) => tr.trackKey === rawSelKey) || null : null;
+      if (rawSelKey && !lockedTrack && typeof goalCompanionSelectedTrackKey !== 'undefined') {
+        goalCompanionSelectedTrackKey = null;
+      }
+      if (
+        tracks.length <= maxCollapsed &&
+        typeof goalCompanionTracksExpanded !== 'undefined' &&
+        goalCompanionTracksExpanded
+      ) {
+        goalCompanionTracksExpanded = false;
+      }
+      const expanded = Boolean(
+        tracks.length > maxCollapsed &&
+          typeof goalCompanionTracksExpanded !== 'undefined' &&
+          goalCompanionTracksExpanded,
+      );
+      let visibleTracks = tracks;
+      if (tracks.length > maxCollapsed && !expanded) {
+        const head = tracks.slice(0, maxCollapsed);
+        visibleTracks =
+          lockedTrack && !head.some((tr) => tr.trackKey === lockedTrack.trackKey)
+            ? [...tracks.slice(0, Math.max(1, maxCollapsed - 1)), lockedTrack]
+            : head;
+      }
+      const hiddenCount = Math.max(0, tracks.length - visibleTracks.length);
+      multiTrack = {
+        enabled: true,
+        totalCount: tracks.length,
+        focusedTrackKey: lockedTrack ? lockedTrack.trackKey : '',
+        isLocked: Boolean(lockedTrack),
+        expanded,
+        hasMoreToggle: tracks.length > maxCollapsed,
+        hiddenCount,
+        visibleTracks: visibleTracks.map((tr) => {
+          const trackDecs = pendingDecisions
+            .filter((d) => doesGoalCompanionDecisionBelongToTrack(d, tr))
+            .slice(0, 2)
+            .map((d) => {
+              const view = typeof getLocalizedDecisionDisplay === 'function' ? getLocalizedDecisionDisplay(d) : null;
+              const optsList = Array.isArray(view?.options) ? view.options : Array.isArray(d.options) ? d.options : [];
+              return {
+                id: d.id,
+                title: String(view?.title || d.title || d.id || '').trim(),
+                options: optsList.slice(0, 3).map((o) => ({
+                  id: o.id,
+                  label: String(o.label || o.id || '').trim(),
+                  style: String(o.style || '').trim(),
+                })),
+              };
+            });
+          return {
+            trackKey: tr.trackKey,
+            kind: tr.kind,
+            taskKey: tr.taskKey || '',
+            threadId: tr.threadId || tr.focusThreadId || '',
+            badge: tr.badge,
+            title: tr.title,
+            status: tr.status,
+            mood: tr.mood,
+            percent: tr.progress.percent,
+            isRunning: Boolean(tr.isRunning),
+            isWaitingThread: Boolean(tr.isWaitingThread),
+            counterText: tr.rowCounterText,
+            isSelected: Boolean(lockedTrack && tr.trackKey === lockedTrack.trackKey),
+            decisions: trackDecs,
+          };
+        }),
+      };
+    } else {
+      if (typeof goalCompanionSelectedTrackKey !== 'undefined' && goalCompanionSelectedTrackKey) {
+        goalCompanionSelectedTrackKey = null;
+      }
+      if (typeof goalCompanionTracksExpanded !== 'undefined' && goalCompanionTracksExpanded) {
+        goalCompanionTracksExpanded = false;
+      }
+    }
+
+    if (lockedTrack) {
+      const orphanDecisions = pendingDecisions.filter(
+        (d) => !tracks.some((tr) => doesGoalCompanionDecisionBelongToTrack(d, tr)),
+      );
+      const lockedThreadIdSet = new Set(
+        Array.isArray(lockedTrack.claimedThreadIds) && lockedTrack.claimedThreadIds.length > 0
+          ? lockedTrack.claimedThreadIds
+          : lockedTrack.threadId
+            ? [lockedTrack.threadId]
+            : [],
+      );
+      const externalAlertThreads = alertThreads.filter(
+        (th) => !lockedThreadIdSet.has(String(th?.threadId || '').trim()),
+      );
+      let alertLabel = '';
+      let alertTip = '';
+      const alertThreadId = String(externalAlertThreads[0]?.threadId || '').trim();
+      if (isDegraded && externalAlertThreads.length > 0) {
+        alertLabel =
+          typeof t.gcPillAlertBoth === 'function'
+            ? t.gcPillAlertBoth(externalAlertThreads.length)
+            : `Degraded, ${externalAlertThreads.length} stalled`;
+        alertTip = alertThreadId
+          ? t.gcFocusThreadTip || t.gcPillAlertTip || alertLabel
+          : t.gcPillAlertTip || alertLabel;
+      } else if (externalAlertThreads.length > 0) {
+        alertLabel =
+          typeof t.gcPillAlertStalled === 'function'
+            ? t.gcPillAlertStalled(externalAlertThreads.length)
+            : `${externalAlertThreads.length} stalled`;
+        alertTip = t.gcFocusThreadTip || t.gcPillAlertTip || alertLabel;
+      } else if (isDegraded) {
+        alertLabel = t.gcPillAlertDegraded || t.gcAlertDegradedTitle || 'Sync degraded';
+        alertTip = t.gcPillAlertTip || t.gcFocusCoordTip || alertLabel;
+      }
+      const combinedDecisionsCount =
+        (Number(lockedTrack.ownDecisionsCount) || 0) + orphanDecisions.length;
+      const lockedPills = buildGoalCompanionContextPills({
+        alertLabel,
+        alertTip,
+        alertThreadId,
+        decisionsCount: combinedDecisionsCount,
+        runningCount: Number(lockedTrack.runningCount) || 0,
+        mergeableThreads: lockedTrack.mergeableThreads || [],
+        branch: lockedTrack.branch || '',
+        taskKey: lockedTrack.kind === 'task' ? lockedTrack.taskKey : '',
+      });
+      return {
+        mood: lockedTrack.mood,
+        hasCoord,
+        trackKey: lockedTrack.trackKey,
+        headline: lockedTrack.headline,
+        subtext: lockedTrack.subtext,
+        focusKind: lockedTrack.focusKind,
+        focusTaskKey: lockedTrack.focusTaskKey || '',
+        focusThreadId: lockedTrack.focusThreadId || '',
+        focusTarget: lockedTrack.focusTarget || '',
+        focusTip: lockedTrack.focusTip || '',
+        progressTip: lockedTrack.progressTip || '',
+        coordinatorLive: coordLiveSig,
+        counts,
+        currentBranch,
+        isDegraded,
+        progress: lockedTrack.progress,
+        pills: lockedPills,
+        multiTrack,
+      };
+    }
 
     let mood = 'idle';
     if (!hasCoord) {
       mood = 'unbound';
-    } else if (stalledThreads.length > 0 || isDegraded) {
+    } else if (alertThreads.length > 0 || isDegraded) {
       mood = 'alert';
     } else if (pendingDecisions.length > 0 || waiting.length > 0) {
       mood = 'waiting';
@@ -26282,40 +29004,15 @@
       mood = 'ready';
     }
 
-    const resolveThreadLabel = (th) => {
-      if (!th) return '';
-      const disp =
-        typeof resolveThreadDisplayId === 'function'
-          ? resolveThreadDisplayId(th)
-          : String(th.localId || th.displayId || th.threadId || '').trim();
-      const title = String(th.title || '').trim();
-      if (disp && title) return `${disp} ${title}`;
-      return title || disp;
-    };
+    const resolveThreadLabel = (th) =>
+      typeof resolveGoalCompanionThreadLabel === 'function'
+        ? resolveGoalCompanionThreadLabel(th)
+        : String(th?.title || th?.localId || th?.threadId || '').trim();
 
-    const resolveWorkingActivity = (th) => {
-      if (!th) return '';
-      const stepTitle = String(th?.stepsProgress?.currentTitle || '').trim();
-      if (stepTitle) return stepTitle;
-      if (th.activeToolObj) {
-        if (typeof formatToolLabel === 'function') {
-          const formatted = formatToolLabel(th.activeToolObj.category, th.activeToolObj.target);
-          if (formatted) return formatted;
-        }
-        const rawTarget = String(th.activeToolObj.target || th.activeToolObj.category || '').trim();
-        if (rawTarget) {
-          return typeof normalizeActivityText === 'function'
-            ? normalizeActivityText(rawTarget)
-            : rawTarget;
-        }
-      }
-      if (th.activeTool) {
-        return typeof normalizeActivityText === 'function'
-          ? normalizeActivityText(th.activeTool)
-          : String(th.activeTool).trim();
-      }
-      return '';
-    };
+    const resolveWorkingActivity = (th) =>
+      typeof resolveGoalCompanionWorkingActivity === 'function'
+        ? resolveGoalCompanionWorkingActivity(th)
+        : '';
 
     let headline = '';
     let subtext = '';
@@ -26326,27 +29023,30 @@
       headline = t.gcUnboundTitle || 'No coordinator bound';
       subtext = t.gcUnboundSub || '';
     } else if (mood === 'alert') {
-      if (stalledThreads.length > 0 && isDegraded) {
+      const alertFocusThreads = stalledThreads.length > 0 ? stalledThreads : alertThreads;
+      if (alertThreads.length > 0 && isDegraded) {
         headline =
           typeof t.gcAlertBothTitle === 'function'
-            ? t.gcAlertBothTitle(stalledThreads.length)
-            : `Sync degraded, ${stalledThreads.length} stalled`;
-      } else if (stalledThreads.length > 0) {
+            ? t.gcAlertBothTitle(alertThreads.length)
+            : `Sync degraded, ${alertThreads.length} stalled`;
+      } else if (alertThreads.length > 0) {
         headline =
           typeof t.gcAlertStallTitle === 'function'
-            ? t.gcAlertStallTitle(stalledThreads.length)
-            : `${stalledThreads.length} stalled`;
+            ? t.gcAlertStallTitle(alertThreads.length)
+            : `${alertThreads.length} stalled`;
       } else {
         headline = t.gcAlertDegradedTitle || 'Sync degraded';
       }
-      if (stalledThreads.length > 0) {
-        focusThreadId = String(stalledThreads[0]?.threadId || '');
+      if (alertFocusThreads.length > 0) {
+        focusThreadId = String(alertFocusThreads[0]?.threadId || '');
         focusKind = focusThreadId ? 'thread' : 'coordinator';
-        const stalledLabel = resolveThreadLabel(stalledThreads[0]);
+        const alertLabel = resolveThreadLabel(alertFocusThreads[0]);
         subtext =
-          stalledLabel && typeof t.gcAlertSubStall === 'function'
-            ? t.gcAlertSubStall(stalledLabel)
-            : t.gcAlertSubDegraded || '';
+          alertLabel && typeof t.gcAlertSubStall === 'function'
+            ? t.gcAlertSubStall(alertLabel)
+            : String(alertFocusThreads[0]?.codex?.lastError || '').trim() ||
+              t.gcAlertSubDegraded ||
+              '';
       } else {
         focusKind = 'coordinator';
         subtext = t.gcAlertSubDegraded || '';
@@ -26478,103 +29178,46 @@
             ? t.gcFocusCoordTip || 'Jump to Coordinator conversation'
             : '';
 
+    const globalProgressTarget = resolveGoalCompanionProgressJumpTarget({
+      source: progress.source,
+      taskKey: progress.primaryTaskKey || '',
+      threadId: progress.primaryThreadId || focusThreadId,
+      focusKind,
+      focusTarget: '',
+    });
     const progressTip = !hasCoord
       ? ''
-      : progress.source === 'coordinator'
-        ? t.gcProgressCoordTip || t.gcFocusCoordTip || 'Jump to Coordinator step progress'
-        : progress.source === 'tasks'
-          ? t.gcProgressTaskTip || 'Open task dossier and todo checklist'
-          : progress.source === 'steps'
-            ? t.gcProgressThreadTip || t.gcFocusThreadTip || 'Locate thread step progress'
-            : progress.source === 'ready'
-              ? progress.primaryThreadId
-                ? t.gcFocusThreadTip || 'Locate and expand focused thread'
-                : progress.primaryTaskKey
-                  ? t.gcProgressTaskTip || 'Open task dossier and todo checklist'
-                  : t.gcFocusCoordTip || 'Jump to Coordinator conversation'
-              : progress.source === 'tracking'
-                ? focusKind === 'thread'
-                  ? t.gcFocusThreadTip || 'Locate and expand focused thread'
-                  : t.gcFocusCoordTip || 'Jump to Coordinator conversation'
-                : t.gcFocusCoordTip || 'Jump to Coordinator conversation';
+      : resolveGoalCompanionProgressTip(globalProgressTarget, progress.source, t);
 
-    const pillCandidates = [];
-    if (pendingDecisions.length > 0) {
-      pillCandidates.push({
-        kind: 'decisions',
-        action: 'jump-decisions',
-        label:
-          typeof t.gcPillDecisions === 'function'
-            ? t.gcPillDecisions(pendingDecisions.length)
-            : `${pendingDecisions.length} decisions`,
-        tip: t.gcPillDecisionsTip || '',
-        count: pendingDecisions.length,
-      });
-    }
-    if (working.length > 0) {
-      pillCandidates.push({
-        kind: 'running',
-        action: 'jump-threads',
-        label:
-          typeof t.gcPillRunning === 'function'
-            ? t.gcPillRunning(working.length)
-            : `${working.length} running`,
-        tip: t.gcPillRunningTip || '',
-        count: working.length,
-      });
-    }
-    if (mergeableThreads.length > 0) {
-      pillCandidates.push({
-        kind: 'mergeable',
-        action: 'jump-mergeable',
-        label:
-          typeof t.gcPillMergeable === 'function'
-            ? t.gcPillMergeable(mergeableThreads.length)
-            : `${mergeableThreads.length} mergeable`,
-        tip: t.gcPillMergeableTip || '',
-        count: mergeableThreads.length,
-        threadId: String(mergeableThreads[0]?.threadId || ''),
-      });
-    }
-    if (currentBranch) {
-      pillCandidates.push({
-        kind: 'branch',
-        action: '',
-        label: currentBranch,
-        tip:
-          typeof t.gcPillBranchTip === 'function'
-            ? t.gcPillBranchTip(currentBranch)
-            : currentBranch,
-        branch: currentBranch,
-      });
-    }
-    const pills = pillCandidates.slice(0, 3);
+    const pills =
+      typeof buildGoalCompanionContextPills === 'function'
+        ? buildGoalCompanionContextPills({
+            decisionsCount: pendingDecisions.length,
+            runningCount: working.length,
+            mergeableThreads,
+            branch: currentBranch,
+          })
+        : [];
 
     return {
       mood,
       hasCoord,
+      trackKey: '',
       headline,
       subtext,
       focusKind,
+      focusTaskKey: '',
       focusThreadId,
+      focusTarget: '',
       focusTip,
       progressTip,
       coordinatorLive: coordLiveSig,
-      counts: {
-        active: active.length,
-        working: working.length,
-        waiting: waiting.length,
-        idle: idle.length,
-        decisions: pendingDecisions.length,
-        stalled: stalledThreads.length,
-        mergeable: mergeableThreads.length,
-        archived: archivedCount,
-        doneTasks: doneTasksCount,
-      },
+      counts,
       currentBranch,
       isDegraded,
       progress,
       pills,
+      multiTrack,
     };
   }
 
@@ -26716,12 +29359,240 @@
     return `<svg class="gc-svg gc-svg-bot" data-skin="bot" data-mood="${esc(mood)}" viewBox="0 0 48 48" aria-hidden="true">${shell}${antenna}${face}</svg>`;
   }
 
-  function renderGoalCompanionSvg(skin = getGoalCompanionSkin(), mood = 'idle') {
+  function resolveCompanionFxState(mood) {
+    if (mood === 'alert' || mood === 'waiting') return 'warn';
+    if (mood === 'working' || mood === 'turbo') return 'running';
+    return 'idle';
+  }
+
+  function getWhaleChanOverlayMarkup(fxState) {
+    if (fxState === 'running') {
+      return (
+        '<svg class="gc-whale-vfx" viewBox="0 0 64 64" fill="none" aria-hidden="true">' +
+        '<path class="gc-geo-core gc-whale-sparkle" d="M11 16 L12.2 12.5 L13.4 16 L16.9 17.2 L13.4 18.4 L12.2 21.9 L11 18.4 L7.5 17.2 Z" fill="#38BDF8"/>' +
+        '<circle class="gc-geo-core gc-whale-sparkle" cx="52" cy="14" r="2.2" fill="#60A5FA" style="--gc-fx-delay:550ms"/>' +
+        '<circle class="gc-geo-core gc-whale-sparkle" cx="48" cy="22" r="1.4" fill="#A5F3FC" style="--gc-fx-delay:1050ms"/>' +
+        '</svg>'
+      );
+    }
+    if (fxState === 'idle') {
+      return (
+        '<svg class="gc-whale-vfx" viewBox="0 0 64 64" fill="none" aria-hidden="true">' +
+        '<g class="gc-geo-core gc-whale-sparkle">' +
+        '<circle cx="52" cy="14" r="3.6" fill="#E0F2FE" fill-opacity="0.65" stroke="#38BDF8" stroke-width="1.1"/>' +
+        '<path d="M50.6 12.6 A1.8 1.8 0 0 1 52.8 12.2" stroke="#FFFFFF" stroke-width="1.1" stroke-linecap="round"/>' +
+        '</g>' +
+        '<circle class="gc-geo-core gc-whale-sparkle" cx="12" cy="18" r="2" fill="#6EE7B7" fill-opacity="0.7" style="--gc-fx-delay:900ms"/>' +
+        '</svg>'
+      );
+    }
+    return '<span class="gc-geo-core gc-whale-alert-badge" aria-hidden="true">!</span>';
+  }
+
+  function renderGoalCompanionWhaleChanSvg(mood) {
+    const fxState = resolveCompanionFxState(mood);
+    const src = `/assets/whalechan/${fxState}.jpg`;
+    const overlayVfx = getWhaleChanOverlayMarkup(fxState);
+    return (
+      `<span class="gc-svg gc-svg-whale-chan" data-skin="whale-chan" data-mood="${esc(mood)}" data-whale-state="${fxState}" data-fx-state="${fxState}" aria-hidden="true">` +
+      `<span class="gc-whale-halo-box"><span class="gc-orb-ring gc-whale-halo"></span></span>` +
+      `<span class="gc-whale-inner"><img src="${src}" alt="Whale-chan ${fxState}" class="gc-geo-core gc-whale-img" draggable="false"></span>` +
+      `${overlayVfx}` +
+      `</span>`
+    );
+  }
+
+  function renderGoalCompanionAuroraSvg(mood) {
+    const fxState = resolveCompanionFxState(mood);
+    return (
+      `<span class="gc-svg gc-svg-aurora" data-skin="aurora" data-mood="${esc(mood)}" data-fx-state="${fxState}" aria-hidden="true">` +
+      `<span class="gc-orb-ring gc-fx-aurora-ring"></span>` +
+      `<span class="gc-geo-core gc-fx-aurora-blob"></span>` +
+      `<span class="gc-fx-aurora-core"></span>` +
+      `</span>`
+    );
+  }
+
+  function renderGoalCompanionWaveSvg(mood) {
+    const fxState = resolveCompanionFxState(mood);
+    const bars = [
+      [2.5, 9, 6, 0],
+      [6.7, 5.5, 13, 140],
+      [10.8, 3, 18, 280],
+      [14.9, 6.5, 11, 420],
+      [19.1, 9.5, 5, 560],
+    ];
+    return (
+      `<svg class="gc-svg gc-svg-wave" data-skin="wave" data-mood="${esc(mood)}" data-fx-state="${fxState}" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">` +
+      bars
+        .map(
+          ([x, y, h, d]) =>
+            `<rect class="gc-orb-ring gc-fx-wave-bar" x="${x}" y="${y}" width="2.4" height="${h}" rx="1.2" style="--gc-fx-delay:${d}ms"/>`,
+        )
+        .join('') +
+      `</svg>`
+    );
+  }
+
+  function renderGoalCompanionGyroSvg(mood) {
+    const fxState = resolveCompanionFxState(mood);
+    return (
+      `<svg class="gc-svg gc-svg-gyro" data-skin="gyro" data-mood="${esc(mood)}" data-fx-state="${fxState}" viewBox="0 0 24 24" fill="none" aria-hidden="true">` +
+      `<g class="gc-orb-ring gc-fx-gyro-a"><ellipse cx="12" cy="12" rx="9.5" ry="4.2" transform="rotate(28 12 12)" stroke="currentColor" stroke-width="1.6" stroke-opacity="0.72"/><circle cx="20.4" cy="16.4" r="1.7" fill="currentColor"/></g>` +
+      `<g class="gc-orb-ring gc-fx-gyro-b"><ellipse cx="12" cy="12" rx="9.5" ry="4.2" transform="rotate(-32 12 12)" stroke="currentColor" stroke-width="1.5" stroke-opacity="0.48"/><circle cx="4" cy="16.8" r="1.5" fill="currentColor" fill-opacity="0.75"/></g>` +
+      `<circle cx="12" cy="12" r="2.2" fill="currentColor"/>` +
+      `</svg>`
+    );
+  }
+
+  function renderGoalCompanionNeuralSvg(mood) {
+    const fxState = resolveCompanionFxState(mood);
+    return (
+      `<svg class="gc-svg gc-svg-neural" data-skin="neural" data-mood="${esc(mood)}" data-fx-state="${fxState}" viewBox="0 0 24 24" fill="none" aria-hidden="true">` +
+      `<path d="M5 7L12 12M19 6L12 12M5 17L12 12M19 18L12 12M5 7L5 17M19 6L19 18" stroke="currentColor" stroke-opacity="0.32" stroke-width="1.3"/>` +
+      `<circle class="gc-geo-core gc-fx-node" cx="5" cy="7" r="2.1" fill="currentColor" style="--gc-fx-delay:0ms"/>` +
+      `<circle class="gc-geo-core gc-fx-node" cx="19" cy="6" r="2.1" fill="currentColor" fill-opacity="0.78" style="--gc-fx-delay:300ms"/>` +
+      `<circle class="gc-geo-core gc-fx-node" cx="5" cy="17" r="2.1" fill="currentColor" fill-opacity="0.78" style="--gc-fx-delay:600ms"/>` +
+      `<circle class="gc-geo-core gc-fx-node" cx="19" cy="18" r="2.1" fill="currentColor" style="--gc-fx-delay:900ms"/>` +
+      `<circle class="gc-geo-core gc-fx-node" cx="12" cy="12" r="2.8" fill="currentColor" style="--gc-fx-delay:150ms"/>` +
+      `</svg>`
+    );
+  }
+
+  function renderGoalCompanionMatrixSvg(mood) {
+    const fxState = resolveCompanionFxState(mood);
+    const dots = [
+      [5, 5, 0], [12, 5, 180], [19, 5, 360],
+      [5, 12, 180], [12, 12, 360], [19, 12, 540],
+      [5, 19, 360], [12, 19, 540], [19, 19, 720],
+    ];
+    return (
+      `<svg class="gc-svg gc-svg-matrix" data-skin="matrix" data-mood="${esc(mood)}" data-fx-state="${fxState}" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">` +
+      dots
+        .map(
+          ([x, y, d]) =>
+            `<rect class="gc-geo-core gc-fx-matrix-dot" x="${x - 2}" y="${y - 2}" width="4" height="4" rx="1.1" style="--gc-fx-delay:${d}ms"/>`,
+        )
+        .join('') +
+      `</svg>`
+    );
+  }
+
+  function renderGoalCompanionRadarSvg(mood) {
+    const fxState = resolveCompanionFxState(mood);
+    return (
+      `<svg class="gc-svg gc-svg-radar" data-skin="radar" data-mood="${esc(mood)}" data-fx-state="${fxState}" viewBox="0 0 24 24" fill="none" aria-hidden="true">` +
+      `<circle cx="12" cy="12" r="9.5" stroke="currentColor" stroke-opacity="0.22" stroke-width="1.2"/>` +
+      `<circle cx="12" cy="12" r="5.5" stroke="currentColor" stroke-opacity="0.22" stroke-width="1.1"/>` +
+      `<g class="gc-orb-ring gc-fx-radar-sweep"><path d="M12 12L12 2.5A9.5 9.5 0 0 1 20.8 8.3Z" fill="currentColor" fill-opacity="0.34"/><line x1="12" y1="12" x2="12" y2="2.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></g>` +
+      `<circle class="gc-geo-core gc-fx-node" cx="16.5" cy="8.5" r="1.5" fill="currentColor"/>` +
+      `<circle cx="12" cy="12" r="1.8" fill="currentColor"/>` +
+      `</svg>`
+    );
+  }
+
+  function renderGoalCompanionDnaSvg(mood) {
+    const fxState = resolveCompanionFxState(mood);
+    const cols = [4.5, 9.5, 14.5, 19.5];
+    return (
+      `<svg class="gc-svg gc-svg-dna" data-skin="dna" data-mood="${esc(mood)}" data-fx-state="${fxState}" viewBox="0 0 24 24" aria-hidden="true">` +
+      cols
+        .map(
+          (x, i) =>
+            `<circle class="gc-geo-core gc-fx-dna-dot" cx="${x}" cy="12" r="2.1" fill="currentColor" style="--gc-fx-delay:${i * 180}ms"/>` +
+            `<circle class="gc-geo-core gc-fx-dna-dot" cx="${x}" cy="12" r="1.7" fill="currentColor" fill-opacity="0.55" style="--gc-fx-delay:${i * 180 + 675}ms"/>`,
+        )
+        .join('') +
+      `</svg>`
+    );
+  }
+
+  function renderGoalCompanionSparkSvg(mood) {
+    const fxState = resolveCompanionFxState(mood);
+    if (fxState === 'idle') {
+      return (
+        `<svg class="gc-svg gc-svg-spark" data-skin="spark" data-mood="${esc(mood)}" data-fx-state="idle" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">` +
+        `<path class="gc-geo-core gc-fx-node" d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2Z"/>` +
+        `</svg>`
+      );
+    }
+    return (
+      `<svg class="gc-svg gc-svg-spark" data-skin="spark" data-mood="${esc(mood)}" data-fx-state="${fxState}" viewBox="0 0 24 24" fill="none" aria-hidden="true">` +
+      `<circle class="gc-geo-core gc-fx-spark" cx="7" cy="14" r="1.8" fill="currentColor" style="--gc-fx-delay:0ms"/>` +
+      `<circle class="gc-geo-core gc-fx-spark" cx="12.5" cy="16" r="2.1" fill="currentColor" fill-opacity="0.78" style="--gc-fx-delay:420ms"/>` +
+      `<circle class="gc-geo-core gc-fx-spark" cx="17.5" cy="13" r="1.6" fill="currentColor" style="--gc-fx-delay:820ms"/>` +
+      `<circle class="gc-geo-core gc-fx-spark" cx="10" cy="11" r="1.3" fill="currentColor" fill-opacity="0.68" style="--gc-fx-delay:1180ms"/>` +
+      `<path d="M5 20h14" stroke="currentColor" stroke-opacity="0.35" stroke-width="2" stroke-linecap="round"/>` +
+      `</svg>`
+    );
+  }
+
+  function renderGoalCompanionRingSvg(mood, progressPct = null) {
+    const fxState = resolveCompanionFxState(mood);
+    const pct = Number.isFinite(Number(progressPct))
+      ? Math.max(0, Math.min(100, Math.round(Number(progressPct))))
+      : fxState === 'idle'
+        ? 100
+        : fxState === 'warn'
+          ? 76
+          : 85;
+    const r = 8.8;
+    const circ = 2 * Math.PI * r;
+    const offset = circ * (1 - pct / 100);
+    return (
+      `<span class="gc-svg gc-svg-ring" data-skin="ring" data-mood="${esc(mood)}" data-fx-state="${fxState}" aria-hidden="true">` +
+      `<svg class="gc-fx-ring-svg" width="34" height="34" viewBox="0 0 24 24" fill="none">` +
+      `<circle cx="12" cy="12" r="${r}" stroke="currentColor" stroke-opacity="0.18" stroke-width="2.4"/>` +
+      `<circle class="gc-fx-ring-arc" cx="12" cy="12" r="${r}" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="${circ.toFixed(1)}" stroke-dashoffset="${offset.toFixed(1)}"/>` +
+      `</svg>` +
+      `<span class="gc-fx-ring-pct">${pct}</span>` +
+      `</span>`
+    );
+  }
+
+  function renderGoalCompanionCyberpetSvg(mood) {
+    const fxState = resolveCompanionFxState(mood);
+    if (fxState === 'idle') {
+      return (
+        `<svg class="gc-svg gc-svg-cyberpet" data-skin="cyberpet" data-mood="${esc(mood)}" data-fx-state="idle" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">` +
+        `<path d="M5 11V6.5L8.5 9h7L19 6.5V11a7 7 0 0 1-14 0Z" fill="currentColor" fill-opacity="0.12"/>` +
+        `<path d="M8.5 12.2c.6.6 1.4.6 2 0M13.5 12.2c.6.6 1.4.6 2 0"/>` +
+        `<text class="gc-geo-core gc-fx-zzz" x="17.5" y="7" font-size="6" font-weight="700" fill="currentColor" stroke="none">z</text>` +
+        `</svg>`
+      );
+    }
+    const bottom = fxState === 'warn'
+      ? '<text x="19" y="8" font-size="7" font-weight="800" fill="currentColor" stroke="none">!</text>'
+      : '<rect class="gc-geo-core gc-fx-paw" x="7" y="18.2" width="3.5" height="2" rx="1" fill="currentColor" stroke="none"/>' +
+        '<rect class="gc-geo-core gc-fx-paw" x="13.5" y="18.2" width="3.5" height="2" rx="1" fill="currentColor" fill-opacity="0.65" stroke="none" style="--gc-fx-delay:220ms"/>';
+    return (
+      `<svg class="gc-svg gc-svg-cyberpet" data-skin="cyberpet" data-mood="${esc(mood)}" data-fx-state="${fxState}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">` +
+      `<path d="M5 10.5V6L8.5 8.5h7L19 6v4.5a6.8 6.8 0 0 1-14 0Z" fill="currentColor" fill-opacity="0.14"/>` +
+      `<g class="gc-px-eyes"><circle cx="9.6" cy="11.6" r="1.15" fill="currentColor" stroke="none"/><circle cx="14.4" cy="11.6" r="1.15" fill="currentColor" stroke="none"/></g>` +
+      bottom +
+      `</svg>`
+    );
+  }
+
+  function renderGoalCompanionSvg(skin = getGoalCompanionSkin(), mood = 'idle', progressPct = null) {
+    const fallback =
+      typeof GOAL_COMPANION_DEFAULT_SKIN !== 'undefined' ? GOAL_COMPANION_DEFAULT_SKIN : 'whale-chan';
     const list =
       typeof GOAL_COMPANION_SKINS !== 'undefined' && Array.isArray(GOAL_COMPANION_SKINS)
         ? GOAL_COMPANION_SKINS
-        : ['orb', 'pixel', 'geo', 'fluid', 'pulse', 'bot'];
-    const normalizedSkin = list.includes(skin) ? skin : 'orb';
+        : ['whale-chan', 'aurora', 'wave', 'gyro', 'neural', 'matrix', 'radar', 'dna', 'spark', 'ring', 'cyberpet', 'orb', 'pixel', 'geo', 'fluid', 'pulse', 'bot'];
+    const normalizedSkin = list.includes(skin) ? skin : fallback;
+    if (normalizedSkin === 'whale-chan') return renderGoalCompanionWhaleChanSvg(mood);
+    if (normalizedSkin === 'aurora') return renderGoalCompanionAuroraSvg(mood);
+    if (normalizedSkin === 'wave') return renderGoalCompanionWaveSvg(mood);
+    if (normalizedSkin === 'gyro') return renderGoalCompanionGyroSvg(mood);
+    if (normalizedSkin === 'neural') return renderGoalCompanionNeuralSvg(mood);
+    if (normalizedSkin === 'matrix') return renderGoalCompanionMatrixSvg(mood);
+    if (normalizedSkin === 'radar') return renderGoalCompanionRadarSvg(mood);
+    if (normalizedSkin === 'dna') return renderGoalCompanionDnaSvg(mood);
+    if (normalizedSkin === 'spark') return renderGoalCompanionSparkSvg(mood);
+    if (normalizedSkin === 'ring') return renderGoalCompanionRingSvg(mood, progressPct);
+    if (normalizedSkin === 'cyberpet') return renderGoalCompanionCyberpetSvg(mood);
     if (normalizedSkin === 'pixel') return renderGoalCompanionPixelSvg(mood);
     if (normalizedSkin === 'geo') return renderGoalCompanionGeoSvg(mood);
     if (normalizedSkin === 'fluid') return renderGoalCompanionFluidSvg(mood);
@@ -26752,11 +29623,271 @@
       .map((pill) => {
         if (pill.action) {
           const tidAttr = pill.threadId ? ` data-thread-id="${esc(pill.threadId)}"` : '';
-          return `<button type="button" class="gc-pill is-${esc(pill.kind)}" data-companion-action="${esc(pill.action)}"${tidAttr} title="${esc(pill.tip)}" aria-label="${esc(pill.tip)}">${esc(pill.label)}</button>`;
+          const tkAttr = pill.taskKey ? ` data-task-key="${esc(pill.taskKey)}"` : '';
+          return `<button type="button" class="gc-pill is-${esc(pill.kind)}" data-companion-action="${esc(pill.action)}"${tidAttr}${tkAttr} title="${esc(pill.tip)}" aria-label="${esc(pill.tip)}">${esc(pill.label)}</button>`;
         }
         return `<span class="gc-pill is-${esc(pill.kind)}" data-pill-kind="${esc(pill.kind)}" title="${esc(pill.tip)}">${ICONS.branch || ''}<span class="gc-pill-txt">${esc(pill.label)}</span></span>`;
       })
       .join('');
+  }
+
+  function renderGoalCompanionTrackRowHtml(tr, t = typeof L === 'function' ? L() : {}) {
+    const isSel = Boolean(tr.isSelected);
+    const pct = Math.max(0, Math.min(100, Math.round(Number(tr.percent) || 0)));
+    const tipLabel = tr.title && tr.title !== tr.badge ? `${tr.badge} ${tr.title}` : tr.badge;
+    const lockTip =
+      typeof t.gcTrackSelectTip === 'function'
+        ? t.gcTrackSelectTip(tipLabel, isSel)
+        : tipLabel;
+    const acts = [];
+    if (tr.kind === 'task' && tr.taskKey) {
+      acts.push(
+        `<button type="button" class="gc-track-act-btn" data-companion-action="track-open-dossier" data-task-key="${esc(tr.taskKey)}" title="${esc(t.gcTrackDossierBtn || 'Dossier')}">${esc(t.gcTrackDossierBtn || 'Dossier')}</button>`,
+      );
+    }
+    if (tr.threadId) {
+      acts.push(
+        `<button type="button" class="gc-track-act-btn" data-companion-action="track-preview" data-thread-id="${esc(tr.threadId)}" title="${esc(t.actPreview || 'Preview')}">${esc(t.actPreview || 'Preview')}</button>`,
+      );
+      acts.push(
+        `<button type="button" class="gc-track-act-btn" data-companion-action="track-brief" data-thread-id="${esc(tr.threadId)}" title="${esc(t.threadBriefTip || 'Brief')}">${esc(t.threadBriefBtn || 'Brief')}</button>`,
+      );
+      if (tr.isWaitingThread) {
+        acts.push(
+          `<button type="button" class="gc-track-act-btn is-mark-read" data-companion-action="track-mark-read" data-thread-id="${esc(tr.threadId)}" title="${esc(t.actMarkReadTip || 'Mark read')}">${typeof ICONS !== 'undefined' && ICONS.check ? ICONS.check : '✓'}</button>`,
+        );
+      }
+    }
+    const inlineActsHtml = acts.length ? `<div class="gc-track-inline-acts">${acts.join('')}</div>` : '';
+    const decs = Array.isArray(tr.decisions) ? tr.decisions : [];
+    const decBarHtml = decs.length
+      ? decs
+          .map((dec) => {
+            const isBusy = typeof pendingDecisionIds !== 'undefined' && pendingDecisionIds.has(dec.id);
+            const optBtns = (dec.options || [])
+              .map((opt) => {
+                const styleCls =
+                  opt.style === 'primary' ? 'dec-primary' : opt.style === 'danger' ? 'dec-danger' : 'dec-secondary';
+                return `<button type="button" class="dec-btn ${styleCls}" data-companion-action="track-dec-opt" data-dec-id="${esc(dec.id)}" data-opt-id="${esc(opt.id)}"${isBusy ? ' disabled' : ''}>${esc(opt.label)}</button>`;
+              })
+              .join('');
+            return (
+              `<div class="gc-track-dec-bar" data-dec-id="${esc(dec.id)}">` +
+              `<div class="gc-track-dec-title">${esc(dec.title)}</div>` +
+              `<div class="gc-track-dec-opts">${optBtns}<button type="button" class="gc-track-act-btn" data-companion-action="jump-decisions">${esc(t.gcTrackCustomBtn || 'Custom')}</button></div>` +
+              `</div>`
+            );
+          })
+          .join('')
+      : '';
+    return (
+      `<div class="gc-track-item${isSel ? ' is-selected' : ''}${decs.length ? ' has-inline-dec' : ''}" role="listitem" data-track-key="${esc(tr.trackKey)}">` +
+      `<div class="gc-track-item-head">` +
+      `<button type="button" class="gc-track-row${isSel ? ' is-selected' : ''}" data-companion-action="select-track" data-track-key="${esc(tr.trackKey)}" data-track-kind="${esc(tr.kind)}" data-track-status="${esc(tr.status)}" aria-pressed="${isSel ? 'true' : 'false'}" title="${esc(lockTip)}" aria-label="${esc(lockTip)}">` +
+      `<span class="gc-track-dot${tr.isRunning ? ' is-running' : ''}" aria-hidden="true"></span>` +
+      `<span class="gc-track-badge mono">${esc(tr.badge)}</span>` +
+      `<span class="gc-track-title">${esc(tr.title)}</span>` +
+      `<span class="gc-track-bar" aria-hidden="true"><span class="gc-track-bar-fill" style="width:${pct}%"></span></span>` +
+      `<span class="gc-track-stat tabular">${esc(tr.counterText || '')}</span>` +
+      `</button>` +
+      inlineActsHtml +
+      `</div>` +
+      decBarHtml +
+      `</div>`
+    );
+  }
+
+  function renderGoalCompanionTracksMoreHtml(multiTrack, t = typeof L === 'function' ? L() : {}) {
+    if (!multiTrack || !multiTrack.hasMoreToggle) return '';
+    const chevHtml =
+      typeof ICONS !== 'undefined' && ICONS.chevronRight ? ICONS.chevronRight : '';
+    const hiddenN = Math.max(0, Number(multiTrack.hiddenCount) || 0);
+    const btnText = multiTrack.expanded
+      ? t.gcTracksCollapseBtn || 'Collapse'
+      : typeof t.gcTracksMoreBtn === 'function'
+        ? t.gcTracksMoreBtn(hiddenN)
+        : `+${hiddenN} more`;
+    const btnTip = multiTrack.expanded
+      ? t.gcTracksCollapseTip || btnText
+      : typeof t.gcTracksMoreTip === 'function'
+        ? t.gcTracksMoreTip(hiddenN)
+        : btnText;
+    return (
+      `<button type="button" class="gc-tracks-more${multiTrack.expanded ? ' is-expanded' : ''}" data-companion-action="toggle-tracks-expand" aria-expanded="${multiTrack.expanded ? 'true' : 'false'}" title="${esc(btnTip)}" aria-label="${esc(btnTip)}">` +
+      `<span class="gc-tracks-more-chev" aria-hidden="true">${chevHtml}</span>` +
+      `<span class="gc-tracks-more-txt">${esc(btnText)}</span>` +
+      `</button>`
+    );
+  }
+
+  function renderGoalCompanionTracksInnerHtml(multiTrack, t = typeof L === 'function' ? L() : {}) {
+    if (!multiTrack || !multiTrack.enabled || !Array.isArray(multiTrack.visibleTracks)) return '';
+    const rowsHtml = multiTrack.visibleTracks
+      .map((tr) => renderGoalCompanionTrackRowHtml(tr, t))
+      .join('');
+    const moreHtml = renderGoalCompanionTracksMoreHtml(multiTrack, t);
+    return `<div class="gc-tracks-list" role="list">${rowsHtml}</div>${moreHtml}`;
+  }
+
+  function renderGoalCompanionTracksHtml(multiTrack, t = typeof L === 'function' ? L() : {}) {
+    if (!multiTrack || !multiTrack.enabled || !Array.isArray(multiTrack.visibleTracks) || multiTrack.visibleTracks.length < 2) {
+      return '';
+    }
+    const regionLabel = t.gcTracksRegionAria || 'Parallel task and thread progress tracks';
+    return `<div class="gc-tracks" role="region" aria-label="${esc(regionLabel)}">${renderGoalCompanionTracksInnerHtml(multiTrack, t)}</div>`;
+  }
+
+  function syncGoalCompanionTrackRowNode(rowEl, tr, t = typeof L === 'function' ? L() : {}) {
+    if (!rowEl || !tr) return false;
+    const dotEl = rowEl.querySelector?.('.gc-track-dot');
+    const badgeEl = rowEl.querySelector?.('.gc-track-badge');
+    const titleEl = rowEl.querySelector?.('.gc-track-title');
+    const fillEl = rowEl.querySelector?.('.gc-track-bar-fill');
+    const statEl = rowEl.querySelector?.('.gc-track-stat');
+    if (!dotEl || !badgeEl || !titleEl || !fillEl || !statEl) return false;
+
+    const isSel = Boolean(tr.isSelected);
+    const pct = Math.max(0, Math.min(100, Math.round(Number(tr.percent) || 0)));
+    const tipLabel = tr.title && tr.title !== tr.badge ? `${tr.badge} ${tr.title}` : tr.badge;
+    const lockTip =
+      typeof t.gcTrackSelectTip === 'function'
+        ? t.gcTrackSelectTip(tipLabel, isSel)
+        : tipLabel;
+
+    rowEl.classList?.toggle?.('is-selected', isSel);
+    rowEl.setAttribute?.('data-companion-action', 'select-track');
+    rowEl.setAttribute?.('data-track-key', tr.trackKey);
+    rowEl.setAttribute?.('data-track-kind', tr.kind);
+    rowEl.setAttribute?.('data-track-status', tr.status);
+    rowEl.setAttribute?.('aria-pressed', isSel ? 'true' : 'false');
+    syncGoalCompanionOptionalAttr(rowEl, 'title', lockTip);
+    syncGoalCompanionOptionalAttr(rowEl, 'aria-label', lockTip);
+
+    dotEl.classList?.toggle?.('is-running', Boolean(tr.isRunning));
+    if (badgeEl.textContent !== tr.badge) badgeEl.textContent = tr.badge;
+    if (titleEl.textContent !== tr.title) titleEl.textContent = tr.title;
+    const nextWidth = `${pct}%`;
+    if (fillEl.style && fillEl.style.width !== nextWidth) fillEl.style.width = nextWidth;
+    const nextStat = String(tr.counterText || '');
+    if (statEl.textContent !== nextStat) statEl.textContent = nextStat;
+    return true;
+  }
+
+  function syncGoalCompanionTracksSlot(el, state, localeVal) {
+    if (!el) return false;
+    const multiTrack = state?.multiTrack && state.multiTrack.enabled ? state.multiTrack : null;
+    const tracksKey = multiTrack ? JSON.stringify([localeVal, multiTrack]) : '';
+    const tracksHeightKey = multiTrack
+      ? JSON.stringify([
+          multiTrack.visibleTracks.length,
+          Boolean(multiTrack.hasMoreToggle),
+          Boolean(multiTrack.expanded),
+        ])
+      : '';
+    if (el._gcTracksKey === tracksKey) return false;
+
+    const existingTracksEl = el.querySelector?.('.gc-tracks');
+    if (!multiTrack) {
+      el._gcTracksKey = '';
+      el._gcTracksHeightKey = '';
+      if (existingTracksEl) {
+        existingTracksEl.remove?.();
+        return true;
+      }
+      return false;
+    }
+
+    const t = typeof L === 'function' ? L() : {};
+    const heightChanged = Boolean(
+      !existingTracksEl || el._gcTracksHeightKey !== tracksHeightKey,
+    );
+    const regionLabel = t.gcTracksRegionAria || 'Parallel task and thread progress tracks';
+
+    if (!existingTracksEl) {
+      if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+        const nextTracksEl = document.createElement('div');
+        nextTracksEl.className = 'gc-tracks';
+        nextTracksEl.setAttribute?.('role', 'region');
+        nextTracksEl.setAttribute?.('aria-label', regionLabel);
+        nextTracksEl.innerHTML = renderGoalCompanionTracksInnerHtml(multiTrack, t);
+        el.appendChild?.(nextTracksEl);
+      }
+      el._gcTracksKey = tracksKey;
+      el._gcTracksHeightKey = tracksHeightKey;
+      return true;
+    }
+
+    existingTracksEl.setAttribute?.('aria-label', regionLabel);
+    const canPatchInPlace = false;
+
+    if (canPatchInPlace) {
+      const moreBtn = existingTracksEl.querySelector?.('.gc-tracks-more');
+      if (!multiTrack.hasMoreToggle) {
+        if (moreBtn) moreBtn.remove?.();
+      } else if (moreBtn) {
+        const hiddenN = Math.max(0, Number(multiTrack.hiddenCount) || 0);
+        const btnText = multiTrack.expanded
+          ? t.gcTracksCollapseBtn || 'Collapse'
+          : typeof t.gcTracksMoreBtn === 'function'
+            ? t.gcTracksMoreBtn(hiddenN)
+            : `+${hiddenN} more`;
+        const btnTip = multiTrack.expanded
+          ? t.gcTracksCollapseTip || btnText
+          : typeof t.gcTracksMoreTip === 'function'
+            ? t.gcTracksMoreTip(hiddenN)
+            : btnText;
+        moreBtn.classList?.toggle?.('is-expanded', Boolean(multiTrack.expanded));
+        moreBtn.setAttribute?.('aria-expanded', multiTrack.expanded ? 'true' : 'false');
+        syncGoalCompanionOptionalAttr(moreBtn, 'title', btnTip);
+        syncGoalCompanionOptionalAttr(moreBtn, 'aria-label', btnTip);
+        const txtEl = moreBtn.querySelector?.('.gc-tracks-more-txt');
+        if (txtEl && txtEl.textContent !== btnText) txtEl.textContent = btnText;
+      } else if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+        const tmpWrap = document.createElement('div');
+        tmpWrap.innerHTML = renderGoalCompanionTracksMoreHtml(multiTrack, t);
+        const newMore = tmpWrap.querySelector?.('.gc-tracks-more');
+        if (newMore) existingTracksEl.appendChild?.(newMore);
+      } else {
+        existingTracksEl.innerHTML = renderGoalCompanionTracksInnerHtml(multiTrack, t);
+      }
+    } else {
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+      const hadFocusInside = Boolean(
+        activeEl &&
+          typeof existingTracksEl.contains === 'function' &&
+          existingTracksEl.contains(activeEl),
+      );
+      const focusedAction = hadFocusInside
+        ? String(
+            activeEl?.dataset?.companionAction ||
+              activeEl?.getAttribute?.('data-companion-action') ||
+              '',
+          ).trim()
+        : '';
+      const focusedTrackKey = hadFocusInside
+        ? String(
+            activeEl?.dataset?.trackKey || activeEl?.getAttribute?.('data-track-key') || '',
+          ).trim()
+        : '';
+
+      existingTracksEl.innerHTML = renderGoalCompanionTracksInnerHtml(multiTrack, t);
+
+      if (hadFocusInside) {
+        let restoreTarget = null;
+        if (focusedAction === 'select-track' && focusedTrackKey) {
+          restoreTarget = [...(existingTracksEl.querySelectorAll?.('.gc-track-row') || [])].find(
+            (n) => (n.dataset?.trackKey || n.getAttribute?.('data-track-key')) === focusedTrackKey,
+          );
+        } else if (focusedAction === 'toggle-tracks-expand') {
+          restoreTarget = existingTracksEl.querySelector?.('.gc-tracks-more');
+        }
+        restoreTarget?.focus?.();
+      }
+    }
+
+    el._gcTracksKey = tracksKey;
+    el._gcTracksHeightKey = tracksHeightKey;
+    return heightChanged;
   }
 
   function renderGoalCompanionHtml(state, opts = {}) {
@@ -26833,10 +29964,16 @@
         ? renderGoalCompanionPillsInnerHtml(state.pills)
         : '';
     const pillsHtml = pillsInnerHtml ? `<div class="gc-pills">${pillsInnerHtml}</div>` : '';
+    const tracksHtml =
+      typeof renderGoalCompanionTracksHtml === 'function'
+        ? renderGoalCompanionTracksHtml(state.multiTrack, t)
+        : '';
 
     const focusDisabledAttr = state.hasCoord ? '' : ' disabled';
     const focusTitleAttr = state.focusTip ? ` title="${esc(state.focusTip)}" aria-label="${esc(state.focusTip)}"` : '';
+    const focusTaskAttr = state.focusTaskKey ? ` data-task-key="${esc(state.focusTaskKey)}"` : '';
     const focusTidAttr = state.focusThreadId ? ` data-thread-id="${esc(state.focusThreadId)}"` : '';
+    const focusTargetAttr = state.focusTarget ? ` data-focus-target="${esc(state.focusTarget)}"` : '';
     const progTaskAttr = state.progress.primaryTaskKey
       ? ` data-task-key="${esc(state.progress.primaryTaskKey)}"`
       : '';
@@ -26847,10 +29984,10 @@
 
     return `
       <div class="gc-top">
-        <button type="button" class="gc-avatar-btn" data-companion-action="poke" data-skin="${esc(skin)}" data-mood="${esc(state.mood)}" title="${esc(pokeTip)}" aria-label="${esc(pokeAria)}">
-          ${renderGoalCompanionSvg(skin, state.mood)}
+        <button type="button" class="gc-avatar-btn" data-companion-action="cycle-skin" data-skin="${esc(skin)}" data-mood="${esc(state.mood)}" title="${esc(skinTip)}" aria-label="${esc(pokeAria)}">
+          ${renderGoalCompanionSvg(skin, state.mood, state.progress?.percent)}
         </button>
-        <button type="button" class="gc-copy gc-focus-btn" data-companion-action="jump-focus" data-focus-kind="${esc(state.focusKind || 'none')}"${focusTidAttr}${focusTitleAttr}${focusDisabledAttr}>
+        <button type="button" class="gc-copy gc-focus-btn" data-companion-action="jump-focus" data-focus-kind="${esc(state.focusKind || 'none')}"${focusTaskAttr}${focusTidAttr}${focusTargetAttr}${focusTitleAttr}${focusDisabledAttr}>
           <span class="gc-headline">${esc(state.headline)}</span>
           <span class="gc-sub${pokeActive ? ' is-poked' : ''}">${esc(subDisplay)}</span>
         </button>
@@ -26866,6 +30003,7 @@
         <span class="gc-prog-label">${progLabelPrefix}<span>${esc(state.progress.label)}</span></span>
       </button>
       ${pillsHtml}
+      ${tracksHtml}
     `;
   }
 
@@ -26911,12 +30049,65 @@
     return m ? m[1] : '';
   }
 
-  function patchGoalCompanionAvatarMoodContent(svgRoot, skin, prevMood, nextMood) {
+  function patchGoalCompanionAvatarMoodContent(svgRoot, skin, prevMood, nextMood, progressPct = null) {
     if (!svgRoot) return;
+    const prevFx = resolveCompanionFxState(prevMood);
+    const nextFx = resolveCompanionFxState(nextMood);
     if (svgRoot.dataset) {
       svgRoot.dataset.mood = nextMood;
+      if (svgRoot.dataset.fxState !== undefined) svgRoot.dataset.fxState = nextFx;
     } else {
       svgRoot.setAttribute?.('data-mood', nextMood);
+    }
+    if (skin === 'whale-chan') {
+      if (svgRoot.dataset) {
+        svgRoot.dataset.whaleState = nextFx;
+        svgRoot.dataset.fxState = nextFx;
+      } else {
+        svgRoot.setAttribute?.('data-whale-state', nextFx);
+        svgRoot.setAttribute?.('data-fx-state', nextFx);
+      }
+      if (prevFx !== nextFx) {
+        const imgEl = svgRoot.querySelector?.('.gc-whale-img');
+        if (imgEl) {
+          imgEl.src = `/assets/whalechan/${nextFx}.jpg`;
+          imgEl.alt = `Whale-chan ${nextFx}`;
+        }
+        for (const oldVfx of [...(svgRoot.querySelectorAll?.('.gc-whale-vfx, .gc-whale-alert-badge') || [])]) {
+          oldVfx.remove?.();
+        }
+        if (typeof svgRoot.insertAdjacentHTML === 'function') {
+          svgRoot.insertAdjacentHTML('beforeend', getWhaleChanOverlayMarkup(nextFx));
+        }
+      }
+      return;
+    }
+    if (skin === 'ring') {
+      const pct = Number.isFinite(Number(progressPct))
+        ? Math.max(0, Math.min(100, Math.round(Number(progressPct))))
+        : nextFx === 'idle'
+          ? 100
+          : nextFx === 'warn'
+            ? 76
+            : 85;
+      const circ = 2 * Math.PI * 8.8;
+      const arcEl = svgRoot.querySelector?.('.gc-fx-ring-arc');
+      if (arcEl) arcEl.setAttribute?.('stroke-dashoffset', (circ * (1 - pct / 100)).toFixed(1));
+      const pctSpan = svgRoot.querySelector?.('.gc-fx-ring-pct');
+      if (pctSpan) pctSpan.textContent = String(pct);
+      return;
+    }
+    if (skin === 'spark' && prevFx !== nextFx) {
+      svgRoot.innerHTML = extractGoalCompanionSvgInner(renderGoalCompanionSparkSvg(nextMood));
+      return;
+    }
+    if (skin === 'cyberpet' && prevFx !== nextFx) {
+      svgRoot.innerHTML = extractGoalCompanionSvgInner(renderGoalCompanionCyberpetSvg(nextMood));
+      return;
+    }
+    if (['aurora', 'wave', 'gyro', 'neural', 'matrix', 'radar', 'dna'].includes(skin)) {
+      svgRoot.setAttribute?.('data-fx-state', nextFx);
+      return;
     }
     if (skin === 'orb') {
       const symEl = svgRoot.querySelector?.('.gc-orb-symbol');
@@ -27046,6 +30237,7 @@
     if (!segSync) return null;
     const { segEls, countChanged: segDomCountChanged } = segSync;
     const segsChanged = Boolean(segDomCountChanged || opts.segCountChanged);
+    const skipBoost = Boolean(segsChanged || opts.trackSwitched);
 
     const t = typeof L === 'function' ? L() : {};
     const skin = opts.skin || getGoalCompanionSkin();
@@ -27094,10 +30286,10 @@
       for (const oldBurst of [...(avatarBtn.querySelectorAll?.('.gc-poke-burst') || [])]) {
         oldBurst.remove?.();
       }
-      avatarBtn.innerHTML = renderGoalCompanionSvg(skin, state.mood);
+      avatarBtn.innerHTML = renderGoalCompanionSvg(skin, state.mood, state.progress?.percent);
       svgRoot = avatarBtn.querySelector?.('.gc-svg');
-    } else if (prevMood !== state.mood) {
-      patchGoalCompanionAvatarMoodContent(svgRoot, skin, prevMood, state.mood);
+    } else if (prevMood !== state.mood || skin === 'ring') {
+      patchGoalCompanionAvatarMoodContent(svgRoot, skin, prevMood, state.mood, state.progress?.percent);
     }
 
     if (avatarBtn.dataset) {
@@ -27107,11 +30299,13 @@
       avatarBtn.setAttribute?.('data-skin', skin);
       avatarBtn.setAttribute?.('data-mood', state.mood);
     }
-    syncGoalCompanionOptionalAttr(avatarBtn, 'title', pokeTip);
+    syncGoalCompanionOptionalAttr(avatarBtn, 'title', skinTip);
     syncGoalCompanionOptionalAttr(avatarBtn, 'aria-label', pokeAria);
 
     focusBtn.setAttribute?.('data-focus-kind', state.focusKind || 'none');
+    syncGoalCompanionOptionalAttr(focusBtn, 'data-task-key', state.focusTaskKey || '');
     syncGoalCompanionOptionalAttr(focusBtn, 'data-thread-id', state.focusThreadId || '');
+    syncGoalCompanionOptionalAttr(focusBtn, 'data-focus-target', state.focusTarget || '');
     syncGoalCompanionOptionalAttr(focusBtn, 'title', state.focusTip || '');
     syncGoalCompanionOptionalAttr(focusBtn, 'aria-label', state.focusTip || '');
     syncGoalCompanionDisabled(focusBtn, !state.hasCoord);
@@ -27129,10 +30323,10 @@
       pctEl.textContent = nextPctText;
     }
     pctEl.setAttribute?.('data-progress-source', state.progress.source);
-    if (progressBoost && !segsChanged) {
+    if (progressBoost && !skipBoost) {
       pctEl.classList?.add?.('is-boosted');
     } else if (
-      segsChanged ||
+      skipBoost ||
       state.mood === 'unbound' ||
       state.progress.total <= 0 ||
       isGoalCompanionMotionReduced()
@@ -27161,7 +30355,7 @@
     segTrackEl.setAttribute?.('data-seg-count', String(targetSegCount));
 
     const safeJustFilledStart =
-      !segsChanged &&
+      !skipBoost &&
       justFilledStartIdx >= 0 &&
       justFilledStartIdx < targetSegCount
         ? justFilledStartIdx
@@ -27179,7 +30373,7 @@
       if (isJustFilled) {
         seg.classList?.add?.('is-just-filled');
         if (seg.style) seg.style.animationDelay = `${(i - safeJustFilledStart) * 28}ms`;
-      } else if (segsChanged || !progressBoost) {
+      } else if (skipBoost || !progressBoost) {
         seg.classList?.remove?.('is-just-filled');
         if (seg.style) seg.style.animationDelay = '';
       }
@@ -27221,10 +30415,21 @@
         const nextPillsEl = document.createElement('div');
         nextPillsEl.className = 'gc-pills';
         nextPillsEl.innerHTML = renderGoalCompanionPillsInnerHtml(state.pills);
-        el.appendChild?.(nextPillsEl);
+        const tracksSibling = el.querySelector?.('.gc-tracks');
+        if (tracksSibling && typeof el.insertBefore === 'function') {
+          el.insertBefore(nextPillsEl, tracksSibling);
+        } else {
+          el.appendChild?.(nextPillsEl);
+        }
         layoutChanged = true;
       }
       el._gcPillsKey = pillsKey;
+    }
+
+    if (typeof syncGoalCompanionTracksSlot === 'function') {
+      if (syncGoalCompanionTracksSlot(el, state, localeVal)) {
+        layoutChanged = true;
+      }
     }
 
     el._gcSkin = skin;
@@ -27401,15 +30606,19 @@
       localeVal,
       skin,
       state.mood,
+      state.trackKey || '',
       state.headline,
       state.subtext,
       state.focusKind,
+      state.focusTaskKey || '',
       state.focusThreadId,
+      state.focusTarget || '',
       state.focusTip,
       state.progressTip,
       state.coordinatorLive,
       state.progress,
       state.pills,
+      state.multiTrack || null,
     ]);
     const nextKey = JSON.stringify([structureKey, pokeActive, pokeText]);
     const hasKeyCache = typeof lastGoalCompanionKey !== 'undefined';
@@ -27420,11 +30629,13 @@
 
     const targetSegCount = getGoalCompanionStateSegCount(state.progress);
     const curIsExact = Boolean(state.progress?.isExact);
+    const curTrackKey = String(state.trackKey || '');
     let enterReady = false;
     let enterAlert = false;
     let progressBoost = false;
     let justFilledStartIdx = -1;
     let segScaleChanged = false;
+    let trackSwitched = false;
     if (snap && typeof snap === 'object') {
       const scopeId = String(
         snap.scopeKey || (typeof activeScopeKey !== 'undefined' ? activeScopeKey : '') || '',
@@ -27434,6 +30645,9 @@
       const sameBoundScope = Boolean(
         prev && prev.scopeKey === scopeId && prev.coordId && coordId && prev.coordId === coordId,
       );
+      const prevTrackKey = prev && typeof prev.trackKey === 'string' ? prev.trackKey : '';
+      const sameTrack = Boolean(prev && prevTrackKey === curTrackKey);
+      trackSwitched = Boolean(prev && prevTrackKey !== curTrackKey);
       const prevSegCount =
         prev && Number.isInteger(prev.segCount) && prev.segCount >= 1
           ? prev.segCount
@@ -27444,7 +30658,7 @@
         (prevSegCount !== null && prevSegCount !== targetSegCount) ||
         (prevIsExact !== null && prevIsExact !== curIsExact),
       );
-      if (sameBoundScope) {
+      if (sameBoundScope && sameTrack) {
         enterReady = prev.mood !== 'ready' && state.mood === 'ready';
         enterAlert = prev.mood !== 'alert' && state.mood === 'alert';
         const sameProgressScale =
@@ -27468,6 +30682,7 @@
         goalCompanionLastState = {
           scopeKey: scopeId,
           coordId,
+          trackKey: curTrackKey,
           mood: state.mood,
           progressSource: state.progress.source,
           progressPercent: state.progress.percent,
@@ -27484,7 +30699,7 @@
       ['ready', 'gc-enter-ready'],
       ['alert', 'gc-enter-alert'],
     ]) {
-      if (state.mood !== moodName) {
+      if (state.mood !== moodName || trackSwitched) {
         el.classList?.remove?.(enterCls);
         if (activeEnterCls === enterCls && typeof clearGoalCompanionTransitionTimers === 'function') {
           clearGoalCompanionTransitionTimers({ keepProgBoost: true });
@@ -27492,6 +30707,7 @@
       }
     }
     if (
+      trackSwitched ||
       segScaleChanged ||
       state.mood === 'unbound' ||
       state.progress.total <= 0 ||
@@ -27555,6 +30771,7 @@
             justFilledStartIdx: effJustFilledStart,
             progressBoost: effProgressBoost,
             segCountChanged: segScaleChanged,
+            trackSwitched,
           })
         : null;
     const fullRebuilt = !patchRes || !patchRes.patched;
@@ -27568,6 +30785,18 @@
       el._gcSkin = skin;
       el._gcMood = state.mood;
       el._gcPillsKey = JSON.stringify([localeVal, state.pills]);
+      el._gcTracksKey =
+        state.multiTrack && state.multiTrack.enabled
+          ? JSON.stringify([localeVal, state.multiTrack])
+          : '';
+      el._gcTracksHeightKey =
+        state.multiTrack && state.multiTrack.enabled
+          ? JSON.stringify([
+              state.multiTrack.visibleTracks.length,
+              Boolean(state.multiTrack.hasMoreToggle),
+              Boolean(state.multiTrack.expanded),
+            ])
+          : '';
     }
     el._gcStructureKey = structureKey;
     if (hasKeyCache) lastGoalCompanionKey = nextKey;
@@ -27774,11 +31003,13 @@
   }
 
   function setGoalCompanionSkin(skin) {
+    const fallback =
+      typeof GOAL_COMPANION_DEFAULT_SKIN !== 'undefined' ? GOAL_COMPANION_DEFAULT_SKIN : 'whale-chan';
     const list =
       typeof GOAL_COMPANION_SKINS !== 'undefined' && Array.isArray(GOAL_COMPANION_SKINS)
         ? GOAL_COMPANION_SKINS
-        : ['orb', 'pixel', 'geo', 'fluid', 'pulse', 'bot'];
-    const normalized = list.includes(skin) ? skin : 'orb';
+        : ['whale-chan', 'aurora', 'wave', 'gyro', 'neural', 'matrix', 'radar', 'dna', 'spark', 'ring', 'cyberpet', 'orb', 'pixel', 'geo', 'fluid', 'pulse', 'bot'];
+    const normalized = list.includes(skin) ? skin : fallback;
     if (typeof goalCompanionSkin !== 'undefined') {
       goalCompanionSkin = normalized;
     }
@@ -27789,6 +31020,33 @@
     if (typeof renderAppearanceSettingsCard === 'function') {
       renderAppearanceSettingsCard();
     }
+    return normalized;
+  }
+
+  function setLightPalette(palette) {
+    const list = typeof LIGHT_PALETTES !== 'undefined' && Array.isArray(LIGHT_PALETTES) ? LIGHT_PALETTES : ['slate', 'warm'];
+    const normalized = list.includes(palette) ? palette : 'slate';
+    if (typeof lightPalette !== 'undefined') lightPalette = normalized;
+    if (typeof writeLightPalettePref === 'function') writeLightPalettePref(normalized);
+    if (typeof applyLightPalette === 'function') applyLightPalette(normalized);
+    if (typeof renderAppearanceSettingsCard === 'function') renderAppearanceSettingsCard();
+    return normalized;
+  }
+
+  function setPinnedTaskActions(nextList) {
+    const normalized =
+      typeof normalizePinnedTaskActionsList === 'function'
+        ? normalizePinnedTaskActionsList(nextList)
+        : Array.isArray(nextList)
+          ? nextList
+          : ['complete', 'archive'];
+    if (typeof pinnedTaskActions !== 'undefined') pinnedTaskActions = normalized;
+    if (typeof writePinnedTaskActionsPref === 'function') writePinnedTaskActionsPref(normalized);
+    if (typeof lastThreadsCardsRenderKey !== 'undefined') lastThreadsCardsRenderKey = '';
+    if (typeof renderBoard === 'function' && typeof lastSnap !== 'undefined' && lastSnap) {
+      renderBoard(lastSnap);
+    }
+    if (typeof renderAppearanceSettingsCard === 'function') renderAppearanceSettingsCard();
     return normalized;
   }
 
@@ -27824,12 +31082,26 @@
   }
 
   function resetGoalCompanionAppearanceDefaults() {
-    setGoalCompanionSkin('orb');
+    const defaultSkin =
+      typeof GOAL_COMPANION_DEFAULT_SKIN !== 'undefined' ? GOAL_COMPANION_DEFAULT_SKIN : 'whale-chan';
+    setGoalCompanionSkin(defaultSkin);
     setMotionPreference('normal');
     if (typeof setStatusTintMode === 'function') {
       setStatusTintMode('off');
     }
-    return { skin: 'orb', motionPreference: 'normal', statusTintMode: 'off' };
+    if (typeof setLightPalette === 'function') {
+      setLightPalette('slate');
+    }
+    if (typeof setPinnedTaskActions === 'function') {
+      setPinnedTaskActions(['complete', 'archive']);
+    }
+    return {
+      skin: defaultSkin,
+      motionPreference: 'normal',
+      statusTintMode: 'off',
+      lightPalette: 'slate',
+      pinnedTaskActions: ['complete', 'archive'],
+    };
   }
 
   function setStatusTintMode(mode) {
@@ -27965,7 +31237,7 @@
         const label = skinNames[skinId] || skinId;
         return (
           `<button type="button" class="gc-skin-opt${isSel ? ' is-selected' : ''}" role="radio" data-skin-opt="${esc(skinId)}" aria-checked="${isSel ? 'true' : 'false'}" aria-label="${esc(label)}">` +
-          `<span class="gc-skin-opt-preview" data-mood="${esc(state.mood)}">${renderGoalCompanionSvg(skinId, state.mood)}</span>` +
+          `<span class="gc-skin-opt-preview" data-mood="${esc(state.mood)}">${renderGoalCompanionSvg(skinId, state.mood, state.progress?.percent)}</span>` +
           `<span class="gc-skin-opt-name">${esc(label)}</span>` +
           (isSel ? `<span class="gc-skin-opt-check" aria-hidden="true">${checkSvg}</span>` : '') +
           `</button>`
@@ -28292,13 +31564,70 @@
     const motionDescEl = document.getElementById?.('desc-appearance-motion');
     if (motionDescEl) motionDescEl.textContent = motionHints[curMotion] || '';
 
+    const curPalette = typeof getLightPalette === 'function' ? getLightPalette() : 'slate';
+    const palLblEl = document.getElementById?.('lbl-appearance-palette');
+    if (palLblEl) palLblEl.textContent = t.appearancePaletteLabel || 'Light Palette';
+    const palDescEl = document.getElementById?.('desc-appearance-palette');
+    if (palDescEl) palDescEl.textContent = t.appearancePaletteDesc || '';
+    const palOpts = t.appearancePaletteOpts || { slate: 'Slate Frost', warm: 'Warm Paper' };
+    const palSeg = document.getElementById?.('set-appearance-palette-seg');
+    if (palSeg) {
+      for (const btn of [...(palSeg.querySelectorAll?.('[data-light-palette]') || [])]) {
+        const pKey = String(btn.dataset?.lightPalette || btn.getAttribute?.('data-light-palette') || '').trim();
+        const isAct = pKey === curPalette;
+        if (palOpts[pKey]) btn.textContent = palOpts[pKey];
+        btn.classList?.toggle?.('active', isAct);
+        btn.setAttribute?.('aria-checked', isAct ? 'true' : 'false');
+      }
+    }
+
+    const pinLblEl = document.getElementById?.('lbl-appearance-task-actions');
+    if (pinLblEl) pinLblEl.textContent = t.appearanceTaskActionsLabel || 'Pinned Task Card Buttons';
+    const pinDescEl = document.getElementById?.('desc-appearance-task-actions');
+    if (pinDescEl) pinDescEl.textContent = t.appearanceTaskActionsDesc || '';
+    const pinGrid = document.getElementById?.('set-appearance-task-actions');
+    if (pinGrid) {
+      const curPinned = typeof getPinnedTaskActions === 'function' ? getPinnedTaskActions() : ['complete', 'archive'];
+      const curPinnedSet = new Set(curPinned);
+      const pinLabels = t.taskActionPinLabels || {
+        complete: 'Complete',
+        archive: 'Archive',
+        dispatch: '+ Dispatch',
+        dossier: 'Dossier',
+        edit: 'Edit',
+        link: 'Link',
+      };
+      const pinKey = JSON.stringify([typeof curLocale !== 'undefined' ? curLocale : 'en', curPinned]);
+      if (pinGrid._ptRenderKey !== pinKey) {
+        const allPins =
+          typeof ALL_PINNABLE_TASK_ACTIONS !== 'undefined' && Array.isArray(ALL_PINNABLE_TASK_ACTIONS)
+            ? ALL_PINNABLE_TASK_ACTIONS
+            : ['complete', 'archive', 'dispatch', 'dossier', 'edit', 'link'];
+        pinGrid.innerHTML = allPins
+          .map((pinId) => {
+            const checkedAttr = curPinnedSet.has(pinId) ? ' checked' : '';
+            return (
+              `<label class="appearance-task-action-chk">` +
+              `<input type="checkbox" data-task-pin-action="${esc(pinId)}"${checkedAttr}>` +
+              `<span>${esc(pinLabels[pinId] || pinId)}</span>` +
+              `</label>`
+            );
+          })
+          .join('');
+        pinGrid._ptRenderKey = pinKey;
+      }
+    }
+
     const skinGrid = document.getElementById?.('set-appearance-skin-grid');
     if (skinGrid) {
-      const mood =
+      const gcState =
         typeof computeGoalCompanionState === 'function'
-          ? computeGoalCompanionState(typeof lastSnap !== 'undefined' ? lastSnap : null).mood
-          : 'idle';
+          ? computeGoalCompanionState(typeof lastSnap !== 'undefined' ? lastSnap : null)
+          : { mood: 'idle', progress: { percent: 100 } };
+      const mood = gcState.mood || 'idle';
+      const pctVal = gcState.progress?.percent;
       const localeVal = typeof curLocale !== 'undefined' ? curLocale : 'en';
+      const skinDescs = t.gcSkinDescs || {};
       const renderKey = JSON.stringify([localeVal, mood, curSkin]);
       if (skinGrid._ptRenderKey !== renderKey) {
         const checkSvg =
@@ -28307,14 +31636,17 @@
           .map((skinId) => {
             const isSel = skinId === curSkin;
             const label = skinNames[skinId] || skinId;
+            const desc = skinDescs[skinId] || '';
             const svgHtml =
               typeof renderGoalCompanionSvg === 'function'
-                ? renderGoalCompanionSvg(skinId, mood)
+                ? renderGoalCompanionSvg(skinId, mood, pctVal)
                 : '';
             return (
               `<button type="button" class="appearance-skin-opt${isSel ? ' is-selected' : ''}" role="radio" data-appearance-skin="${esc(skinId)}" aria-checked="${isSel ? 'true' : 'false'}" aria-label="${esc(label)}">` +
               `<span class="appearance-skin-preview" data-mood="${esc(mood)}">${svgHtml}</span>` +
-              `<span class="appearance-skin-name">${esc(label)}</span>` +
+              `<span class="appearance-skin-copy"><span class="appearance-skin-name">${esc(label)}</span>` +
+              (desc ? `<span class="appearance-skin-desc">${esc(desc)}</span>` : '') +
+              `</span>` +
               (isSel ? `<span class="appearance-skin-check" aria-hidden="true">${checkSvg}</span>` : '') +
               `</button>`
             );
@@ -28359,7 +31691,26 @@
     const card = document.querySelector?.('#settings-appearance-card') || document.getElementById?.('settings-appearance-card');
     if (!card || card._ptAppearanceBound) return false;
     card._ptAppearanceBound = true;
+    card.addEventListener('change', (e) => {
+      const pinCb = e.target?.closest?.('input[data-task-pin-action]');
+      if (pinCb) {
+        const cbs = [...(card.querySelectorAll?.('input[data-task-pin-action]') || [])];
+        const nextPinned = cbs
+          .filter((el) => Boolean(el.checked))
+          .map((el) => String(el.dataset?.taskPinAction || el.getAttribute?.('data-task-pin-action') || '').trim())
+          .filter(Boolean);
+        if (typeof setPinnedTaskActions === 'function') setPinnedTaskActions(nextPinned);
+      }
+    });
     card.addEventListener('click', (e) => {
+      const palBtn = e.target?.closest?.('[data-light-palette]');
+      if (palBtn) {
+        const pKey = String(
+          palBtn.dataset?.lightPalette || palBtn.getAttribute?.('data-light-palette') || '',
+        ).trim();
+        if (pKey && typeof setLightPalette === 'function') setLightPalette(pKey);
+        return;
+      }
       const skinBtn = e.target?.closest?.('[data-appearance-skin]');
       if (skinBtn) {
         const skinId = String(
@@ -28499,15 +31850,117 @@
     }
     if (action === 'cycle-skin') {
       closeGoalCompanionSkinPopover({ restoreFocus: false });
+      if (eventObj?.shiftKey) {
+        return triggerGoalCompanionPoke();
+      }
       cycleGoalCompanionSkin();
       return true;
+    }
+    if (action === 'select-track') {
+      const nextTrackKey = String(
+        actionEl?.dataset?.trackKey || actionEl?.getAttribute?.('data-track-key') || '',
+      ).trim();
+      if (!nextTrackKey) return false;
+      if (typeof goalCompanionSelectedTrackKey !== 'undefined') {
+        const curSelKey = String(goalCompanionSelectedTrackKey || '').trim();
+        goalCompanionSelectedTrackKey = curSelKey === nextTrackKey ? null : nextTrackKey;
+      }
+      renderGoalCompanion(typeof lastSnap !== 'undefined' ? lastSnap : null);
+      return true;
+    }
+    if (action === 'toggle-tracks-expand') {
+      if (typeof goalCompanionTracksExpanded !== 'undefined') {
+        goalCompanionTracksExpanded = !goalCompanionTracksExpanded;
+      }
+      renderGoalCompanion(typeof lastSnap !== 'undefined' ? lastSnap : null);
+      return true;
+    }
+    if (action === 'jump-alert') {
+      const targetTid = String(
+        actionEl?.dataset?.threadId || actionEl?.getAttribute?.('data-thread-id') || '',
+      ).trim();
+      if (targetTid) return focusCompanionThread(targetTid);
+      if (typeof jumpToCoordinator === 'function') {
+        jumpToCoordinator();
+        return true;
+      }
+      return false;
     }
     if (action === 'jump-decisions') {
       return jumpToCompanionDecisions();
     }
+    if (action === 'track-open-dossier') {
+      const tk = String(actionEl?.dataset?.taskKey || actionEl?.getAttribute?.('data-task-key') || '').trim();
+      if (tk && typeof openTaskDossierDrawer === 'function') {
+        openTaskDossierDrawer(tk, 'overview');
+        return true;
+      }
+      return false;
+    }
+    if (action === 'track-preview') {
+      const tid = String(actionEl?.dataset?.threadId || actionEl?.getAttribute?.('data-thread-id') || '').trim();
+      if (tid && typeof openThreadDrawer === 'function') {
+        openThreadDrawer(tid);
+        return true;
+      }
+      return false;
+    }
+    if (action === 'track-brief') {
+      const tid = String(actionEl?.dataset?.threadId || actionEl?.getAttribute?.('data-thread-id') || '').trim();
+      if (tid && typeof openThreadBriefModal === 'function') {
+        openThreadBriefModal(tid, { initialTab: 'coord' });
+        return true;
+      }
+      return false;
+    }
+    if (action === 'track-mark-read') {
+      const tid = String(actionEl?.dataset?.threadId || actionEl?.getAttribute?.('data-thread-id') || '').trim();
+      if (!tid) return false;
+      if (actionEl) actionEl.disabled = true;
+      if (typeof optimisticallyMarkThreadIdle === 'function') optimisticallyMarkThreadIdle(tid);
+      if (typeof flashToast === 'function') flashToast(L().markedReadToast);
+      postApi('/api/thread_mark_read', '/api/thread_mark_read_get', buildScopePayload({ threadId: tid }))
+        .finally(() => {
+          lastBoardKey = '';
+          refreshBoard(true);
+        });
+      return true;
+    }
+    if (action === 'track-dec-opt') {
+      const decId = String(actionEl?.dataset?.decId || actionEl?.getAttribute?.('data-dec-id') || '').trim();
+      const optId = String(actionEl?.dataset?.optId || actionEl?.getAttribute?.('data-opt-id') || '').trim();
+      const snapDecs = Array.isArray(lastSnap?.decisions) ? lastSnap.decisions : [];
+      const targetDec = snapDecs.find((d) => d && d.id === decId);
+      if (!targetDec) return false;
+      const view = typeof getLocalizedDecisionDisplay === 'function' ? getLocalizedDecisionDisplay(targetDec) : null;
+      const optsList = Array.isArray(view?.options) ? view.options : Array.isArray(targetDec.options) ? targetDec.options : [];
+      const targetOpt = optsList.find((o) => o && o.id === optId) || (targetDec.options || []).find((o) => o && o.id === optId);
+      if (targetOpt && typeof handleDecisionActionTrigger === 'function') {
+        handleDecisionActionTrigger(targetDec, targetOpt, actionEl);
+        return true;
+      }
+      return false;
+    }
     if (action === 'jump-threads') {
+      const taskKey = String(
+        actionEl?.dataset?.taskKey || actionEl?.getAttribute?.('data-task-key') || '',
+      ).trim();
+      if (taskKey && typeof collapsedTaskIds !== 'undefined' && collapsedTaskIds.has(taskKey)) {
+        collapsedTaskIds.delete(taskKey);
+        if (typeof lastThreadsCardsRenderKey !== 'undefined') lastThreadsCardsRenderKey = '';
+      }
       expandWorkingThreadsSectionForJump();
+      if (taskKey && typeof lastSnap !== 'undefined' && lastSnap && typeof renderBoard === 'function') {
+        renderBoard(lastSnap);
+      }
+      const taskCard =
+        taskKey && typeof document.querySelectorAll === 'function'
+          ? [...(document.querySelectorAll('.pt-ctask-card[data-task-key]') || [])].find(
+              (n) => (n.dataset?.taskKey || n.getAttribute?.('data-task-key')) === taskKey,
+            )
+          : null;
       const target =
+        taskCard ||
         document.getElementById('o2-threads-section') ||
         document.getElementById('threads-cards');
       scrollElementSmoothly(target, 'start');
@@ -28526,14 +31979,32 @@
       const focusKind = String(
         actionEl?.dataset?.focusKind || actionEl?.getAttribute?.('data-focus-kind') || state.focusKind || '',
       ).trim();
+      const focusTaskKey = String(
+        actionEl?.dataset?.taskKey || actionEl?.getAttribute?.('data-task-key') || state.focusTaskKey || '',
+      ).trim();
+      const focusTarget = String(
+        actionEl?.dataset?.focusTarget || actionEl?.getAttribute?.('data-focus-target') || state.focusTarget || '',
+      ).trim();
       if (focusKind === 'decisions') {
         return jumpToCompanionDecisions();
+      }
+      if (focusKind === 'task') {
+        if (focusTaskKey && typeof openTaskDossierDrawer === 'function') {
+          openTaskDossierDrawer(focusTaskKey);
+          return true;
+        }
       }
       if (focusKind === 'thread') {
         const tid = String(
           actionEl?.dataset?.threadId || actionEl?.getAttribute?.('data-thread-id') || state.focusThreadId || '',
         ).trim();
-        if (tid) return focusCompanionThread(tid);
+        if (tid) {
+          if (focusTarget === 'view-b' && typeof openThreadDrawer === 'function') {
+            openThreadDrawer(tid);
+            return true;
+          }
+          return focusCompanionThread(tid);
+        }
       }
       if (typeof jumpToCoordinator === 'function') {
         jumpToCoordinator();
@@ -28552,6 +32023,7 @@
         actionEl?.dataset?.taskKey ||
           actionEl?.getAttribute?.('data-task-key') ||
           state.progress?.primaryTaskKey ||
+          state.focusTaskKey ||
           '',
       ).trim();
       const threadId = String(
@@ -28561,45 +32033,26 @@
           state.focusThreadId ||
           '',
       ).trim();
-      if (source === 'coordinator') {
-        if (typeof jumpToCoordinator === 'function') {
-          jumpToCoordinator();
-          return true;
-        }
-        return false;
+      const target = resolveGoalCompanionProgressJumpTarget({
+        source,
+        taskKey,
+        threadId,
+        focusKind: state.focusKind,
+        focusTarget: state.focusTarget,
+      });
+      if (target.kind === 'task' && target.taskKey && typeof openTaskDossierDrawer === 'function') {
+        openTaskDossierDrawer(target.taskKey);
+        return true;
       }
-      if (source === 'tasks') {
-        if (taskKey && typeof openTaskDossierDrawer === 'function') {
-          openTaskDossierDrawer(taskKey);
-          return true;
-        }
-        return false;
+      if (target.kind === 'decisions') {
+        return jumpToCompanionDecisions();
       }
-      if (source === 'steps') {
-        if (threadId) return focusCompanionThread(threadId);
-        return false;
+      if (target.kind === 'view-b' && target.threadId && typeof openThreadDrawer === 'function') {
+        openThreadDrawer(target.threadId);
+        return true;
       }
-      if (source === 'ready') {
-        if (threadId) return focusCompanionThread(threadId);
-        if (taskKey && typeof openTaskDossierDrawer === 'function') {
-          openTaskDossierDrawer(taskKey);
-          return true;
-        }
-        if (typeof jumpToCoordinator === 'function') {
-          jumpToCoordinator();
-          return true;
-        }
-        return false;
-      }
-      if (source === 'tracking') {
-        if (state.focusKind === 'thread' && threadId) {
-          return focusCompanionThread(threadId);
-        }
-        if (typeof jumpToCoordinator === 'function') {
-          jumpToCoordinator();
-          return true;
-        }
-        return false;
+      if (target.kind === 'thread' && target.threadId) {
+        return focusCompanionThread(target.threadId);
       }
       if (typeof jumpToCoordinator === 'function') {
         jumpToCoordinator();
@@ -30678,6 +34131,9 @@
       if (typeof renderMigrationTransitionBanner === 'function') {
         renderMigrationTransitionBanner(snap);
       }
+      if (typeof renderCoordRecentReportBar === 'function') {
+        renderCoordRecentReportBar(snap);
+      }
 
       const headerMeta = resolveBoardHeaderDisplay(snap);
 
@@ -30956,10 +34412,14 @@
         wdCap: typeof serverCapabilities !== 'undefined' && serverCapabilities.has('watchdog_patrol'),
         wdSnoozeMin: Number(snap?.watchdog?.defaultSnoozeMin) || 30,
         decIds: [...decisionThreadIds].sort(),
+        pinnedTaskActions:
+          typeof getPinnedTaskActions === 'function' ? getPinnedTaskActions() : ['complete', 'archive'],
         openStates: active.map((x) =>
-          typeof threadOpenState !== 'undefined' && threadOpenState.has(x.threadId)
-            ? threadOpenState.get(x.threadId)
-            : true,
+          typeof isThreadCardOpen === 'function'
+            ? isThreadCardOpen(x)
+            : typeof threadOpenState !== 'undefined' && threadOpenState.has(x.threadId)
+              ? threadOpenState.get(x.threadId)
+              : true,
         ),
         active: active.map((x) => [
           x.threadId,
@@ -31001,6 +34461,8 @@
           x.watchdog?.stalled ? 1 : 0,
           x.watchdog?.stalledDurationMs || 0,
           x.watchdog?.pendingDelivery ? 1 : 0,
+          x.reportCount || 0,
+          x.latestCoordReportAt || '',
           x.watchdog?.snoozed ? 1 : 0,
           x.watchdog?.snoozedUntil || '',
           Boolean(x.codex?.abnormalExit),
@@ -33298,6 +36760,11 @@
     if (typeof dossierAutoDirtyByUser !== 'undefined') dossierAutoDirtyByUser = false;
     if (typeof dossierAutoDraftMode !== 'undefined') dossierAutoDraftMode = '';
     if (typeof dossierAutoDraftCooldownMin !== 'undefined') dossierAutoDraftCooldownMin = '';
+    if (typeof dossierAutoDraftRequireReview !== 'undefined') dossierAutoDraftRequireReview = '';
+    if (typeof dossierReviewConflictNotice !== 'undefined') dossierReviewConflictNotice = '';
+    if (typeof dossierReviewBusyAction !== 'undefined') dossierReviewBusyAction = '';
+    if (typeof dossierReviewStaleConfirmKey !== 'undefined') dossierReviewStaleConfirmKey = '';
+    if (typeof dossierReviewDiffExpandedSet !== 'undefined') dossierReviewDiffExpandedSet.clear();
     if (typeof resetSettingsRowDrafts === 'function') {
       resetSettingsRowDrafts();
     }
@@ -44060,8 +47527,12 @@
       cancelDossierTodoDrag({ flush: false });
     }
     const prevTab = typeof currentTab !== 'undefined' ? currentTab : 'threads';
-    const targetTab = nextTab === 'library' || nextTab === 'archived' ? nextTab : 'threads';
+    const targetTab =
+      nextTab === 'library' || nextTab === 'archived' || nextTab === 'reports'
+        ? nextTab
+        : 'threads';
     document.querySelectorAll('.nav-tab').forEach((b) => {
+      if (!b.dataset?.tab) return;
       const isAct = b.dataset?.tab === targetTab;
       b.classList.toggle('active', isAct);
       b.setAttribute('aria-selected', isAct ? 'true' : 'false');
@@ -44069,9 +47540,11 @@
     currentTab = targetTab;
     const threadsPane = document.getElementById('threads-pane');
     const libraryPane = document.getElementById('library-pane');
+    const reportsPane = document.getElementById('reports-pane');
     const archivedPane = document.getElementById('archived-pane');
     if (threadsPane) threadsPane.hidden = currentTab !== 'threads';
     if (libraryPane) libraryPane.hidden = currentTab !== 'library';
+    if (reportsPane) reportsPane.hidden = currentTab !== 'reports';
     if (archivedPane) archivedPane.hidden = currentTab !== 'archived';
     if (targetTab !== prevTab) {
       if (typeof boardScrollTop !== 'undefined') boardScrollTop = 0;
@@ -44087,6 +47560,10 @@
     if (currentTab === 'library') {
       loadMemory();
       refreshBoard(true);
+    } else if (currentTab === 'reports') {
+      if (typeof loadProjectReports === 'function') {
+        loadProjectReports({ reset: false });
+      }
     } else if (currentTab === 'archived') {
       if (typeof syncArchivedSubtabs === 'function') {
         syncArchivedSubtabs(lastSnap);
@@ -45999,6 +49476,7 @@
     if (typeof dossierAutoDirtyByUser !== 'undefined') dossierAutoDirtyByUser = false;
       if (typeof dossierAutoDraftMode !== 'undefined') dossierAutoDraftMode = '';
       if (typeof dossierAutoDraftCooldownMin !== 'undefined') dossierAutoDraftCooldownMin = '';
+      if (typeof dossierAutoDraftRequireReview !== 'undefined') dossierAutoDraftRequireReview = '';
       if (typeof resetSettingsRowDrafts === 'function') resetSettingsRowDrafts('global');
       renderSettingsScreen(true);
     });
@@ -46017,6 +49495,7 @@
     if (typeof dossierAutoDirtyByUser !== 'undefined') dossierAutoDirtyByUser = false;
       if (typeof dossierAutoDraftMode !== 'undefined') dossierAutoDraftMode = '';
       if (typeof dossierAutoDraftCooldownMin !== 'undefined') dossierAutoDraftCooldownMin = '';
+      if (typeof dossierAutoDraftRequireReview !== 'undefined') dossierAutoDraftRequireReview = '';
       if (typeof resetSettingsRowDrafts === 'function') resetSettingsRowDrafts('project');
       renderSettingsScreen(true);
     });
@@ -47528,6 +51007,7 @@
     mode: 'milestone',
     cooldownMin: 5,
     cooldownMs: 300_000,
+    requireReview: false,
   });
 
   function getDossierAutoSettingsDom() {
@@ -47548,6 +51028,24 @@
       cooldownInput:
         (typeof elSetDossierAutoCooldown !== 'undefined' && elSetDossierAutoCooldown) ||
         byId('set-dossier-auto-cooldown'),
+      reviewSwitchBtn:
+        (typeof elBtnDossierAutoReviewSwitch !== 'undefined' && elBtnDossierAutoReviewSwitch) ||
+        byId('btn-dossier-auto-review-switch'),
+      reviewSwitchVal:
+        (typeof elValDossierAutoReview !== 'undefined' && elValDossierAutoReview) ||
+        byId('val-dossier-auto-review'),
+      reviewSeg:
+        (typeof elDossierAutoReviewSeg !== 'undefined' && elDossierAutoReviewSeg) ||
+        byId('dossier-auto-review-seg'),
+      reviewInheritBtn:
+        (typeof elBtnDossierReviewInherit !== 'undefined' && elBtnDossierReviewInherit) ||
+        byId('btn-dossier-review-inherit'),
+      reviewFalseBtn:
+        (typeof elBtnDossierReviewFalse !== 'undefined' && elBtnDossierReviewFalse) ||
+        byId('btn-dossier-review-false'),
+      reviewTrueBtn:
+        (typeof elBtnDossierReviewTrue !== 'undefined' && elBtnDossierReviewTrue) ||
+        byId('btn-dossier-review-true'),
       metaEl:
         (typeof elDossierAutoSettingsMeta !== 'undefined' && elDossierAutoSettingsMeta) ||
         byId('dossier-auto-settings-meta'),
@@ -47574,7 +51072,11 @@
     const dom = getDossierAutoSettingsDom();
     return Boolean(
       (dom.modeSelect && document.activeElement === dom.modeSelect) ||
-        (dom.cooldownInput && document.activeElement === dom.cooldownInput),
+        (dom.cooldownInput && document.activeElement === dom.cooldownInput) ||
+        (dom.reviewSwitchBtn && document.activeElement === dom.reviewSwitchBtn) ||
+        (dom.reviewInheritBtn && document.activeElement === dom.reviewInheritBtn) ||
+        (dom.reviewFalseBtn && document.activeElement === dom.reviewFalseBtn) ||
+        (dom.reviewTrueBtn && document.activeElement === dom.reviewTrueBtn),
     );
   }
 
@@ -47647,6 +51149,16 @@
     return null;
   }
 
+  function parseDossierReviewToken(rawVal) {
+    if (typeof rawVal === 'boolean') return rawVal ? 'true' : 'false';
+    if (rawVal === undefined || rawVal === null || rawVal === '') return '';
+    const s = String(rawVal).trim().toLowerCase();
+    if (s === 'true' || s === '1') return 'true';
+    if (s === 'false' || s === '0') return 'false';
+    if (s === 'inherit' || s === 'default' || s === 'global') return 'inherit';
+    return '';
+  }
+
   function getDossierAutoEffectiveForSettings() {
     const scopeKey =
       loadedSettingsData?.scopeKey ||
@@ -47671,6 +51183,10 @@
       parseDossierAutoCooldownMin(globalSrc) ??
       parseDossierAutoCooldownMin(settingsGlobal) ??
       DOSSIER_AUTO_DEFAULT_VALS.cooldownMin;
+    const globalReviewTok =
+      parseDossierReviewToken(globalSrc.requireReview) ||
+      parseDossierReviewToken(settingsGlobal?.requireReview);
+    const globalRequireReview = globalReviewTok === 'true';
 
     const settingsProjDar =
       scopeKey &&
@@ -47687,31 +51203,44 @@
 
     const projMode = parseDossierAutoModeToken(projSrc.mode);
     const projCooldownMin = parseDossierAutoCooldownMin(projSrc);
+    const projReviewTok = parseDossierReviewToken(projSrc.requireReview);
+    const projHasReviewOverride = projReviewTok === 'true' || projReviewTok === 'false';
     const hasProjectOverride = Boolean(
-      projMode || projCooldownMin !== null || effDar?.hasProjectOverride,
+      projMode || projCooldownMin !== null || projHasReviewOverride || effDar?.hasProjectOverride,
     );
     const mode = projMode || parseDossierAutoModeToken(effDar?.mode) || globalMode;
     const cooldownMin =
       projCooldownMin !== null
         ? projCooldownMin
         : parseDossierAutoCooldownMin(effDar) ?? globalCooldownMin;
+    const effReviewTok = parseDossierReviewToken(effDar?.requireReview);
+    const requireReview = projHasReviewOverride
+      ? projReviewTok === 'true'
+      : effReviewTok === 'true'
+        ? true
+        : effReviewTok === 'false'
+          ? false
+          : globalRequireReview;
 
     return {
       mode,
       cooldownMin,
       cooldownMs: cooldownMin * 60_000,
+      requireReview,
       source: hasProjectOverride || effDar?.source === 'project' ? 'project' : 'global',
       hasProjectOverride,
       global: {
         mode: globalMode,
         cooldownMin: globalCooldownMin,
         cooldownMs: globalCooldownMin * 60_000,
+        requireReview: globalRequireReview,
       },
       project: {
         ...(projMode ? { mode: projMode } : {}),
         ...(projCooldownMin !== null
           ? { cooldownMin: projCooldownMin, cooldownMs: projCooldownMin * 60_000 }
           : {}),
+        ...(projHasReviewOverride ? { requireReview: projReviewTok === 'true' } : {}),
       },
     };
   }
@@ -47724,6 +51253,10 @@
       typeof supportsTaskDossierBackgroundRefresh === 'function'
         ? supportsTaskDossierBackgroundRefresh()
         : true;
+    const reviewSupported =
+      typeof supportsTaskDossierReviewApproval === 'function'
+        ? supportsTaskDossierReviewApproval()
+        : false;
     const effDar = getDossierAutoEffectiveForSettings();
     const scopeKey =
       loadedSettingsData?.scopeKey ||
@@ -47731,6 +51264,12 @@
       (typeof activeScopeKey !== 'undefined' ? activeScopeKey : '') ||
       '';
     const isProject = settingsScope === 'project' && Boolean(scopeKey);
+    const projLabel =
+      loadedSettingsData?.effective?.projectName ||
+      (typeof lastSnap !== 'undefined' ? lastSnap?.projectName : '') ||
+      loadedSettingsData?.effective?.scopeLabel ||
+      (typeof lastSnap !== 'undefined' ? lastSnap?.scopeTitle : '') ||
+      scopeKey;
 
     const lblHdr = document.getElementById('lbl-dossier-auto-hdr');
     if (lblHdr) lblHdr.textContent = t.dossierAutoHdr;
@@ -47738,20 +51277,26 @@
     if (lblMode) lblMode.textContent = t.dossierAutoModeLabel;
     const lblCooldown = document.getElementById('lbl-dossier-auto-cooldown');
     if (lblCooldown) lblCooldown.textContent = t.dossierAutoCooldownLabel;
+    const lblReview = document.getElementById('lbl-dossier-auto-review');
+    if (lblReview && t.dossierAutoReviewLabel) lblReview.textContent = t.dossierAutoReviewLabel;
     const descMode = document.getElementById('desc-dossier-auto-mode');
     if (descMode) {
-      const projLabel =
-        loadedSettingsData?.effective?.projectName ||
-        (typeof lastSnap !== 'undefined' ? lastSnap?.projectName : '') ||
-        loadedSettingsData?.effective?.scopeLabel ||
-        (typeof lastSnap !== 'undefined' ? lastSnap?.scopeTitle : '') ||
-        scopeKey;
       descMode.textContent = isProject
         ? t.dossierAutoModeDescProject(projLabel)
         : t.dossierAutoModeDescGlobal;
     }
     const descCooldown = document.getElementById('desc-dossier-auto-cooldown');
     if (descCooldown) descCooldown.textContent = t.dossierAutoCooldownDesc;
+    const descReview = document.getElementById('desc-dossier-auto-review');
+    if (descReview) {
+      if (supported && !reviewSupported && t.dossierAutoReviewUnsupported) {
+        descReview.textContent = t.dossierAutoReviewUnsupported;
+      } else if (isProject && typeof t.dossierAutoReviewDescProject === 'function') {
+        descReview.textContent = t.dossierAutoReviewDescProject(projLabel);
+      } else if (t.dossierAutoReviewDescGlobal) {
+        descReview.textContent = t.dossierAutoReviewDescGlobal;
+      }
+    }
 
     if (dom.badge) {
       dom.badge.hidden = false;
@@ -47778,9 +51323,18 @@
           typeof effDar.project?.cooldownMin === 'number'
             ? String(effDar.project.cooldownMin)
             : '';
+        if (typeof dossierAutoDraftRequireReview !== 'undefined') {
+          dossierAutoDraftRequireReview =
+            typeof effDar.project?.requireReview === 'boolean'
+              ? String(effDar.project.requireReview)
+              : 'inherit';
+        }
       } else {
         dossierAutoDraftMode = effDar.global.mode;
         dossierAutoDraftCooldownMin = String(effDar.global.cooldownMin);
+        if (typeof dossierAutoDraftRequireReview !== 'undefined') {
+          dossierAutoDraftRequireReview = effDar.global.requireReview ? 'true' : 'false';
+        }
       }
     }
 
@@ -47824,8 +51378,70 @@
     }
 
     const controlsDisabled = !supported || dossierAutoSaving;
+    const reviewDisabled = controlsDisabled || !reviewSupported;
     if (dom.modeSelect) dom.modeSelect.disabled = controlsDisabled;
     if (dom.cooldownInput) dom.cooldownInput.disabled = controlsDisabled;
+
+    const draftReviewTok =
+      typeof dossierAutoDraftRequireReview !== 'undefined'
+        ? String(dossierAutoDraftRequireReview || '')
+        : '';
+    const effectiveDraftReview = isProject
+      ? draftReviewTok === 'true' || draftReviewTok === 'false'
+        ? draftReviewTok
+        : 'inherit'
+      : draftReviewTok === 'true'
+        ? 'true'
+        : draftReviewTok === 'false'
+          ? 'false'
+          : effDar.global.requireReview
+            ? 'true'
+            : 'false';
+    if (typeof dossierAutoDraftRequireReview !== 'undefined') {
+      dossierAutoDraftRequireReview = effectiveDraftReview;
+    }
+
+    const autoLbl = t.dossierAutoReviewAutoLabel || 'Auto Overwrite';
+    const manualLbl = t.dossierAutoReviewManualLabel || 'Manual Review';
+    const globalReviewLbl = effDar.global.requireReview ? manualLbl : autoLbl;
+
+    if (dom.reviewSwitchBtn) {
+      dom.reviewSwitchBtn.hidden = isProject;
+      dom.reviewSwitchBtn.disabled = reviewDisabled;
+      const isOn = effectiveDraftReview === 'true';
+      dom.reviewSwitchBtn.classList?.toggle?.('is-on', isOn);
+      dom.reviewSwitchBtn.setAttribute?.('aria-checked', isOn ? 'true' : 'false');
+      if (dom.reviewSwitchVal) {
+        dom.reviewSwitchVal.textContent = isOn ? manualLbl : autoLbl;
+      }
+    }
+    if (dom.reviewSeg) {
+      dom.reviewSeg.hidden = !isProject;
+      if (dom.reviewInheritBtn) {
+        const active = isProject && effectiveDraftReview === 'inherit';
+        dom.reviewInheritBtn.disabled = reviewDisabled;
+        dom.reviewInheritBtn.classList?.toggle?.('active', active);
+        dom.reviewInheritBtn.setAttribute?.('aria-selected', active ? 'true' : 'false');
+        dom.reviewInheritBtn.textContent =
+          typeof t.dossierAutoReviewFollow === 'function'
+            ? t.dossierAutoReviewFollow(globalReviewLbl)
+            : `Follow Global (${globalReviewLbl})`;
+      }
+      if (dom.reviewFalseBtn) {
+        const active = effectiveDraftReview === 'false';
+        dom.reviewFalseBtn.disabled = reviewDisabled;
+        dom.reviewFalseBtn.classList?.toggle?.('active', active);
+        dom.reviewFalseBtn.setAttribute?.('aria-selected', active ? 'true' : 'false');
+        dom.reviewFalseBtn.textContent = autoLbl;
+      }
+      if (dom.reviewTrueBtn) {
+        const active = effectiveDraftReview === 'true';
+        dom.reviewTrueBtn.disabled = reviewDisabled;
+        dom.reviewTrueBtn.classList?.toggle?.('active', active);
+        dom.reviewTrueBtn.setAttribute?.('aria-selected', active ? 'true' : 'false');
+        dom.reviewTrueBtn.textContent = manualLbl;
+      }
+    }
 
     if (dom.unsupportedHint) {
       dom.unsupportedHint.hidden = supported;
@@ -47841,11 +51457,13 @@
         t.dossierAutoModeOptions?.[effDar.mode] ||
         effDar.mode;
       const summaryText = t.dossierAutoEffectiveSummary(effModeLabel, effDar.cooldownMin);
+      const effReviewLabel = effDar.requireReview ? manualLbl : autoLbl;
       dom.metaEl.innerHTML =
         `<span class="wd-meta-item" data-meta="source">${esc(srcLabel)}</span>` +
-        `<span class="wd-meta-item" data-meta="effective">${esc(summaryText)}</span>`;
+        `<span class="wd-meta-item" data-meta="effective">${esc(summaryText)}</span>` +
+        `<span class="wd-meta-item" data-meta="review">${esc(effReviewLabel)}</span>`;
       if (typeof dom.metaEl.setAttribute === 'function') {
-        dom.metaEl.setAttribute('aria-label', `${srcLabel}, ${summaryText}`);
+        dom.metaEl.setAttribute('aria-label', `${srcLabel}, ${summaryText}, ${effReviewLabel}`);
       }
     }
 
@@ -47869,6 +51487,10 @@
     const t = L();
     const dom = getDossierAutoSettingsDom();
     const isProject = activeScope === 'project';
+    const reviewSupported =
+      typeof supportsTaskDossierReviewApproval === 'function'
+        ? supportsTaskDossierReviewApproval()
+        : false;
     const rawMode = String(
       (dom.modeSelect ? dom.modeSelect.value : dossierAutoDraftMode) || '',
     )
@@ -47878,6 +51500,10 @@
     const rawCooldown = String(
       (dom.cooldownInput ? dom.cooldownInput.value : dossierAutoDraftCooldownMin) ?? '',
     ).trim();
+    const rawReview =
+      typeof dossierAutoDraftRequireReview !== 'undefined'
+        ? String(dossierAutoDraftRequireReview || '').trim().toLowerCase()
+        : '';
 
     const patch = {};
     if (isProject) {
@@ -47891,6 +51517,10 @@
         }
         patch.cooldownMin = Math.min(60, Math.max(1, Math.round(n)));
       }
+      if (reviewSupported) {
+        patch.requireReview =
+          rawReview === 'true' ? true : rawReview === 'false' ? false : '';
+      }
       return { ok: true, patch };
     }
 
@@ -47903,6 +51533,9 @@
         return { ok: false, error: t.dossierAutoCooldownInvalidErr };
       }
       patch.cooldownMin = Math.min(60, Math.max(1, Math.round(n)));
+    }
+    if (reviewSupported) {
+      patch.requireReview = rawReview === 'true';
     }
     return { ok: true, patch };
   }
@@ -48050,6 +51683,7 @@
       dossierAutoDirtyByUser = false;
       dossierAutoDraftMode = '';
       dossierAutoDraftCooldownMin = '';
+      if (typeof dossierAutoDraftRequireReview !== 'undefined') dossierAutoDraftRequireReview = '';
       renderDossierAutoRefreshSettingsCard(true);
       flashDossierAutoToast(
         reset
@@ -48102,6 +51736,49 @@
     };
     elSetDossierAutoCooldown.addEventListener('input', onDossierAutoCooldownEdit);
     elSetDossierAutoCooldown.addEventListener('change', onDossierAutoCooldownEdit);
+  }
+  if (typeof elBtnDossierAutoReviewSwitch !== 'undefined' && elBtnDossierAutoReviewSwitch) {
+    elBtnDossierAutoReviewSwitch.addEventListener('click', () => {
+      if (
+        dossierAutoSaving ||
+        (typeof supportsTaskDossierReviewApproval === 'function' &&
+          !supportsTaskDossierReviewApproval())
+      ) {
+        return;
+      }
+      const nextVal = dossierAutoDraftRequireReview === 'true' ? 'false' : 'true';
+      dossierAutoDraftRequireReview = nextVal;
+      dossierAutoDirtyByUser = true;
+      const dom = getDossierAutoSettingsDom();
+      if (dom.errEl) {
+        dom.errEl.hidden = true;
+        dom.errEl.textContent = '';
+      }
+      renderDossierAutoRefreshSettingsCard(false);
+    });
+  }
+  if (typeof elDossierAutoReviewSeg !== 'undefined' && elDossierAutoReviewSeg) {
+    elDossierAutoReviewSeg.addEventListener('click', (e) => {
+      const btn = e.target?.closest?.('button[data-dossier-review]');
+      if (
+        !btn ||
+        dossierAutoSaving ||
+        (typeof supportsTaskDossierReviewApproval === 'function' &&
+          !supportsTaskDossierReviewApproval())
+      ) {
+        return;
+      }
+      const nextTok = String(btn.dataset?.dossierReview || '').trim().toLowerCase();
+      if (nextTok !== 'inherit' && nextTok !== 'true' && nextTok !== 'false') return;
+      dossierAutoDraftRequireReview = nextTok;
+      dossierAutoDirtyByUser = true;
+      const dom = getDossierAutoSettingsDom();
+      if (dom.errEl) {
+        dom.errEl.hidden = true;
+        dom.errEl.textContent = '';
+      }
+      renderDossierAutoRefreshSettingsCard(false);
+    });
   }
   if (typeof elBtnDossierAutoSave !== 'undefined' && elBtnDossierAutoSave) {
     elBtnDossierAutoSave.addEventListener('click', () => {
@@ -49599,5 +53276,663 @@
     }
   }
 
+  // ==================== PROJECT REPORTS & COORDINATOR RECENT REPORTS UI ====================
+  const projectReportsState = {
+    loadedScopeKey: '',
+    loading: false,
+    items: [],
+    total: 0,
+    tasks: [],
+    skippedUncached: 0,
+    hasMoreUnscanned: false,
+    query: '',
+    taskId: '',
+    includeArchived: true,
+    error: '',
+    reqSeq: 0,
+  };
+  let lastCoordBriefBarKey = '';
+  const briefModalState = {
+    open: false,
+    mode: '', // 'coord_feed' | 'thread_brief' | 'file'
+    loading: false,
+    error: '',
+    title: '',
+    sub: '',
+    threadId: '',
+    activeSubtab: 'coord',
+    includeRetired: false,
+    searchQuery: '',
+    coordData: null,
+    fileData: null,
+    prevView: null,
+    reqSeq: 0,
+  };
+
+  function resetProjectReportsUiState() {
+    projectReportsState.loadedScopeKey = '';
+    projectReportsState.items = [];
+    projectReportsState.total = 0;
+    projectReportsState.tasks = [];
+    projectReportsState.skippedUncached = 0;
+    projectReportsState.hasMoreUnscanned = false;
+    projectReportsState.error = '';
+    lastCoordBriefBarKey = '';
+  }
+
+  function renderCoordRecentReportBar(snap) {
+    const bar = document.getElementById('coord-recent-report-bar');
+    if (!bar) return;
+    const latest = snap?.latestCoordReport && typeof snap.latestCoordReport === 'object' ? snap.latestCoordReport : null;
+    const totalCount = Number(snap?.coordReportCount) || 0;
+    if (!latest) {
+      if (!bar.hidden) {
+        bar.hidden = true;
+        bar.innerHTML = '';
+        lastCoordBriefBarKey = '';
+      }
+      return;
+    }
+    const t = L();
+    const tsMs = latest.createdAt ? Date.parse(latest.createdAt) : 0;
+    const isFresh = Boolean(tsMs > 0 && Date.now() - tsMs < 10 * 60 * 1000);
+    const mThreads = Array.isArray(latest.mentionedThreads) ? latest.mentionedThreads : Array.isArray(latest.threadLocalIds) ? latest.threadLocalIds : [];
+    const firstTid = mThreads.length ? mThreads[0] : '';
+    const nextKey = `${curLocale}|${latest.reportId || ''}|${latest.createdAt || ''}|${totalCount}|${isFresh ? 1 : 0}|${firstTid}`;
+    if (nextKey === lastCoordBriefBarKey && !bar.hidden) return;
+    lastCoordBriefBarKey = nextKey;
+    bar.hidden = false;
+    bar.classList.toggle('is-fresh', isFresh);
+    const ago = latest.createdAt ? relTime(latest.createdAt) : '';
+    const tidChip = firstTid
+      ? `<button type="button" class="report-pill-link mono" data-brief-act="locate-thread" data-tid="${esc(firstTid)}">${esc(firstTid)}</button>`
+      : '';
+    const btnLbl = typeof t.coordBriefViewAll === 'function' ? t.coordBriefViewAll(totalCount) : `Briefs (${totalCount})`;
+    bar.innerHTML = `
+      <span class="coord-brief-tag">${esc(t.coordBriefTag || 'Latest Brief')}</span>
+      ${tidChip}
+      <span class="coord-brief-headline" title="${esc(latest.headline || '')}">${esc(latest.headline || '')}</span>
+      ${ago ? `<span class="coord-brief-time tabular" data-rel-ts="${esc(latest.createdAt)}" data-rel-fmt="short">${esc(ago)}</span>` : ''}
+      <button type="button" class="row-act coord-brief-btn" data-brief-act="open-feed">${esc(btnLbl)}</button>
+    `;
+  }
+
+  async function openReportExternally(absPath) {
+    const clean = String(absPath || '').trim();
+    if (!clean) return;
+    const t = L();
+    try {
+      const res = await postApi(
+        '/api/report_open',
+        '',
+        buildScopePayload({ path: clean }, { stripUnmatchedHostConv: true }),
+        { timeoutMs: 8000, allowGetFallback: false },
+      );
+      if (res?.ok) {
+        if (typeof flashToast === 'function') flashToast(t.reportsOpenedExtToast || 'Opened', 'ok', 2400);
+      } else {
+        if (typeof flashToast === 'function') flashToast(res?.error || t.reportsOpenExtErrToast || 'Failed', 'err', 3400);
+      }
+    } catch (err) {
+      if (typeof flashToast === 'function') flashToast(err?.message || t.reportsOpenExtErrToast || 'Failed', 'err', 3400);
+    }
+  }
+
+  function renderProjectReportsPane() {
+    const listEl = document.getElementById('reports-list');
+    if (!listEl) return;
+    const t = L();
+    const cntEl = document.getElementById('cnt-reports');
+    if (cntEl) cntEl.textContent = projectReportsState.total > 0 ? String(projectReportsState.total) : '';
+    const sumEl = document.getElementById('reports-summary-meta');
+    if (sumEl) {
+      sumEl.textContent = projectReportsState.loading
+        ? t.reportsLoading
+        : typeof t.reportsSummary === 'function'
+          ? t.reportsSummary(projectReportsState.total)
+          : String(projectReportsState.total);
+    }
+    const selEl = document.getElementById('reports-task-filter');
+    if (selEl) {
+      const curVal = projectReportsState.taskId || '';
+      const opts = [`<option value="">${esc(t.reportsAllTasks || 'All Tasks')}</option>`];
+      for (const tk of projectReportsState.tasks || []) {
+        const val = String(tk.localId || tk.taskKey || '').trim();
+        if (!val) continue;
+        const lbl = `${tk.localId || val} ${(tk.title || '').slice(0, 26)}`;
+        opts.push(`<option value="${esc(val)}"${curVal === val ? ' selected' : ''}>${esc(lbl)}</option>`);
+      }
+      selEl.innerHTML = opts.join('');
+    }
+    const bfBar = document.getElementById('reports-backfill-bar');
+    const bfText = document.getElementById('reports-backfill-text');
+    const bfBtn = document.getElementById('btn-reports-scan-more');
+    if (bfBar) {
+      if (projectReportsState.hasMoreUnscanned && projectReportsState.skippedUncached > 0) {
+        bfBar.hidden = false;
+        if (bfText) {
+          bfText.textContent = typeof t.reportsBackfillHint === 'function'
+            ? t.reportsBackfillHint(projectReportsState.skippedUncached)
+            : `${projectReportsState.skippedUncached} unscanned`;
+        }
+        if (bfBtn) {
+          bfBtn.textContent = t.reportsBackfillBtn || 'Scan More';
+          bfBtn.disabled = projectReportsState.loading;
+        }
+      } else {
+        bfBar.hidden = true;
+      }
+    }
+    if (projectReportsState.loading && !projectReportsState.items.length) {
+      listEl.innerHTML = `<div class="empty">${esc(t.reportsLoading || 'Loading...')}</div>`;
+      return;
+    }
+    if (projectReportsState.error) {
+      listEl.innerHTML = `<div class="msg-err">${esc(projectReportsState.error)}</div>`;
+      return;
+    }
+    if (!projectReportsState.items.length) {
+      listEl.innerHTML = `<div class="empty">${esc(t.reportsEmpty || 'No reports')}</div>`;
+      return;
+    }
+    listEl.innerHTML = projectReportsState.items
+      .map((item) => {
+        const isUrl = item.kind === 'url';
+        const isArt = item.kind === 'artifact' || item.source === 'artifact';
+        const kindBadge = isUrl ? 'URL' : isArt ? 'Artifact' : (item.ext || '.md').toUpperCase().replace(/^\./, '');
+        const kindCls = isUrl ? ' is-url' : isArt ? ' is-artifact' : '';
+        const subPath = isUrl ? item.url : item.displayPath || item.path || '';
+        const relTs = item.fileMtimeIso || item.createdAt || '';
+        const ago = relTs ? relTime(relTs) : '';
+        const taskPills = (item.tasks || [])
+          .slice(0, 2)
+          .map((tk) => `<button type="button" class="report-pill-link is-task mono" data-rep-act="open-task" data-task-key="${esc(tk.taskKey || tk.localId)}">${esc(tk.localId || tk.taskKey)}</button>`)
+          .join('');
+        const threadPills = (item.threads || [])
+          .slice(0, 3)
+          .map((th) => `<button type="button" class="report-pill-link mono" data-rep-act="open-thread-brief" data-tid="${esc(th.threadId || th.localId)}">${esc(th.localId || th.threadId)}</button>`)
+          .join('');
+        const actsHtml = isUrl
+          ? `<a class="row-act act-primary" href="${esc(item.url)}" target="_blank" rel="noopener noreferrer">${esc(t.reportsOpenExtBtn || 'Open')} ↗</a><button type="button" class="row-act" data-rep-act="copy-path" data-path="${esc(item.url)}">${esc(t.reportsCopyPathBtn || 'Copy')}</button>`
+          : `<button type="button" class="row-act act-primary" data-rep-act="preview-file" data-path="${esc(item.absPath || item.path)}" data-uri="${esc(item.fileUri || '')}" data-title="${esc(item.title || item.fileName || '')}">${esc(t.reportsPreviewBtn || 'Preview')}</button><button type="button" class="row-act" data-rep-act="open-main" data-path="${esc(item.absPath || item.path)}" data-uri="${esc(item.fileUri || '')}">${esc(t.reportsOpenMainBtn || 'Open in Main')}</button><button type="button" class="row-act" data-rep-act="open-ext" data-path="${esc(item.absPath || item.path)}">${esc(t.reportsOpenExtBtn || 'System Open')}</button><button type="button" class="row-act" data-rep-act="copy-path" data-path="${esc(item.absPath || item.path)}">${esc(t.reportsCopyPathBtn || 'Copy Path')}</button>`;
+        return `
+          <div class="pt-card report-card">
+            <div class="report-card-top">
+              <span class="report-card-title">${esc(item.title || item.fileName || subPath)}</span>
+              <span class="report-card-kind${kindCls}">${esc(kindBadge)}</span>
+            </div>
+            <div class="report-card-path mono">${esc(subPath)}</div>
+            <div class="report-card-meta">
+              ${taskPills}
+              ${threadPills}
+              ${ago ? `<span class="tabular" data-rel-ts="${esc(relTs)}" data-rel-fmt="short">${esc(ago)}</span>` : ''}
+            </div>
+            <div class="report-card-acts">${actsHtml}</div>
+          </div>
+        `;
+      })
+      .join('');
+  }
+
+  async function loadProjectReports({ reset = false, maxColdScans = 60 } = {}) {
+    const curScope = String(lastSnap?.scopeKey || '');
+    if (!reset && projectReportsState.loadedScopeKey === curScope && projectReportsState.items.length > 0 && maxColdScans === 60) {
+      renderProjectReportsPane();
+      return;
+    }
+    const seq = ++projectReportsState.reqSeq;
+    projectReportsState.loading = true;
+    projectReportsState.error = '';
+    renderProjectReportsPane();
+    try {
+      const qs = new URLSearchParams(
+        buildScopePayload(
+          {
+            query: projectReportsState.query,
+            taskId: projectReportsState.taskId,
+            includeArchived: projectReportsState.includeArchived ? '1' : '0',
+            maxColdScans: String(maxColdScans),
+            limit: '150',
+          },
+          { stripUnmatchedHostConv: true },
+        ),
+      );
+      const { data } = await fetchJsonWithTimeout(`/api/project_reports?${qs}`, { method: 'GET' }, { timeoutMs: 25000 });
+      if (seq !== projectReportsState.reqSeq) return;
+      if (!data?.ok) throw new Error(data?.error || 'Failed to load reports');
+      projectReportsState.loadedScopeKey = curScope || String(data.scopeKey || '');
+      projectReportsState.items = Array.isArray(data.items) ? data.items : [];
+      projectReportsState.total = Number(data.total) || projectReportsState.items.length;
+      projectReportsState.tasks = Array.isArray(data.tasks) ? data.tasks : [];
+      projectReportsState.skippedUncached = Number(data.skippedUncached) || 0;
+      projectReportsState.hasMoreUnscanned = Boolean(data.hasMoreUnscanned);
+    } catch (err) {
+      if (seq !== projectReportsState.reqSeq) return;
+      projectReportsState.error = err?.message || 'Failed to load reports';
+    } finally {
+      if (seq === projectReportsState.reqSeq) {
+        projectReportsState.loading = false;
+        renderProjectReportsPane();
+      }
+    }
+  }
+
+  function closeBriefModal() {
+    briefModalState.open = false;
+    briefModalState.prevView = null;
+    const bd = document.getElementById('pt-brief-modal-backdrop');
+    if (bd) bd.hidden = true;
+  }
+
+  function renderBriefCoordCardHtml(item, t, { preferSection = false } = {}) {
+    const ago = item.createdAt ? relTime(item.createdAt) : '';
+    const thList = Array.isArray(item.mentionedThreads) ? item.mentionedThreads : Array.isArray(item.threadLocalIds) ? item.threadLocalIds : [];
+    const tkList = Array.isArray(item.mentionedTasks) ? item.mentionedTasks : Array.isArray(item.taskLocalIds) ? item.taskLocalIds : [];
+    const thPills = thList
+      .slice(0, 6)
+      .map((tid) => `<button type="button" class="report-pill-link mono" data-brief-act="locate-thread" data-tid="${esc(tid)}">${esc(tid)}</button>`)
+      .join('');
+    const tkPills = tkList
+      .slice(0, 4)
+      .map((tk) => `<button type="button" class="report-pill-link is-task mono" data-brief-act="open-task" data-task-key="${esc(tk)}">${esc(tk)}</button>`)
+      .join('');
+    const citedHtml = Array.isArray(item.citedReports) && item.citedReports.length
+      ? `<div class="pt-brief-cited-row">${item.citedReports
+          .map((c) =>
+            c.kind === 'url'
+              ? `<a class="report-pill-link is-task" href="${esc(c.url)}" target="_blank" rel="noopener noreferrer">${esc(c.title || c.url)} ↗</a>`
+              : `<button type="button" class="report-pill-link" data-brief-act="preview-cited-file" data-path="${esc(c.path)}" data-title="${esc(c.title || c.fileName || '')}">${esc(c.title || c.fileName || c.path)}</button>`,
+          )
+          .join('')}</div>`
+      : '';
+    return `
+      <div class="pt-card pt-brief-card${item.isRetired ? ' is-retired' : ''}">
+        <div class="pt-brief-card-hdr">
+          ${item.isRetired ? `<span class="pt-brief-retired-tag">${esc(t.coordBriefRetiredTag || 'Retired')}</span>` : ''}
+          ${thPills}
+          ${tkPills}
+          ${ago ? `<span class="tabular" data-rel-ts="${esc(item.createdAt)}" data-rel-fmt="short">${esc(ago)}</span>` : ''}
+          ${item.stepIndex ? `<span class="mono">#${item.stepIndex}</span>` : ''}
+        </div>
+        <div class="pt-brief-md msg-assistant">${renderMarkdown(String((preferSection && item.sectionMarkdown) || item.markdown || item.headline || ''))}</div>
+        ${citedHtml}
+      </div>
+    `;
+  }
+
+  function renderBriefModal() {
+    const bd = document.getElementById('pt-brief-modal-backdrop');
+    const titleEl = document.getElementById('pt-brief-modal-title');
+    const subEl = document.getElementById('pt-brief-modal-sub');
+    const tbEl = document.getElementById('pt-brief-modal-toolbar');
+    const bodyEl = document.getElementById('pt-brief-modal-body');
+    if (!bd || !bodyEl) return;
+    bd.hidden = !briefModalState.open;
+    if (!briefModalState.open) return;
+    const t = L();
+    if (titleEl) titleEl.textContent = briefModalState.title || '';
+    if (subEl) subEl.textContent = briefModalState.sub || '';
+
+    if (briefModalState.loading) {
+      if (tbEl) tbEl.hidden = true;
+      bodyEl.innerHTML = `<div class="empty">${esc(t.loadingChat || 'Loading...')}</div>`;
+      return;
+    }
+    if (briefModalState.error) {
+      if (tbEl) tbEl.hidden = true;
+      bodyEl.innerHTML = `<div class="msg-err">${esc(briefModalState.error)}</div>`;
+      return;
+    }
+
+    if (briefModalState.mode === 'file' && briefModalState.fileData) {
+      const f = briefModalState.fileData;
+      if (tbEl) {
+        tbEl.hidden = false;
+        const backBtn = briefModalState.prevView
+          ? `<button type="button" class="row-act" data-brief-act="back-prev">← ${esc(t.coordBriefBackBtn || 'Back')}</button>`
+          : '';
+        tbEl.innerHTML = `
+          ${backBtn}
+          <button type="button" class="row-act act-primary" data-brief-act="open-main-file" data-path="${esc(f.absPath || f.path)}" data-uri="${esc(f.fileUri || '')}">${esc(t.reportsOpenMainBtn || 'Open in Main')}</button>
+          <button type="button" class="row-act" data-brief-act="open-ext-file" data-path="${esc(f.absPath || f.path)}">${esc(t.reportsOpenExtBtn || 'System Open')}</button>
+          <button type="button" class="row-act" data-brief-act="copy-file-path" data-path="${esc(f.absPath || f.path)}">${esc(t.reportsCopyPathBtn || 'Copy Path')}</button>
+        `;
+      }
+      bodyEl.innerHTML = `<div class="pt-brief-md msg-assistant">${renderMarkdown(String(f.content || ''))}</div>`;
+      if (typeof bindStreamInteractiveElements === 'function') bindStreamInteractiveElements(bodyEl);
+      return;
+    }
+
+    if (briefModalState.mode === 'coord_feed') {
+      const d = briefModalState.coordData || {};
+      const histCnt = Number(d.historicalCoordCount) || 0;
+      if (tbEl) {
+        tbEl.hidden = false;
+        const retLbl = typeof t.coordBriefIncludeRetired === 'function' ? t.coordBriefIncludeRetired(histCnt) : 'Include retired';
+        tbEl.innerHTML = `
+          <input id="brief-feed-search" type="search" class="reports-search-input" value="${esc(briefModalState.searchQuery)}" placeholder="${esc(t.coordBriefSearchPh || 'Filter...')}">
+          <label class="chk reports-arch-chk">
+            <input id="brief-include-retired" type="checkbox"${briefModalState.includeRetired ? ' checked' : ''}>
+            <span>${esc(retLbl)}</span>
+          </label>
+        `;
+      }
+      const items = Array.isArray(d.items) ? d.items : [];
+      bodyEl.innerHTML = items.length
+        ? items.map((item) => renderBriefCoordCardHtml(item, t)).join('')
+        : `<div class="empty">${esc(t.coordBriefEmpty || 'No reports')}</div>`;
+      if (typeof bindStreamInteractiveElements === 'function') bindStreamInteractiveElements(bodyEl);
+      return;
+    }
+
+    if (briefModalState.mode === 'thread_brief') {
+      const d = briefModalState.coordData || {};
+      const coordItems = Array.isArray(d.items) ? d.items : [];
+      const thReports = Array.isArray(d.threadReports) ? d.threadReports : [];
+      const thInfo = d.thread || null;
+      if (tbEl) {
+        tbEl.hidden = false;
+        const tabCoordLbl = typeof t.threadBriefTabCoord === 'function' ? t.threadBriefTabCoord(coordItems.length) : `Coord (${coordItems.length})`;
+        const tabArtLbl = typeof t.threadBriefTabArtifacts === 'function' ? t.threadBriefTabArtifacts(thReports.length) : `Reports (${thReports.length})`;
+        tbEl.innerHTML = `
+          <div class="pt-brief-tabs">
+            <button type="button" class="pt-brief-tab${briefModalState.activeSubtab === 'coord' ? ' active' : ''}" data-brief-act="subtab" data-subtab="coord">${esc(tabCoordLbl)}</button>
+            <button type="button" class="pt-brief-tab${briefModalState.activeSubtab === 'reports' ? ' active' : ''}" data-brief-act="subtab" data-subtab="reports">${esc(tabArtLbl)}</button>
+          </div>
+          ${thInfo?.threadId ? `<button type="button" class="row-act" data-brief-act="locate-thread" data-tid="${esc(thInfo.threadId)}">${esc(t.coordBriefLocateBtn || 'Locate')}</button>` : ''}
+        `;
+      }
+      if (briefModalState.activeSubtab === 'coord') {
+        bodyEl.innerHTML = coordItems.length
+          ? coordItems.map((item) => renderBriefCoordCardHtml(item, t, { preferSection: true })).join('')
+          : `<div class="empty">${esc(t.threadBriefNoCoord || 'No coordinator report')}</div>`;
+      } else {
+        const repCardsHtml = thReports.length
+          ? thReports
+              .map((r) => {
+                const isUrl = r.kind === 'url';
+                const subP = isUrl ? r.url : r.displayPath || r.path || '';
+                const acts = isUrl
+                  ? `<a class="row-act act-primary" href="${esc(r.url)}" target="_blank" rel="noopener noreferrer">${esc(t.reportsOpenExtBtn || 'Open')} ↗</a>`
+                  : `<button type="button" class="row-act act-primary" data-brief-act="preview-cited-file" data-path="${esc(r.absPath || r.path)}" data-title="${esc(r.title || r.fileName || '')}">${esc(t.reportsPreviewBtn || 'Preview')}</button><button type="button" class="row-act" data-brief-act="open-main-file" data-path="${esc(r.absPath || r.path)}" data-uri="${esc(r.fileUri || '')}">${esc(t.reportsOpenMainBtn || 'Open in Main')}</button><button type="button" class="row-act" data-brief-act="open-ext-file" data-path="${esc(r.absPath || r.path)}">${esc(t.reportsOpenExtBtn || 'System Open')}</button>`;
+                return `<div class="pt-card report-card"><div class="report-card-top"><span class="report-card-title">${esc(r.title || r.fileName || subP)}</span></div><div class="report-card-path mono">${esc(subP)}</div><div class="report-card-acts">${acts}</div></div>`;
+              })
+              .join('')
+          : `<div class="empty">${esc(t.threadBriefNoReports || 'No report files')}</div>`;
+        const fullOutHtml = d.threadFullReport
+          ? `<div class="pt-brief-section-label">${esc(t.threadBriefFullOutputTitle || 'Full Output')}</div><div class="pt-card pt-brief-card"><div class="pt-brief-md msg-assistant">${renderMarkdown(String(d.threadFullReport))}</div></div>`
+          : '';
+        bodyEl.innerHTML = `${repCardsHtml}${fullOutHtml}`;
+      }
+      if (typeof bindStreamInteractiveElements === 'function') bindStreamInteractiveElements(bodyEl);
+    }
+  }
+
+  async function openReportFileModal(targetPath, { title = '', backView = null } = {}) {
+    const clean = String(targetPath || '').trim();
+    if (!clean) return;
+    const seq = ++briefModalState.reqSeq;
+    briefModalState.open = true;
+    briefModalState.mode = 'file';
+    briefModalState.loading = true;
+    briefModalState.error = '';
+    briefModalState.title = title || clean.split(/[\\/]/).pop() || clean;
+    briefModalState.sub = clean;
+    briefModalState.prevView = backView;
+    briefModalState.fileData = null;
+    renderBriefModal();
+    try {
+      const qs = new URLSearchParams(buildScopePayload({ path: clean }, { stripUnmatchedHostConv: true }));
+      const { data } = await fetchJsonWithTimeout(`/api/report_file?${qs}`, { method: 'GET' }, { timeoutMs: 15000 });
+      if (seq !== briefModalState.reqSeq) return;
+      if (!data?.ok) throw new Error(data?.error || 'Failed to read report file');
+      briefModalState.fileData = data;
+      briefModalState.title = title || data.fileName || briefModalState.title;
+      briefModalState.sub = data.displayPath || data.absPath || clean;
+    } catch (err) {
+      if (seq !== briefModalState.reqSeq) return;
+      briefModalState.error = err?.message || 'Failed to read report file';
+    } finally {
+      if (seq === briefModalState.reqSeq) {
+        briefModalState.loading = false;
+        renderBriefModal();
+      }
+    }
+  }
+
+  async function openCoordFeedModal({ includeRetired = false, query = '' } = {}) {
+    const t = L();
+    const seq = ++briefModalState.reqSeq;
+    briefModalState.open = true;
+    briefModalState.mode = 'coord_feed';
+    briefModalState.loading = true;
+    briefModalState.error = '';
+    briefModalState.title = t.coordBriefFeedTitle || 'Coordinator Reports';
+    briefModalState.sub = '';
+    briefModalState.includeRetired = Boolean(includeRetired);
+    briefModalState.searchQuery = String(query || '');
+    briefModalState.prevView = null;
+    renderBriefModal();
+    try {
+      const qs = new URLSearchParams(
+        buildScopePayload(
+          {
+            includeRetired: briefModalState.includeRetired ? '1' : '0',
+            query: briefModalState.searchQuery,
+            limit: '50',
+          },
+          { stripUnmatchedHostConv: true },
+        ),
+      );
+      const { data } = await fetchJsonWithTimeout(`/api/coord_reports?${qs}`, { method: 'GET' }, { timeoutMs: 20000 });
+      if (seq !== briefModalState.reqSeq) return;
+      if (!data?.ok) throw new Error(data?.error || 'Failed to load coordinator reports');
+      briefModalState.coordData = data;
+      briefModalState.sub = `${data.total || 0}`;
+    } catch (err) {
+      if (seq !== briefModalState.reqSeq) return;
+      briefModalState.error = err?.message || 'Failed to load coordinator reports';
+    } finally {
+      if (seq === briefModalState.reqSeq) {
+        briefModalState.loading = false;
+        renderBriefModal();
+      }
+    }
+  }
+
+  async function openThreadBriefModal(threadId, { initialTab = 'coord' } = {}) {
+    const cleanTid = String(threadId || '').trim();
+    if (!cleanTid) return;
+    const seq = ++briefModalState.reqSeq;
+    briefModalState.open = true;
+    briefModalState.mode = 'thread_brief';
+    briefModalState.loading = true;
+    briefModalState.error = '';
+    briefModalState.threadId = cleanTid;
+    briefModalState.activeSubtab = initialTab === 'reports' ? 'reports' : 'coord';
+    briefModalState.title = cleanTid;
+    briefModalState.sub = '';
+    briefModalState.prevView = null;
+    briefModalState.coordData = null;
+    renderBriefModal();
+    try {
+      const qs = new URLSearchParams(
+        buildScopePayload(
+          { threadId: cleanTid, includeRetired: '1', limit: '30' },
+          { stripUnmatchedHostConv: true },
+        ),
+      );
+      const { data } = await fetchJsonWithTimeout(`/api/coord_reports?${qs}`, { method: 'GET' }, { timeoutMs: 20000 });
+      if (seq !== briefModalState.reqSeq) return;
+      if (!data?.ok) throw new Error(data?.error || 'Failed to load thread brief');
+      briefModalState.coordData = data;
+      const th = data.thread;
+      briefModalState.title = th ? `${th.localId || th.threadId} ${th.title || ''}`.trim() : cleanTid;
+      briefModalState.sub = th?.taskLocalId ? `${th.taskLocalId}${th.archived ? ' [Archived]' : ''}` : th?.archived ? '[Archived]' : '';
+    } catch (err) {
+      if (seq !== briefModalState.reqSeq) return;
+      briefModalState.error = err?.message || 'Failed to load thread brief';
+    } finally {
+      if (seq === briefModalState.reqSeq) {
+        briefModalState.loading = false;
+        renderBriefModal();
+      }
+    }
+  }
+
+  function bindReportsAndBriefEvents() {
+    const briefBar = document.getElementById('coord-recent-report-bar');
+    if (briefBar) {
+      briefBar.addEventListener('click', (e) => {
+        const actBtn = e.target?.closest?.('[data-brief-act]');
+        const act = actBtn?.dataset?.briefAct || 'open-feed';
+        if (act === 'locate-thread') {
+          e.stopPropagation();
+          const tid = actBtn.dataset?.tid || '';
+          if (tid && typeof focusOrPreviewDecisionThread === 'function') {
+            focusOrPreviewDecisionThread(tid);
+          }
+          return;
+        }
+        openCoordFeedModal({ includeRetired: false, query: '' });
+      });
+    }
+
+    const repSearch = document.getElementById('reports-search-input');
+    let repSearchTimer = null;
+    if (repSearch) {
+      repSearch.addEventListener('input', () => {
+        projectReportsState.query = repSearch.value.trim();
+        if (repSearchTimer) clearTimeout(repSearchTimer);
+        repSearchTimer = setTimeout(() => loadProjectReports({ reset: true }), 260);
+      });
+    }
+    const repTaskSel = document.getElementById('reports-task-filter');
+    if (repTaskSel) {
+      repTaskSel.addEventListener('change', () => {
+        projectReportsState.taskId = repTaskSel.value || '';
+        loadProjectReports({ reset: true });
+      });
+    }
+    const repArchChk = document.getElementById('reports-include-archived');
+    if (repArchChk) {
+      repArchChk.addEventListener('change', () => {
+        projectReportsState.includeArchived = Boolean(repArchChk.checked);
+        loadProjectReports({ reset: true });
+      });
+    }
+    const repRefreshBtn = document.getElementById('btn-reports-refresh');
+    if (repRefreshBtn) {
+      repRefreshBtn.addEventListener('click', () => loadProjectReports({ reset: true, maxColdScans: 60 }));
+    }
+    const repScanMoreBtn = document.getElementById('btn-reports-scan-more');
+    if (repScanMoreBtn) {
+      repScanMoreBtn.addEventListener('click', () => loadProjectReports({ reset: true, maxColdScans: 120 }));
+    }
+    const repList = document.getElementById('reports-list');
+    if (repList) {
+      repList.addEventListener('click', (e) => {
+        const btn = e.target?.closest?.('[data-rep-act]');
+        if (!btn) return;
+        const act = btn.dataset?.repAct;
+        if (act === 'preview-file') {
+          openReportFileModal(btn.dataset?.path || '', { title: btn.dataset?.title || '' });
+        } else if (act === 'open-main') {
+          openTargetPathInMainEditor(btn.dataset?.path || '', btn.dataset?.uri || '');
+        } else if (act === 'open-ext') {
+          openReportExternally(btn.dataset?.path || '');
+        } else if (act === 'copy-path') {
+          if (typeof copyText === 'function') copyText(btn.dataset?.path || '', L().copiedPath);
+        } else if (act === 'open-thread-brief') {
+          openThreadBriefModal(btn.dataset?.tid || '', { initialTab: 'coord' });
+        } else if (act === 'open-task') {
+          const tk = btn.dataset?.taskKey || '';
+          if (tk && typeof openTaskDossierDrawer === 'function') openTaskDossierDrawer(tk, 'docs');
+        }
+      });
+    }
+
+    const modalBd = document.getElementById('pt-brief-modal-backdrop');
+    const modalClose = document.getElementById('pt-brief-modal-close');
+    if (modalClose) modalClose.addEventListener('click', closeBriefModal);
+    if (modalBd) {
+      modalBd.addEventListener('click', (e) => {
+        if (e.target === modalBd) {
+          closeBriefModal();
+          return;
+        }
+        const btn = e.target?.closest?.('[data-brief-act]');
+        if (!btn) return;
+        const act = btn.dataset?.briefAct;
+        if (act === 'back-prev' && briefModalState.prevView) {
+          const pv = briefModalState.prevView;
+          briefModalState.mode = pv.mode;
+          briefModalState.title = pv.title;
+          briefModalState.sub = pv.sub;
+          briefModalState.coordData = pv.coordData;
+          briefModalState.activeSubtab = pv.activeSubtab || 'coord';
+          briefModalState.prevView = null;
+          briefModalState.error = '';
+          renderBriefModal();
+        } else if (act === 'subtab') {
+          briefModalState.activeSubtab = btn.dataset?.subtab === 'reports' ? 'reports' : 'coord';
+          renderBriefModal();
+        } else if (act === 'locate-thread') {
+          const tid = btn.dataset?.tid || '';
+          closeBriefModal();
+          if (tid && typeof focusOrPreviewDecisionThread === 'function') {
+            focusOrPreviewDecisionThread(tid);
+          }
+        } else if (act === 'open-task') {
+          const tk = btn.dataset?.taskKey || '';
+          closeBriefModal();
+          if (tk && typeof openTaskDossierDrawer === 'function') openTaskDossierDrawer(tk, 'docs');
+        } else if (act === 'preview-cited-file') {
+          const snapshotPrev = {
+            mode: briefModalState.mode,
+            title: briefModalState.title,
+            sub: briefModalState.sub,
+            coordData: briefModalState.coordData,
+            activeSubtab: briefModalState.activeSubtab,
+          };
+          openReportFileModal(btn.dataset?.path || '', {
+            title: btn.dataset?.title || '',
+            backView: snapshotPrev,
+          });
+        } else if (act === 'open-main-file') {
+          openTargetPathInMainEditor(btn.dataset?.path || '', btn.dataset?.uri || '');
+        } else if (act === 'open-ext-file') {
+          openReportExternally(btn.dataset?.path || '');
+        } else if (act === 'copy-file-path') {
+          if (typeof copyText === 'function') copyText(btn.dataset?.path || '', L().copiedPath);
+        }
+      });
+      let feedSearchTimer = null;
+      modalBd.addEventListener('input', (e) => {
+        if (e.target?.id === 'brief-feed-search') {
+          const val = e.target.value.trim();
+          if (feedSearchTimer) clearTimeout(feedSearchTimer);
+          feedSearchTimer = setTimeout(() => {
+            openCoordFeedModal({ includeRetired: briefModalState.includeRetired, query: val });
+          }, 280);
+        }
+      });
+      modalBd.addEventListener('change', (e) => {
+        if (e.target?.id === 'brief-include-retired') {
+          openCoordFeedModal({
+            includeRetired: Boolean(e.target.checked),
+            query: briefModalState.searchQuery,
+          });
+        }
+      });
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && briefModalState.open) closeBriefModal();
+      });
+    }
+  }
+
+  bindReportsAndBriefEvents();
   start();
 })();

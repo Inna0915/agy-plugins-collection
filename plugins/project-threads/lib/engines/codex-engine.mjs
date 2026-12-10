@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
   formatQuotesAsMarkdown,
@@ -49,9 +49,15 @@ import {
 import {
   buildCodexDesktopUrl,
   buildWorkerDispatchTaskName,
+  formatWorkerDispatchErrorBanner,
+  isWorkerDispatchStatusCleanSuccess,
+  isWorkerDispatchStatusFailure,
   normalizeWorkerDispatchTaskKind,
+  readWorkerDispatchStatusSafe,
   resolveWorkerDispatchCodexScriptsDir,
   spawnWorkerDispatchCodexTurn,
+  syncWorkerDispatchFinalMessage,
+  syncWorkerDispatchSourceEvents,
 } from './codex-worker-dispatch.mjs';
 
 function normalizePathCmpForHost(p) {
@@ -420,9 +426,56 @@ function hasCurrentTurnEndedInEvents(events, expectedTurnSeq = 0) {
   return false;
 }
 
+const DEFAULT_CROSS_PROCESS_EXIT_GRACE_MS = 3000;
+const DEFAULT_STALE_EVENTS_BACKFILL_MS = 12_000;
+const CROSS_PROCESS_GRACE_TTL_MS = 10 * 60 * 1000;
+const CROSS_PROCESS_GRACE_MAX_ENTRIES = 256;
+const crossProcessExitGraceStart = new Map();
+
+function pruneCrossProcessGraceCache(nowMs = Date.now()) {
+  if (crossProcessExitGraceStart.size === 0) return;
+  for (const [k, ts] of crossProcessExitGraceStart.entries()) {
+    if (!Number.isFinite(ts) || nowMs - ts > CROSS_PROCESS_GRACE_TTL_MS) {
+      crossProcessExitGraceStart.delete(k);
+    }
+  }
+  while (crossProcessExitGraceStart.size > CROSS_PROCESS_GRACE_MAX_ENTRIES) {
+    const oldestKey = crossProcessExitGraceStart.keys().next().value;
+    if (!oldestKey) break;
+    crossProcessExitGraceStart.delete(oldestKey);
+  }
+}
+
+function deleteCrossProcessGraceForThread(threadId) {
+  if (!threadId || crossProcessExitGraceStart.size === 0) return;
+  const prefix = `${threadId}:`;
+  for (const k of crossProcessExitGraceStart.keys()) {
+    if (k.startsWith(prefix)) crossProcessExitGraceStart.delete(k);
+  }
+}
+
+export function resetCodexCrossProcessGraceCache() {
+  crossProcessExitGraceStart.clear();
+}
+
 function hasTurnExitRecorded(events, turnSeq) {
   if (!Array.isArray(events)) return false;
   return events.some((ev) => ev?.type === 'pt.turn_exit' && Number(ev.turn) === Number(turnSeq));
+}
+
+function hasAuthoritativeTurnExitRecorded(events, turnSeq) {
+  if (!Array.isArray(events)) return false;
+  return events.some((ev) => {
+    if (ev?.type !== 'pt.turn_exit' || Number(ev.turn) !== Number(turnSeq)) return false;
+    if (ev.authoritative === true) return true;
+    if (ev.signal) return true;
+    return (
+      ev.exitCode !== null &&
+      ev.exitCode !== undefined &&
+      ev.exitCode !== '' &&
+      Number.isFinite(Number(ev.exitCode))
+    );
+  });
 }
 
 function clearCodexErrorFields(thread) {
@@ -677,21 +730,52 @@ export function createCodexEngineAdapter(deps = {}) {
         if (activeCodexChildren.get(threadId) === memTracker) {
           activeCodexChildren.delete(threadId);
         }
+        crossProcessExitGraceStart.delete(`${threadId}:${turnSeq}`);
         const endedAt = new Date().toISOString();
+        const cleanByStatus = !signal && isWorkerDispatchStatusCleanSuccess(statusMeta);
+        const effectiveCode =
+          (code === null || code === undefined) && cleanByStatus ? 0 : code;
+        const isCleanExit =
+          effectiveCode !== null &&
+          effectiveCode !== undefined &&
+          Number(effectiveCode) === 0 &&
+          !signal;
+        const hasAuthoritativeResult =
+          (effectiveCode !== null && effectiveCode !== undefined) || Boolean(signal) || isCleanExit;
         const curEvents = loadCodexEvents(threadId, { overrideEventsPath: eventsFile }).events;
-        if (!hasTurnExitRecorded(curEvents, turnSeq)) {
-          appendCodexHostEvent(eventsFile, {
+        if (
+          !hasTurnExitRecorded(curEvents, turnSeq) ||
+          (hasAuthoritativeResult && !hasAuthoritativeTurnExitRecorded(curEvents, turnSeq))
+        ) {
+          appendHostEventFn(eventsFile, {
             type: 'pt.turn_exit',
             turn: turnSeq,
-            exitCode: code,
+            exitCode: effectiveCode,
             signal: signal || '',
+            abnormal: !isCleanExit,
+            authoritative: hasAuthoritativeResult,
             endedAt,
           });
         }
         if (typeof onTurnExit === 'function') {
           Promise.resolve(
-            onTurnExit({ threadId, turnSeq, code, signal: signal || '', endedAt, statusMeta }),
-          ).catch(() => {});
+            onTurnExit({
+              threadId,
+              turnSeq,
+              code: effectiveCode,
+              signal: signal || '',
+              endedAt,
+              statusMeta,
+            }),
+          ).catch((err) => {
+            try {
+              process.stderr.write(
+                `[apt codex] onTurnExit failed (${threadId}, turn ${turnSeq}): ${err?.message || err}\n`,
+              );
+            } catch {
+              // ignore
+            }
+          });
         }
       };
 
@@ -777,6 +861,11 @@ export function createCodexEngineAdapter(deps = {}) {
           projectDir: workDir || process.cwd(),
           desktopUrl: '',
           statusFile: '',
+          sourceEventsFile: '',
+          finalFile: '',
+          runnerPid: 0,
+          worktreeUsed: false,
+          sourceTurnSeq: turnSeq,
           worktreeTopology: '',
           sessionId: '',
           pid: spawned.pid,
@@ -801,7 +890,15 @@ export function createCodexEngineAdapter(deps = {}) {
       };
     },
 
-    syncStatus(thread, { env = process.env } = {}) {
+    syncStatus(
+      thread,
+      {
+        env = process.env,
+        nowMs = Date.now(),
+        crossProcessGraceMs = DEFAULT_CROSS_PROCESS_EXIT_GRACE_MS,
+        staleEventsBackfillMs = DEFAULT_STALE_EVENTS_BACKFILL_MS,
+      } = {},
+    ) {
       if (!thread) return { dirty: false };
       let dirty = false;
       const catalog = readCodexModelsCatalog({
@@ -811,23 +908,99 @@ export function createCodexEngineAdapter(deps = {}) {
       });
       const compactLimit = resolveCodexCompactLimit(thread.codex?.model || thread.resolvedModel, catalog.models);
       const eventsPath = getCodexEventsPath(thread);
-      const { events } = loadCodexEvents(thread, { overrideEventsPath: eventsPath });
       const turnSeq = Number(thread.codex?.turnSeq) || 1;
-
-      const mem = activeCodexChildren.get(thread.threadId);
-      const memExited = Boolean(mem && mem.turnSeq === turnSeq && mem.exited);
-      const stillRunning = isCodexThreadProcessRunning(thread, { isPidAliveFn });
-
-      const act = peekCodexLiveActivity(thread, {
-        overrideEventsPath: eventsPath,
-        runState: stillRunning && !thread.canceledAt ? 'RUN_STATE_RUNNING' : 'RUN_STATE_IDLE',
-        compactLimit,
-      });
 
       if (!thread.codex || typeof thread.codex !== 'object') {
         thread.codex = { runDir: getCodexRunDir(thread), eventsFile: eventsPath, turnSeq };
         dirty = true;
       }
+
+      const mem = activeCodexChildren.get(thread.threadId);
+      const memRunning = Boolean(mem && Number(mem.turnSeq) === turnSeq && !mem.exited);
+      const memExited = Boolean(mem && Number(mem.turnSeq) === turnSeq && mem.exited);
+      const pid = Number(thread.codex.pid);
+      const pidAlive =
+        !memRunning && !memExited && Number.isInteger(pid) && pid > 0 ? Boolean(isPidAliveFn(pid)) : false;
+      const graceKey = `${thread.threadId}:${turnSeq}`;
+
+      // P1-1 / P0-2 / P1-5: Sidecar independent recovery from persisted worker-dispatch metadata
+      const sourceTurnMatches = thread.codex.sourceTurnSeq
+        ? Number(thread.codex.sourceTurnSeq) === turnSeq
+        : turnSeq === 1;
+      const statusFile = sourceTurnMatches ? String(thread.codex.statusFile || '').trim() : '';
+      let sourceEventsFile = sourceTurnMatches ? String(thread.codex.sourceEventsFile || '').trim() : '';
+      let sourceFinalFile = sourceTurnMatches ? String(thread.codex.finalFile || '').trim() : '';
+      let diskStatus = null;
+      if (!memRunning && sourceTurnMatches) {
+        if (statusFile) {
+          diskStatus = readWorkerDispatchStatusSafe(statusFile);
+          if (diskStatus) {
+            if (!sourceEventsFile && diskStatus.events) {
+              sourceEventsFile = String(diskStatus.events).trim();
+              if (sourceEventsFile && thread.codex.sourceEventsFile !== sourceEventsFile) {
+                thread.codex.sourceEventsFile = sourceEventsFile;
+                dirty = true;
+              }
+            }
+            if (!sourceFinalFile && diskStatus.final) {
+              sourceFinalFile = String(diskStatus.final).trim();
+              if (sourceFinalFile && thread.codex.finalFile !== sourceFinalFile) {
+                thread.codex.finalFile = sourceFinalFile;
+                dirty = true;
+              }
+            }
+            if (diskStatus.sessionId && !thread.codex.sessionId) {
+              thread.codex.sessionId = String(diskStatus.sessionId).trim();
+              dirty = true;
+            }
+            if (diskStatus.desktopUrl && !thread.codex.desktopUrl) {
+              thread.codex.desktopUrl = String(diskStatus.desktopUrl).trim();
+              dirty = true;
+            }
+          }
+        }
+        if (sourceEventsFile && eventsPath) {
+          const evStat = statCodexEvents(thread, eventsPath);
+          let canBackfillEvents = !pidAlive;
+          if (!canBackfillEvents) {
+            try {
+              const srcStat = statSync(sourceEventsFile);
+              if (srcStat.isFile() && srcStat.size > 0) {
+                const srcMtimeMs = Number(srcStat.mtimeMs) || 0;
+                const evMtimeMs = Number(evStat.mtimeMs) || 0;
+                const srcLagMs = nowMs - srcMtimeMs;
+                const targetBehind = !evStat.exists || srcMtimeMs > evMtimeMs;
+                canBackfillEvents = targetBehind && srcLagMs >= staleEventsBackfillMs;
+              }
+            } catch {
+              canBackfillEvents = false;
+            }
+          }
+          if (canBackfillEvents) {
+            syncWorkerDispatchSourceEvents({
+              sourceEventsFile,
+              targetEventsFile: eventsPath,
+              startOffset: null,
+              allowIncompleteTail: !pidAlive,
+            });
+          }
+        }
+        if (!pidAlive && sourceFinalFile) {
+          const turnFiles = getCodexTurnFiles(thread, turnSeq);
+          syncWorkerDispatchFinalMessage({
+            sourceFinalFile,
+            lastMsgFilePath: turnFiles.lastMsgFile,
+          });
+        }
+      }
+
+      let { events } = loadCodexEvents(thread, { overrideEventsPath: eventsPath });
+      const stillRunning = isCodexThreadProcessRunning(thread, { isPidAliveFn });
+      let act = peekCodexLiveActivity(thread, {
+        overrideEventsPath: eventsPath,
+        runState: stillRunning && !thread.canceledAt ? 'RUN_STATE_RUNNING' : 'RUN_STATE_IDLE',
+        compactLimit,
+      });
 
       if (act.codexSessionId && thread.codex.sessionId !== act.codexSessionId) {
         thread.codex.sessionId = act.codexSessionId;
@@ -840,20 +1013,136 @@ export function createCodexEngineAdapter(deps = {}) {
       }
 
       if (stillRunning && !thread.canceledAt) {
+        crossProcessExitGraceStart.delete(graceKey);
         if (thread.runState !== 'RUN_STATE_RUNNING') {
           thread.runState = 'RUN_STATE_RUNNING';
           dirty = true;
         }
       } else {
-        const turnEndedInEvents = hasCurrentTurnEndedInEvents(events, turnSeq);
+        let turnEndedInEvents = hasCurrentTurnEndedInEvents(events, turnSeq);
+        let statusDrivenErrorMsg = '';
+
+        const hasOnlySyntheticAbnormalExit =
+          !thread.canceledAt &&
+          !memExited &&
+          Boolean(thread.codex.abnormalExit) &&
+          (thread.codex.exitCode === null || thread.codex.exitCode === undefined) &&
+          !thread.codex.exitSignal &&
+          !hasAuthoritativeTurnExitRecorded(events, turnSeq);
+        if (
+          !thread.canceledAt &&
+          !memExited &&
+          ((thread.runState === 'RUN_STATE_RUNNING' && !turnEndedInEvents) ||
+            (hasOnlySyntheticAbnormalExit && isWorkerDispatchStatusCleanSuccess(diskStatus)))
+        ) {
+          const nowIso = new Date(nowMs).toISOString();
+          if (isWorkerDispatchStatusCleanSuccess(diskStatus)) {
+            crossProcessExitGraceStart.delete(graceKey);
+            const finalCandidate = sourceFinalFile || String(diskStatus?.final || '').trim();
+            if (finalCandidate) {
+              syncWorkerDispatchFinalMessage({
+                sourceFinalFile: finalCandidate,
+                lastMsgFilePath: getCodexTurnFiles(thread, turnSeq).lastMsgFile,
+              });
+            }
+            const statusEndedAt = String(diskStatus?.finishedAt || nowIso).trim() || nowIso;
+            if (eventsPath && existsSync(dirname(eventsPath)) && !hasAuthoritativeTurnExitRecorded(events, turnSeq)) {
+              appendHostEventFn(eventsPath, {
+                type: 'pt.turn_exit',
+                turn: turnSeq,
+                exitCode: 0,
+                signal: '',
+                abnormal: false,
+                authoritative: true,
+                source: 'worker_dispatch_status',
+                endedAt: statusEndedAt,
+              });
+              events = loadCodexEvents(thread, { overrideEventsPath: eventsPath }).events;
+              act = peekCodexLiveActivity(thread, {
+                overrideEventsPath: eventsPath,
+                runState: 'RUN_STATE_IDLE',
+                compactLimit,
+              });
+              turnEndedInEvents = true;
+            }
+          } else if (isWorkerDispatchStatusFailure(diskStatus)) {
+            crossProcessExitGraceStart.delete(graceKey);
+            const failCode =
+              diskStatus?.exitCode !== null &&
+              diskStatus?.exitCode !== undefined &&
+              Number.isFinite(Number(diskStatus.exitCode))
+                ? Number(diskStatus.exitCode)
+                : 1;
+            const statusEndedAt = String(diskStatus?.finishedAt || nowIso).trim() || nowIso;
+            if (diskStatus?.errorKind) {
+              thread.codex.errorKind = String(diskStatus.errorKind);
+            }
+            statusDrivenErrorMsg = diskStatus?.errorKind
+              ? formatWorkerDispatchErrorBanner(diskStatus.errorKind, diskStatus.error || '')
+              : String(diskStatus?.error || '').trim();
+            if (eventsPath && existsSync(dirname(eventsPath)) && !hasAuthoritativeTurnExitRecorded(events, turnSeq)) {
+              appendHostEventFn(eventsPath, {
+                type: 'pt.turn_exit',
+                turn: turnSeq,
+                exitCode: failCode,
+                signal: '',
+                abnormal: true,
+                authoritative: true,
+                source: 'worker_dispatch_status',
+                endedAt: statusEndedAt,
+              });
+              events = loadCodexEvents(thread, { overrideEventsPath: eventsPath }).events;
+              act = peekCodexLiveActivity(thread, {
+                overrideEventsPath: eventsPath,
+                runState: 'RUN_STATE_IDLE',
+                compactLimit,
+              });
+              turnEndedInEvents = true;
+            }
+          } else {
+            const useCrossProcessGrace =
+              crossProcessGraceMs > 0 &&
+              (thread.codex.backend === 'worker-dispatch' ||
+                Boolean(
+                  thread.codex.statusFile ||
+                    thread.codex.sourceEventsFile ||
+                    thread.codex.pidStartedAt,
+                ));
+            if (useCrossProcessGrace) {
+              pruneCrossProcessGraceCache(nowMs);
+              const firstDeadMs = crossProcessExitGraceStart.get(graceKey);
+              if (!firstDeadMs) {
+                crossProcessExitGraceStart.set(graceKey, nowMs);
+                return {
+                  dirty,
+                  liveAct: act,
+                  isRunning: true,
+                  awaitingCrossProcessExitGrace: true,
+                };
+              }
+              if (nowMs - firstDeadMs < crossProcessGraceMs) {
+                return {
+                  dirty,
+                  liveAct: act,
+                  isRunning: true,
+                  awaitingCrossProcessExitGrace: true,
+                };
+              }
+              crossProcessExitGraceStart.delete(graceKey);
+            }
+          }
+        } else {
+          crossProcessExitGraceStart.delete(graceKey);
+        }
+
         const effectiveExitCode = memExited
           ? mem.exitCode
-          : thread.codex.exitCode !== null && thread.codex.exitCode !== undefined
-            ? thread.codex.exitCode
-            : act.turnExitCode;
+          : act.turnExitCode !== null && act.turnExitCode !== undefined
+            ? act.turnExitCode
+            : thread.codex.exitCode;
         const effectiveExitSignal = memExited
           ? mem.exitSignal || ''
-          : thread.codex.exitSignal || act.turnExitSignal || '';
+          : act.turnExitSignal || thread.codex.exitSignal || '';
         const hasCleanExitCode =
           effectiveExitCode !== null &&
           effectiveExitCode !== undefined &&
@@ -870,19 +1159,20 @@ export function createCodexEngineAdapter(deps = {}) {
           !act.hasTurnError &&
           Boolean(act.turnCompletedInCurrentTurn || hasCleanExitCode);
         if (thread.runState === 'RUN_STATE_RUNNING' && !thread.canceledAt) {
-          const fallbackNowIso = new Date().toISOString();
+          const fallbackNowIso = new Date(nowMs).toISOString();
           const exitedAt = completedOk
             ? act.turnCompletedAtInCurrentTurn || fallbackNowIso
             : fallbackNowIso;
           if (!turnEndedInEvents && eventsPath && existsSync(dirname(eventsPath))) {
             // Process exited without writing turn.completed / turn.failed / pt.turn_exit -> record synthetic exit
             if (!hasTurnExitRecorded(events, turnSeq)) {
-              appendCodexHostEvent(eventsPath, {
+              appendHostEventFn(eventsPath, {
                 type: 'pt.turn_exit',
                 turn: turnSeq,
                 exitCode: memExited ? mem.exitCode : null,
                 signal: memExited ? mem.exitSignal || '' : '',
                 abnormal: !memExited || mem.exitCode !== 0 || Boolean(mem.exitSignal),
+                ...(!memExited ? { synthetic: true } : { authoritative: true }),
                 endedAt: exitedAt,
               });
             }
@@ -910,6 +1200,7 @@ export function createCodexEngineAdapter(deps = {}) {
               overrideEventsPath: eventsPath,
             });
             const baseErrMsg =
+              statusDrivenErrorMsg ||
               act.lastError ||
               thread.codex.lastError ||
               (memExited && mem.exitCode !== 0
@@ -925,7 +1216,7 @@ export function createCodexEngineAdapter(deps = {}) {
           dirty = true;
         } else if (
           !thread.canceledAt &&
-          act.turnCompletedInCurrentTurn &&
+          (act.turnCompletedInCurrentTurn || (act.turnExitCode === 0 && !act.turnExitSignal)) &&
           !act.hasTurnError &&
           hasCleanExitCode
         ) {
@@ -1271,14 +1562,30 @@ export function createCodexEngineAdapter(deps = {}) {
           if (activeCodexChildren.get(thread.threadId) === memTracker) {
             activeCodexChildren.delete(thread.threadId);
           }
+          crossProcessExitGraceStart.delete(`${thread.threadId}:${nextTurnSeq}`);
           const endedAt = new Date().toISOString();
+          const cleanByStatus = !signal && isWorkerDispatchStatusCleanSuccess(statusMeta);
+          const effectiveCode =
+            (code === null || code === undefined) && cleanByStatus ? 0 : code;
+          const isCleanExit =
+            effectiveCode !== null &&
+            effectiveCode !== undefined &&
+            Number(effectiveCode) === 0 &&
+            !signal;
+          const hasAuthoritativeResult =
+            (effectiveCode !== null && effectiveCode !== undefined) || Boolean(signal) || isCleanExit;
           const curEvents = loadCodexEvents(thread, { overrideEventsPath: eventsFile }).events;
-          if (!hasTurnExitRecorded(curEvents, nextTurnSeq)) {
+          if (
+            !hasTurnExitRecorded(curEvents, nextTurnSeq) ||
+            (hasAuthoritativeResult && !hasAuthoritativeTurnExitRecorded(curEvents, nextTurnSeq))
+          ) {
             appendHostEventFn(eventsFile, {
               type: 'pt.turn_exit',
               turn: nextTurnSeq,
-              exitCode: code,
+              exitCode: effectiveCode,
               signal: signal || '',
+              abnormal: !isCleanExit,
+              authoritative: hasAuthoritativeResult,
               endedAt,
             });
           }
@@ -1287,12 +1594,20 @@ export function createCodexEngineAdapter(deps = {}) {
               onTurnExit({
                 threadId: thread.threadId,
                 turnSeq: nextTurnSeq,
-                code,
+                code: effectiveCode,
                 signal: signal || '',
                 endedAt,
                 statusMeta,
               }),
-            ).catch(() => {});
+            ).catch((err) => {
+              try {
+                process.stderr.write(
+                  `[apt codex] onTurnExit failed (${thread.threadId}, turn ${nextTurnSeq}): ${err?.message || err}\n`,
+                );
+              } catch {
+                // ignore
+              }
+            });
           }
         };
 
@@ -1410,6 +1725,7 @@ export function createCodexEngineAdapter(deps = {}) {
         });
       }
 
+      deleteCrossProcessGraceForThread(thread.threadId);
       if (mem) {
         mem.exited = true;
         mem.exitSignal = 'SIGTERM';
@@ -1487,6 +1803,7 @@ export function createCodexEngineAdapter(deps = {}) {
 
     async archiveCleanup(thread) {
       if (!thread) return { ok: true, killed: false };
+      deleteCrossProcessGraceForThread(thread.threadId);
       const pid = Number(thread.codex?.pid);
       const mem = activeCodexChildren.get(thread.threadId);
       const isTrackedLive = Boolean(mem && mem.pid === pid && !mem.exited);

@@ -6,6 +6,7 @@ import {
   openSync,
   readSync,
   realpathSync,
+  statSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
@@ -48,7 +49,27 @@ import {
 import { extractThreadCompletion, getTranscriptPath } from '../lib/transcript.mjs';
 import { consumePendingWatchdogAlertsForPreInvocation } from '../lib/watchdog.mjs';
 
+const HOOK_START_MS = Date.now();
+const DEFAULT_PRE_INVOCATION_BUDGET_MS = 7500;
+const DEFAULT_PRE_INVOCATION_SCAN_RESERVE_MS = 1800;
+const DEFAULT_PRE_INVOCATION_WRITE_RESERVE_MS = 800;
+const PREFILTER_MTIME_TOLERANCE_MS = 1000;
 const DIRECTIVE_VERSION = 22;
+
+function resolvePreInvocationBudgetMs() {
+  const raw = Number(process.env.APT_PRE_INVOCATION_BUDGET_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_PRE_INVOCATION_BUDGET_MS;
+}
+
+function resolvePreInvocationScanReserveMs() {
+  const raw = Number(process.env.APT_PRE_INVOCATION_SCAN_RESERVE_MS);
+  return Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_PRE_INVOCATION_SCAN_RESERVE_MS;
+}
+
+function resolvePreInvocationWriteReserveMs() {
+  const raw = Number(process.env.APT_PRE_INVOCATION_WRITE_RESERVE_MS);
+  return Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_PRE_INVOCATION_WRITE_RESERVE_MS;
+}
 const LEADING_SLASH_COORD_RE = /^\s*\/coord(?=$|[\s:：，,。!?！？])/i;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const SCHEME_PREFIX_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
@@ -1212,65 +1233,140 @@ async function main() {
 
       // Fallback injection ONLY for active threads belonging to this coordinator (`idx_threads_coord_active`)
       // Supports multi-round follow-ups via lastSyncedStepIndex / notifiedStepIndex watermark.
+      // Cheap scalar + statSync pre-filtering skips unchanged already-notified threads BEFORE reading large transcripts.
+      const preInvocationBudgetMs = resolvePreInvocationBudgetMs();
+      const scanCutoffReserveMs = resolvePreInvocationScanReserveMs();
+      const writeReserveMs = resolvePreInvocationWriteReserveMs();
+      const hasRemainingBudget = (reserveMs = writeReserveMs) =>
+        Date.now() - HOOK_START_MS < preInvocationBudgetMs - reserveMs;
       const activeCoordThreads = queryActiveThreadsByCoordinator(db, convId, {
         includeTaskPrompt: false,
       });
       const resumedCancelClearMap = new Map();
       const notifiedStepMap = new Map();
-      const newlyFinished = activeCoordThreads.filter((t) => {
-        if (isTaskDossierRefreshThread(t)) return false;
-        if (t.archived || t.coordinatorId !== convId || !t.lastCompletedAt) return false;
+      const newlyFinished = [];
+      for (const t of activeCoordThreads) {
+        if (!hasRemainingBudget(scanCutoffReserveMs)) break;
+        if (isTaskDossierRefreshThread(t)) continue;
+        if (t.archived || t.coordinatorId !== convId || !t.lastCompletedAt) continue;
+        if (t.runState === 'RUN_STATE_RUNNING') continue;
         const isCodex = getThreadEngineType(t) === 'codex';
-        if (isCodex && t.codex?.abnormalExit) return false;
-        if (t.runState === 'RUN_STATE_IDLE' || t.runState !== 'RUN_STATE_RUNNING') {
-          const comp = isCodex
-            ? extractCodexThreadCompletion(t, { overrideEventsPath: getCodexEventsPath(t) })
-            : extractThreadCompletion(t.conversationId, '', {
-                canceledAt: t.canceledAt || '',
-                bgTasksKilledAt: t.bgTasksKilledAt || '',
-              });
-          if (t.pushedToCoordinatorAt || t.notifiedCoordinatorAt) {
-            const syncedStep = Number.isInteger(t.lastSyncedStepIndex) ? t.lastSyncedStepIndex : -1;
-            const notifiedStep = Number.isInteger(t.notifiedStepIndex) ? t.notifiedStepIndex : -1;
-            const watermarkStep = Math.max(syncedStep, notifiedStep);
-            if (comp.stepIndex >= 0 && watermarkStep >= 0) {
-              if (comp.stepIndex <= watermarkStep) return false;
-            } else {
-              const lastNotifyIso =
-                [t.pushedToCoordinatorAt || '', t.notifiedCoordinatorAt || '']
-                  .filter(Boolean)
-                  .sort()
-                  .pop() || '';
-              if (!lastNotifyIso || t.lastCompletedAt <= lastNotifyIso) return false;
-            }
+        if (isCodex && t.codex?.abnormalExit) continue;
+
+        const lastNotifyIso =
+          [t.pushedToCoordinatorAt || '', t.notifiedCoordinatorAt || '']
+            .filter(Boolean)
+            .sort()
+            .pop() || '';
+        const artifactPath = isCodex ? getCodexEventsPath(t) : getTranscriptPath(t.conversationId);
+        const extraArtifactPaths = [];
+        if (isCodex) {
+          const curTurn = Number(t.codex?.turnSeq) || 1;
+          const srcTurnMatches = t.codex?.sourceTurnSeq
+            ? Number(t.codex.sourceTurnSeq) === curTurn
+            : curTurn === 1;
+          if (srcTurnMatches) {
+            if (t.codex?.statusFile) extraArtifactPaths.push(String(t.codex.statusFile));
+            if (t.codex?.finalFile) extraArtifactPaths.push(String(t.codex.finalFile));
+            if (t.codex?.sourceEventsFile) extraArtifactPaths.push(String(t.codex.sourceEventsFile));
           }
-          if (t.canceledAt) {
-            if (!hasNewUserTurnAfterCancel(t, comp)) {
-              return false;
-            }
-            resumedCancelClearMap.set(t.threadId, {
-              origCanceledAt: t.canceledAt,
-              clearedAt: comp.latestUserStepAt || '',
-            });
-          }
-          if (comp.waitingOnBackgroundTask) return false;
-          const suppressedByBaseline =
-            (Number.isInteger(t.reboundBaselineStepIndex) &&
-              comp.stepIndex >= 0 &&
-              comp.stepIndex <= t.reboundBaselineStepIndex) ||
-            (Boolean(t.reboundBaselineAt) &&
-              comp.stepIndex < 0 &&
-              t.lastCompletedAt <= t.reboundBaselineAt);
-          if (suppressedByBaseline) {
-            return false;
-          }
-          if (Number.isInteger(comp.stepIndex) && comp.stepIndex >= 0) {
-            notifiedStepMap.set(t.threadId, comp.stepIndex);
-          }
-          return true;
+        } else if (artifactPath) {
+          extraArtifactPaths.push(join(dirname(artifactPath), 'transcript_full.jsonl'));
         }
-        return false;
-      });
+
+        let hasAnyArtifactFile = false;
+        let latestArtifactMtimeMs = 0;
+        for (const p of [artifactPath, ...extraArtifactPaths]) {
+          if (!p) continue;
+          try {
+            const st = statSync(p);
+            if (st.isFile()) {
+              hasAnyArtifactFile = true;
+              const mMs = Math.floor(Number(st.mtimeMs) || 0);
+              if (mMs > latestArtifactMtimeMs) latestArtifactMtimeMs = mMs;
+            }
+          } catch {
+            // ignore missing artifact
+          }
+        }
+
+        if (lastNotifyIso) {
+          const notifyMs = Date.parse(lastNotifyIso);
+          if (t.lastCompletedAt <= lastNotifyIso) {
+            if (!hasAnyArtifactFile && latestArtifactMtimeMs === 0) {
+              continue;
+            }
+            if (
+              Number.isFinite(notifyMs) &&
+              latestArtifactMtimeMs > 0 &&
+              latestArtifactMtimeMs <= notifyMs - PREFILTER_MTIME_TOLERANCE_MS
+            ) {
+              continue;
+            }
+          }
+        }
+        if (t.canceledAt && !t.cancelClearedAt) {
+          const cancelMs = Date.parse(t.canceledAt);
+          if (
+            Number.isFinite(cancelMs) &&
+            (!latestArtifactMtimeMs || latestArtifactMtimeMs <= cancelMs - PREFILTER_MTIME_TOLERANCE_MS) &&
+            t.lastCompletedAt <= t.canceledAt
+          ) {
+            continue;
+          }
+        }
+        if (t.reboundBaselineAt) {
+          const rebindMs = Date.parse(t.reboundBaselineAt);
+          if (
+            Number.isFinite(rebindMs) &&
+            (!latestArtifactMtimeMs || latestArtifactMtimeMs <= rebindMs - PREFILTER_MTIME_TOLERANCE_MS) &&
+            t.lastCompletedAt <= t.reboundBaselineAt
+          ) {
+            continue;
+          }
+        }
+
+        const comp = isCodex
+          ? extractCodexThreadCompletion(t, { overrideEventsPath: artifactPath })
+          : extractThreadCompletion(t.conversationId, '', {
+              canceledAt: t.canceledAt || '',
+              bgTasksKilledAt: t.bgTasksKilledAt || '',
+            });
+        if (lastNotifyIso) {
+          const syncedStep = Number.isInteger(t.lastSyncedStepIndex) ? t.lastSyncedStepIndex : -1;
+          const notifiedStep = Number.isInteger(t.notifiedStepIndex) ? t.notifiedStepIndex : -1;
+          const watermarkStep = Math.max(syncedStep, notifiedStep);
+          if (comp.stepIndex >= 0 && watermarkStep >= 0) {
+            if (comp.stepIndex <= watermarkStep) continue;
+          } else {
+            if (t.lastCompletedAt <= lastNotifyIso) continue;
+          }
+        }
+        if (t.canceledAt) {
+          if (!hasNewUserTurnAfterCancel(t, comp)) {
+            continue;
+          }
+          resumedCancelClearMap.set(t.threadId, {
+            origCanceledAt: t.canceledAt,
+            clearedAt: comp.latestUserStepAt || '',
+          });
+        }
+        if (comp.waitingOnBackgroundTask) continue;
+        const suppressedByBaseline =
+          (Number.isInteger(t.reboundBaselineStepIndex) &&
+            comp.stepIndex >= 0 &&
+            comp.stepIndex <= t.reboundBaselineStepIndex) ||
+          (Boolean(t.reboundBaselineAt) &&
+            comp.stepIndex < 0 &&
+            t.lastCompletedAt <= t.reboundBaselineAt);
+        if (suppressedByBaseline) {
+          continue;
+        }
+        if (Number.isInteger(comp.stepIndex) && comp.stepIndex >= 0) {
+          notifiedStepMap.set(t.threadId, comp.stepIndex);
+        }
+        newlyFinished.push(t);
+      }
 
       const notifiedIds = [];
       const now = new Date().toISOString();
@@ -1314,10 +1410,13 @@ async function main() {
         // Non-fatal: watchdog notice injection must never block PreInvocation
       }
 
+      // Timeout budget guard: if remaining time before host timeout is near exhaustion,
+      // skip marking notified_coordinator_at so host-dropped stdout can never swallow the fallback notice.
+      const persistNotifiedIds = hasRemainingBudget(writeReserveMs) ? notifiedIds : [];
       if (
         (shouldUpdateSteps || probeChanged) &&
         !shouldUpdateDirective &&
-        notifiedIds.length === 0 &&
+        persistNotifiedIds.length === 0 &&
         resumedCancelClearMap.size === 0
       ) {
         if (probeChanged) {
@@ -1342,7 +1441,7 @@ async function main() {
         shouldUpdateDirective ||
         shouldUpdateSteps ||
         probeChanged ||
-        notifiedIds.length > 0 ||
+        persistNotifiedIds.length > 0 ||
         resumedCancelClearMap.size > 0
       ) {
         runInWriteTransaction(db, (txDb) => {
@@ -1375,7 +1474,7 @@ async function main() {
               { nowIso: now },
             );
           }
-          for (const tid of notifiedIds) {
+          for (const tid of persistNotifiedIds) {
             updateThreadFieldsOptimistic(
               txDb,
               tid,

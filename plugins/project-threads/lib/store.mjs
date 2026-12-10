@@ -141,6 +141,15 @@ import {
 } from './ls-client.mjs';
 import { remapLegacyStatePath } from './migration.mjs';
 import {
+  collectProjectReports,
+  getActiveCoordinatorReportSummary,
+  getThreadReports,
+  openSafeReportExternally,
+  queryCoordinatorReports,
+  readSafeReportFileContent,
+  resetReportsIndexCaches,
+} from './reports-index.mjs';
+import {
   formatModelDisplay,
   hasKnownModelConflict,
   isSameModelFamily,
@@ -271,9 +280,13 @@ import {
   readCodexTurnStderrTail,
 } from './engines/codex-events.mjs';
 import { loadCodexRolloutUsageBySessionIdAsync } from './engines/codex-external-sessions.mjs';
+import { isWorkerDispatchStatusCleanSuccess } from './engines/codex-worker-dispatch.mjs';
 import {
   appendDeterministicDossierTimelineEvent,
+  buildDossierCandidatePreview,
+  buildDossierReviewSummary,
   buildStateTasksPayload as buildStateTasksPayloadCore,
+  cleanupTaskDossierDraftFiles,
   cloneTasksMap,
   computeDossierContentSha256,
   createTaskService,
@@ -293,6 +306,7 @@ import {
   mergeDossierAutoRefreshPatch,
   nextIsoAfter,
   normalizeDossierAutoRefreshConfig,
+  normalizeDossierTriggerSource,
   normalizeKey,
   normalizeScopeKeyForMatch,
   normalizeTaskBriefPath,
@@ -301,8 +315,10 @@ import {
   normalizeTaskRoadmapSummary,
   normalizeTaskScopeKey,
   normalizeTaskSeqsMap,
+  parseDossierRequireReviewFlag,
   parseStrictWorkspaceInput,
   parseUnifiedLocalTaskSeq,
+  readTaskDossierPendingDraft,
   resolveEffectiveDossierAutoRefreshConfig,
   resolveSafeWorkspaceFilePath,
   resolveScopedTaskTarget,
@@ -311,6 +327,8 @@ import {
   THREAD_PURPOSE_TASK_DOSSIER_REFRESH,
   updateTaskDossierSection,
   uriToPath,
+  validateDossierAutoRefreshPatchInput,
+  writeTaskDossierPendingDraft,
 } from './tasks.mjs';
 
 export {
@@ -376,7 +394,9 @@ export {
   isTaskDossierRefreshThread,
   isUnifiedLocalTaskId,
   normalizeDossierAutoRefreshConfig,
+  normalizeDossierTriggerSource,
   normalizeKey,
+  parseDossierRequireReviewFlag,
   parseUnifiedLocalTaskSeq,
   resolveEffectiveDossierAutoRefreshConfig,
   THREAD_PURPOSE_TASK_DOSSIER_REFRESH,
@@ -4216,18 +4236,34 @@ export async function saveSettingsWithFastResponse(
         patch.codex = parsedCx;
       }
     }
-    if ('dossierAutoRefresh' in data) {
+    if ('dossierAutoRefresh' in data && data.dossierAutoRefresh !== undefined) {
       let parsedDar = data.dossierAutoRefresh;
       if (typeof parsedDar === 'string') {
         try {
           parsedDar = JSON.parse(parsedDar);
         } catch {
-          parsedDar = null;
+          return {
+            ok: false,
+            statusCode: 400,
+            errorCode: 'invalid_request',
+            error: 'Invalid JSON in dossierAutoRefresh payload.',
+            locale: resolveAppLocale(),
+          };
         }
       }
-      if (parsedDar === null || (parsedDar && typeof parsedDar === 'object')) {
-        patch.dossierAutoRefresh = parsedDar;
+      const darValidation = validateDossierAutoRefreshPatchInput(parsedDar, {
+        isProjectOverride: scope === 'project',
+      });
+      if (!darValidation.ok) {
+        return {
+          ok: false,
+          statusCode: 400,
+          errorCode: 'invalid_request',
+          error: darValidation.error,
+          locale: resolveAppLocale(),
+        };
       }
+      patch.dossierAutoRefresh = darValidation.value;
     }
   }
 
@@ -8790,22 +8826,20 @@ export async function dispatchThread({
       workspacePath ||
       process.cwd();
 
-    const handleCodexStartupMeta = ({ threadId: tid, meta }) => {
+    let pendingStartupMeta = null;
+    let pendingDesktopUrlInfo = null;
+    const handleCodexStartupMeta = ({ threadId: tid, turnSeq: metaTurnSeq = 1, meta }) => {
       if (!tid || !meta || typeof meta !== 'object') return;
+      pendingStartupMeta = { meta, turnSeq: metaTurnSeq };
       mutateRegistry((freshReg) => {
         const freshT = freshReg.threads?.[tid];
         if (!freshT || getThreadEngineType(freshT) !== 'codex') return;
-        if (!freshT.codex || typeof freshT.codex !== 'object') freshT.codex = {};
-        if (meta.statusFile) freshT.codex.statusFile = String(meta.statusFile);
-        if (meta.runnerPid) freshT.codex.runnerPid = Number(meta.runnerPid) || 0;
-        if (meta.worktree?.used && meta.worktree?.topology === 'multi-repo' && meta.cwd) {
-          freshT.codex.worktreeTopology = 'multi-repo';
-          freshT.worktreePath = String(meta.cwd);
-        }
+        applyCodexStartupMetaToRecord(freshT, meta, metaTurnSeq);
       });
     };
     const handleCodexDesktopUrl = ({ threadId: tid, desktopUrl, sessionId: sid }) => {
       if (!tid) return;
+      pendingDesktopUrlInfo = { desktopUrl, sessionId: sid };
       mutateRegistry((freshReg) => {
         const freshT = freshReg.threads?.[tid];
         if (!freshT || getThreadEngineType(freshT) !== 'codex') return;
@@ -8947,6 +8981,18 @@ export async function dispatchThread({
       bucket: 'working',
       waitingReason: '',
     };
+    if (pendingStartupMeta?.meta) {
+      applyCodexStartupMetaToRecord(threadRecord, pendingStartupMeta.meta, pendingStartupMeta.turnSeq);
+    }
+    if (pendingDesktopUrlInfo) {
+      if (!threadRecord.codex || typeof threadRecord.codex !== 'object') threadRecord.codex = {};
+      if (pendingDesktopUrlInfo.desktopUrl) {
+        threadRecord.codex.desktopUrl = String(pendingDesktopUrlInfo.desktopUrl);
+      }
+      if (pendingDesktopUrlInfo.sessionId) {
+        threadRecord.codex.sessionId = String(pendingDesktopUrlInfo.sessionId);
+      }
+    }
 
     seenRunningThreadIds.add(threadId);
     mutateRegistry((freshReg) => {
@@ -10105,16 +10151,28 @@ async function syncSingleThreadRecord(
       stepIndex: liveAct.lastStepIndex,
     });
     const suppressedByManualCancel = isSuppressedByManualCancel(t, liveAct);
+    const codexHasCleanUnsyncedTurn =
+      liveAct.lastStepIndex >= 0
+        ? t.lastSyncedStepIndex !== liveAct.lastStepIndex
+        : Boolean(
+            ((t.codex?.exitCode !== null &&
+              t.codex?.exitCode !== undefined &&
+              Number(t.codex.exitCode) === 0) ||
+              liveAct.turnExitCode === 0) &&
+              !t.codex?.exitSignal &&
+              !liveAct.turnExitSignal &&
+              (!t.pushedToCoordinatorAt ||
+                (t.lastCompletedAt && t.lastCompletedAt > t.pushedToCoordinatorAt)),
+          );
     if (
       pendingAutoSyncIds &&
       !t.archived &&
       t.runState === 'RUN_STATE_IDLE' &&
       !t.codex?.abnormalExit &&
       !liveAct.hasTurnError &&
-      liveAct.lastStepIndex >= 0 &&
+      codexHasCleanUnsyncedTurn &&
       !suppressedByRebindBaseline &&
       !suppressedByManualCancel &&
-      t.lastSyncedStepIndex !== liveAct.lastStepIndex &&
       (wasRunning ||
         clearedCancelByNewTurn ||
         Boolean(t.codex?.exitedAt) ||
@@ -10506,7 +10564,7 @@ function shouldClearManualCancelOnLiveRunning(t, conv, liveAct = null) {
   return Number.isFinite(canceledMs) && Date.now() - canceledMs > MANUAL_CANCEL_FALLBACK_GRACE_MS;
 }
 
-function applySyncedThreadFieldsToFresh(
+export function applySyncedThreadFieldsToFresh(
   freshT,
   syncedT,
   initialPendingAt,
@@ -10538,6 +10596,55 @@ function applySyncedThreadFieldsToFresh(
   );
   const concurrentlyArchived = Boolean(wasArchivedOnDisk && !syncedT.archived);
 
+  // P0-3: Front-load Codex same-turn authoritative exit protection before any scalar/summary/bucket writes
+  const isCodexMerge =
+    getThreadEngineType(syncedT) === 'codex' || getThreadEngineType(freshT) === 'codex';
+  const freshCodexPre = freshT.codex && typeof freshT.codex === 'object' ? freshT.codex : {};
+  const syncedCodexPre = syncedT.codex && typeof syncedT.codex === 'object' ? syncedT.codex : null;
+  const freshCodexTurn = Number(freshCodexPre.turnSeq) || 1;
+  const syncedCodexTurn = Number(syncedCodexPre?.turnSeq) || 1;
+  const freshHasHigherCodexTurn = Boolean(
+    isCodexMerge && syncedCodexPre && freshCodexTurn > syncedCodexTurn,
+  );
+  const freshHasCleanAuthExit = Boolean(
+    isCodexMerge &&
+      freshCodexPre.exitCode !== null &&
+      freshCodexPre.exitCode !== undefined &&
+      Number(freshCodexPre.exitCode) === 0 &&
+      !freshCodexPre.exitSignal &&
+      !freshCodexPre.abnormalExit,
+  );
+  const freshHasSameTurnExit = Boolean(
+    isCodexMerge &&
+      freshCodexPre.exitedAt &&
+      Number(freshCodexPre.exitedTurnSeq || freshCodexTurn) === freshCodexTurn,
+  );
+  const syncedHasStaleSyntheticAbnormal = Boolean(
+    syncedCodexPre &&
+      Boolean(syncedCodexPre.abnormalExit) &&
+      (syncedCodexPre.exitCode === null || syncedCodexPre.exitCode === undefined) &&
+      !syncedCodexPre.exitSignal,
+  );
+  const concurrentlyExitedSameTurn = Boolean(
+    isCodexMerge &&
+      !wasArchivedOnDisk &&
+      !freshHasHigherCodexTurn &&
+      syncedCodexTurn === freshCodexTurn &&
+      freshT.runState === 'RUN_STATE_IDLE' &&
+      freshHasSameTurnExit &&
+      syncedT.runState === 'RUN_STATE_RUNNING',
+  );
+  const suppressStaleSyntheticAbnormal = Boolean(
+    isCodexMerge &&
+      !freshHasHigherCodexTurn &&
+      syncedCodexTurn === freshCodexTurn &&
+      freshHasCleanAuthExit &&
+      syncedHasStaleSyntheticAbnormal,
+  );
+  const protectFreshCodexExitState = Boolean(
+    freshHasHigherCodexTurn || concurrentlyExitedSameTurn || suppressStaleSyntheticAbnormal,
+  );
+
   if (initialPendingAt && !syncedT.pendingModelSwitch && freshPendingAt === initialPendingAt) {
     delete freshT.pendingModelSwitch;
   }
@@ -10561,23 +10668,27 @@ function applySyncedThreadFieldsToFresh(
     !hasConcurrentNewSwitch &&
     !concurrentlyCanceled &&
     !concurrentlyRestartedFromCancel &&
-    !concurrentlyRestarted
+    !concurrentlyRestarted &&
+    !protectFreshCodexExitState
   ) {
     freshT.runState = syncedT.runState;
   }
   if (
+    !protectFreshCodexExitState &&
     syncedT.lastCompletedAt &&
     (!freshT.lastCompletedAt || syncedT.lastCompletedAt > freshT.lastCompletedAt)
   ) {
     freshT.lastCompletedAt = syncedT.lastCompletedAt;
   }
-  if (syncedT.lastSummary) {
-    freshT.lastSummary = syncedT.lastSummary;
-  } else if (
-    String(freshT.lastSummary || '').startsWith('[Codex 异常退出]') &&
-    !syncedT.codex?.abnormalExit
-  ) {
-    freshT.lastSummary = '';
+  if (!protectFreshCodexExitState) {
+    if (syncedT.lastSummary) {
+      freshT.lastSummary = syncedT.lastSummary;
+    } else if (
+      String(freshT.lastSummary || '').startsWith('[Codex 异常退出]') &&
+      !syncedT.codex?.abnormalExit
+    ) {
+      freshT.lastSummary = '';
+    }
   }
   if (concurrentlyArchived) {
     freshT.archived = true;
@@ -10606,7 +10717,8 @@ function applySyncedThreadFieldsToFresh(
     !concurrentlyArchived &&
     !concurrentlyCanceled &&
     !concurrentlyRestartedFromCancel &&
-    !concurrentlyRestarted
+    !concurrentlyRestarted &&
+    !protectFreshCodexExitState
   ) {
     freshT.hasPendingBgTask = syncedT.hasPendingBgTask;
     freshT.activeTool = syncedT.activeTool;
@@ -10614,7 +10726,7 @@ function applySyncedThreadFieldsToFresh(
     freshT.bucket = syncedT.bucket;
     freshT.waitingReason = syncedT.waitingReason;
   }
-  if (!concurrentlyArchived && !concurrentlyRestarted) {
+  if (!concurrentlyArchived && !concurrentlyRestarted && !protectFreshCodexExitState) {
     freshT.stepsProgress = syncedT.stepsProgress;
     freshT.stepsList = syncedT.stepsList;
     freshT.toolStepCount = syncedT.toolStepCount;
@@ -10629,7 +10741,7 @@ function applySyncedThreadFieldsToFresh(
     freshT.dossierErrorCode = syncedT.dossierErrorCode;
     if (syncedT.dossierError) freshT.dossierError = syncedT.dossierError;
   }
-  if (syncedT.usage) {
+  if (syncedT.usage && !protectFreshCodexExitState) {
     freshT.usage = syncedT.usage;
   }
   if (concurrentlyArchived) {
@@ -10647,27 +10759,46 @@ function applySyncedThreadFieldsToFresh(
     !hasConcurrentNewSwitch &&
     !concurrentlyCanceled &&
     !concurrentlyRestartedFromCancel &&
-    !concurrentlyRestarted
+    !concurrentlyRestarted &&
+    !protectFreshCodexExitState
   ) {
     freshT.duration = syncedT.duration;
   }
-  if (getThreadEngineType(syncedT) === 'codex' || getThreadEngineType(freshT) === 'codex') {
+  if (isCodexMerge) {
     freshT.engine = 'codex';
-    const syncedCodex = syncedT.codex && typeof syncedT.codex === 'object' ? syncedT.codex : null;
-    if (syncedCodex) {
-      const freshCodex = freshT.codex && typeof freshT.codex === 'object' ? freshT.codex : {};
-      const syncedTurn = Number(syncedCodex.turnSeq) || 1;
-      const freshTurn = Number(freshCodex.turnSeq) || 1;
-      if (freshTurn > syncedTurn) {
-        if (syncedCodex.sessionId && !freshCodex.sessionId) {
-          freshCodex.sessionId = syncedCodex.sessionId;
+    if (syncedCodexPre) {
+      if (freshHasHigherCodexTurn) {
+        if (syncedCodexPre.sessionId && !freshCodexPre.sessionId) {
+          freshCodexPre.sessionId = syncedCodexPre.sessionId;
         }
-        freshT.codex = freshCodex;
+        freshT.codex = freshCodexPre;
+      } else if (concurrentlyExitedSameTurn || suppressStaleSyntheticAbnormal) {
+        // Preserve fresh authoritative exit state; only backfill additive non-empty metadata
+        freshT.codex = {
+          ...freshCodexPre,
+          sessionId: freshCodexPre.sessionId || syncedCodexPre.sessionId || '',
+          desktopUrl: freshCodexPre.desktopUrl || syncedCodexPre.desktopUrl || '',
+          statusFile: freshCodexPre.statusFile || syncedCodexPre.statusFile || '',
+          sourceEventsFile: freshCodexPre.sourceEventsFile || syncedCodexPre.sourceEventsFile || '',
+          finalFile: freshCodexPre.finalFile || syncedCodexPre.finalFile || '',
+          worktreeTopology: freshCodexPre.worktreeTopology || syncedCodexPre.worktreeTopology || '',
+          runnerPid: Number(freshCodexPre.runnerPid) || Number(syncedCodexPre.runnerPid) || 0,
+          sourceTurnSeq:
+            Number(freshCodexPre.sourceTurnSeq) || Number(syncedCodexPre.sourceTurnSeq) || freshCodexTurn,
+        };
       } else {
         freshT.codex = {
-          ...freshCodex,
-          ...syncedCodex,
-          sessionId: syncedCodex.sessionId || freshCodex.sessionId || '',
+          ...freshCodexPre,
+          ...syncedCodexPre,
+          sessionId: syncedCodexPre.sessionId || freshCodexPre.sessionId || '',
+          desktopUrl: syncedCodexPre.desktopUrl || freshCodexPre.desktopUrl || '',
+          statusFile: syncedCodexPre.statusFile || freshCodexPre.statusFile || '',
+          sourceEventsFile: syncedCodexPre.sourceEventsFile || freshCodexPre.sourceEventsFile || '',
+          finalFile: syncedCodexPre.finalFile || freshCodexPre.finalFile || '',
+          worktreeTopology: syncedCodexPre.worktreeTopology || freshCodexPre.worktreeTopology || '',
+          runnerPid: Number(syncedCodexPre.runnerPid) || Number(freshCodexPre.runnerPid) || 0,
+          sourceTurnSeq:
+            Number(syncedCodexPre.sourceTurnSeq) || Number(freshCodexPre.sourceTurnSeq) || freshCodexTurn,
         };
       }
     }
@@ -11255,9 +11386,15 @@ async function syncThreadsImpl({
         const syncRes = await syncCompletionToCoordinator({ threadId: tid, force: false });
         if (syncRes?.ok) {
           seenRunningThreadIds.delete(tid);
+        } else if (
+          syncRes &&
+          syncRes.reason !== 'waiting_on_background_task' &&
+          syncRes.reason !== 'no_coordinator_bound'
+        ) {
+          logCodexSyncDiagnostic('auto-sync', tid, `non-ok reason=${syncRes.reason || 'unknown'}`);
         }
-      } catch {
-        // Non-fatal; next poll or PreInvocation can retry
+      } catch (err) {
+        logCodexSyncDiagnostic('auto-sync', tid, `error=${err?.message || err}`);
       } finally {
         autoSyncInFlight.delete(tid);
       }
@@ -11292,7 +11429,9 @@ async function syncThreadsImpl({
     pendingDossierFinalizeIds.length > 0
   ) {
     if (backgroundSideEffects) {
-      runSideEffects().catch(() => {});
+      runSideEffects().catch((err) => {
+        logCodexSyncDiagnostic('side-effects', 'batch', `error=${err?.message || err}`);
+      });
     } else {
       await runSideEffects();
     }
@@ -11484,6 +11623,25 @@ async function syncThreadsImpl({
     ? buildStateTasksPayload(latestCtx, scope.scopeKey, decoratedList)
     : { tasks: [], tasksDigest: '0:0:empty', archivedTasksCount: 0 };
 
+  let coordReportSummary = null;
+  if (!allWorkspaces && scope.scopeKey) {
+    try {
+      if (latestCoord?.conversationId) {
+        coordReportSummary = getActiveCoordinatorReportSummary(latestCoord.conversationId, {
+          baseDir: workspacePathResolved,
+        });
+      }
+      enrichThreadsWithReportsAndCoordBriefs(decoratedList, {
+        coordSummary: coordReportSummary,
+        baseDir: workspacePathResolved,
+        cacheOnly: Boolean(archivedOnly),
+        maxLiveActiveScans: archivedOnly ? 0 : 12,
+      });
+    } catch {
+      // Non-fatal: report/brief enrichment must never block state sync
+    }
+  }
+
   const liveCurrentBranch =
     scope.info?.currentBranch && scope.info.currentBranch !== 'HEAD'
       ? String(scope.info.currentBranch).trim()
@@ -11513,6 +11671,8 @@ async function syncThreadsImpl({
     coordinator: decoratedCoordinator,
     coordinatorTurnStamp,
     coordinatorLive,
+    latestCoordReport: coordReportSummary?.latestReport || null,
+    coordReportCount: Number(coordReportSummary?.reportCount) || 0,
     threads: decoratedList,
     tasks: tasksPayload.tasks,
     tasksDigest: tasksPayload.tasksDigest,
@@ -11935,6 +12095,25 @@ export function buildCachedStateSnapshot({
     ? buildStateTasksPayload(scopeCtx, scopeKey, decoratedList)
     : { tasks: [], tasksDigest: '0:0:empty', archivedTasksCount: 0 };
 
+  let cachedCoordReportSummary = null;
+  if (scopeKey) {
+    try {
+      if (coordinator?.conversationId) {
+        cachedCoordReportSummary = getActiveCoordinatorReportSummary(coordinator.conversationId, {
+          baseDir: workspacePathResolved,
+        });
+      }
+      enrichThreadsWithReportsAndCoordBriefs(decoratedList, {
+        coordSummary: cachedCoordReportSummary,
+        baseDir: workspacePathResolved,
+        cacheOnly: true,
+        maxLiveActiveScans: 0,
+      });
+    } catch {
+      // Non-fatal
+    }
+  }
+
   let cachedCurrentBranch = '';
   if (scopeKey && hasGitRepo) {
     const headProbe = readCurrentBranchPureFs(
@@ -11974,6 +12153,8 @@ export function buildCachedStateSnapshot({
     coordinator: decoratedCoordinator,
     coordinatorTurnStamp,
     coordinatorLive,
+    latestCoordReport: cachedCoordReportSummary?.latestReport || null,
+    coordReportCount: Number(cachedCoordReportSummary?.reportCount) || 0,
     threads: decoratedList,
     tasks: tasksPayload.tasks,
     tasksDigest: tasksPayload.tasksDigest,
@@ -14592,6 +14773,8 @@ export async function sendThreadMessage({
         codexDeps && typeof codexDeps === 'object'
           ? createCodexEngineAdapter(codexDeps)
           : getDefaultCodexAdapter();
+      let pendingFollowUpStartupMeta = null;
+      let pendingFollowUpDesktopUrlInfo = null;
       const resumeOut = await codexAdapter.sendMessage({
         thread: latestThread,
         deliveredText,
@@ -14604,18 +14787,18 @@ export async function sendThreadMessage({
         reasoningEffort: reasoningEffort || '',
         workDir: latestWorkDir,
         settingsCodex: effectiveCodexCfg,
-        onStartupMeta: ({ threadId: tid, meta }) => {
+        onStartupMeta: ({ threadId: tid, turnSeq: metaTurnSeq = 0, meta }) => {
           if (!tid || !meta || typeof meta !== 'object') return;
+          pendingFollowUpStartupMeta = { meta, turnSeq: metaTurnSeq };
           mutateRegistry((freshReg) => {
             const freshT = freshReg.threads?.[tid];
             if (!freshT || getThreadEngineType(freshT) !== 'codex') return;
-            if (!freshT.codex || typeof freshT.codex !== 'object') freshT.codex = {};
-            if (meta.statusFile) freshT.codex.statusFile = String(meta.statusFile);
-            if (meta.runnerPid) freshT.codex.runnerPid = Number(meta.runnerPid) || 0;
+            applyCodexStartupMetaToRecord(freshT, meta, metaTurnSeq);
           });
         },
         onDesktopUrl: ({ threadId: tid, desktopUrl, sessionId: sid }) => {
           if (!tid) return;
+          pendingFollowUpDesktopUrlInfo = { desktopUrl, sessionId: sid };
           mutateRegistry((freshReg) => {
             const freshT = freshReg.threads?.[tid];
             if (!freshT || getThreadEngineType(freshT) !== 'codex') return;
@@ -14638,12 +14821,20 @@ export async function sendThreadMessage({
         now,
         (freshT) => {
           freshT.engine = 'codex';
+          const prevTurnSeq = Number(freshT.codex?.turnSeq) || 1;
+          const prevSourceTurnSeq = Number(freshT.codex?.sourceTurnSeq) || prevTurnSeq;
+          const keepNewTurnMeta = prevSourceTurnSeq === Number(resumeOut.turnSeq);
           freshT.codex = {
             ...(freshT.codex || {}),
             ...(resumeOut.backend ? { backend: resumeOut.backend } : {}),
             ...(typeof resumeOut.fast === 'boolean' ? { fast: resumeOut.fast } : {}),
             desktopUrl: resumeOut.desktopUrl || freshT.codex?.desktopUrl || buildCodexDesktopUrl(resumeOut.sessionId || freshT.codex?.sessionId || ''),
             sessionId: resumeOut.sessionId || freshT.codex?.sessionId || '',
+            statusFile: keepNewTurnMeta ? freshT.codex?.statusFile || '' : '',
+            sourceEventsFile: keepNewTurnMeta ? freshT.codex?.sourceEventsFile || '' : '',
+            finalFile: keepNewTurnMeta ? freshT.codex?.finalFile || '' : '',
+            runnerPid: keepNewTurnMeta ? Number(freshT.codex?.runnerPid) || 0 : 0,
+            sourceTurnSeq: resumeOut.turnSeq,
             pid: resumeOut.pid,
             pidStartedAt: resumeOut.pidStartedAt,
             spawnCommand: resumeOut.spawnCommand,
@@ -14657,15 +14848,30 @@ export async function sendThreadMessage({
             exitCode: null,
             exitSignal: '',
             lastError: '',
+            errorKind: '',
             abnormalExit: false,
             abnormalAlerted: false,
           };
+          if (pendingFollowUpStartupMeta?.meta) {
+            applyCodexStartupMetaToRecord(
+              freshT,
+              pendingFollowUpStartupMeta.meta,
+              pendingFollowUpStartupMeta.turnSeq || resumeOut.turnSeq,
+            );
+          }
+          if (pendingFollowUpDesktopUrlInfo) {
+            if (pendingFollowUpDesktopUrlInfo.desktopUrl) {
+              freshT.codex.desktopUrl = String(pendingFollowUpDesktopUrlInfo.desktopUrl);
+            }
+            if (pendingFollowUpDesktopUrlInfo.sessionId) {
+              freshT.codex.sessionId = String(pendingFollowUpDesktopUrlInfo.sessionId);
+            }
+          }
           if (resumeOut.modelDisplayName) freshT.modelDisplayName = resumeOut.modelDisplayName;
           if (resumeOut.resolvedModel) freshT.resolvedModel = resumeOut.resolvedModel;
           delete freshT.pendingModelSwitch;
-          if (String(freshT.lastSummary || '').startsWith('[Codex 异常退出]')) {
-            freshT.lastSummary = '';
-          }
+          // P0-2: Clear prior turn summary on Codex follow-up so an empty-body next turn never replays stale Turn N-1 summary
+          freshT.lastSummary = '';
         },
         normalizedQuotes,
         persistedAttachments,
@@ -15343,9 +15549,104 @@ function isSuppressedByRebindBaseline(t, completion) {
   return false;
 }
 
+const codexSyncDiagLastAt = new Map();
+
+function logCodexSyncDiagnostic(scope, threadId, detail) {
+  const key = `${scope}:${threadId || 'unknown'}`;
+  const nowMs = Date.now();
+  const prev = codexSyncDiagLastAt.get(key) || 0;
+  if (nowMs - prev < 60_000) return;
+  codexSyncDiagLastAt.set(key, nowMs);
+  if (codexSyncDiagLastAt.size > 256) {
+    const oldestKey = codexSyncDiagLastAt.keys().next().value;
+    if (oldestKey) codexSyncDiagLastAt.delete(oldestKey);
+  }
+  try {
+    process.stderr.write(`[apt ${scope}] thread=${threadId || 'unknown'} ${detail}\n`);
+  } catch {
+    // ignore stderr write failures
+  }
+}
+
+function applyCodexStartupMetaToRecord(targetThread, meta, turnSeq = 0) {
+  if (!targetThread || !meta || typeof meta !== 'object') return false;
+  if (!targetThread.codex || typeof targetThread.codex !== 'object') {
+    targetThread.codex = {};
+  }
+  let changed = false;
+  const curTurn = Number(targetThread.codex.turnSeq) || 1;
+  if (turnSeq && Number(turnSeq) < curTurn) return false;
+  const statusFile = String(meta.statusFile || '').trim();
+  if (statusFile && targetThread.codex.statusFile !== statusFile) {
+    targetThread.codex.statusFile = statusFile;
+    changed = true;
+  }
+  const sourceEventsFile = String(meta.eventsFile || meta.sourceEventsFile || '').trim();
+  if (sourceEventsFile && targetThread.codex.sourceEventsFile !== sourceEventsFile) {
+    targetThread.codex.sourceEventsFile = sourceEventsFile;
+    changed = true;
+  }
+  const finalFile = String(meta.finalFile || meta.sourceFinalFile || meta.final || '').trim();
+  if (finalFile && targetThread.codex.finalFile !== finalFile) {
+    targetThread.codex.finalFile = finalFile;
+    changed = true;
+  }
+  const runnerPid = Number(meta.runnerPid) || 0;
+  if (runnerPid > 0 && targetThread.codex.runnerPid !== runnerPid) {
+    targetThread.codex.runnerPid = runnerPid;
+    changed = true;
+  }
+  const effectiveTurnSeq = Number(turnSeq) || curTurn;
+  if (effectiveTurnSeq > 0 && targetThread.codex.sourceTurnSeq !== effectiveTurnSeq) {
+    targetThread.codex.sourceTurnSeq = effectiveTurnSeq;
+    changed = true;
+  }
+  const hasWorktreeFlag =
+    typeof meta.worktreeUsed === 'boolean' || meta.worktree?.used !== undefined;
+  if (hasWorktreeFlag) {
+    const wtUsed =
+      typeof meta.worktreeUsed === 'boolean' ? meta.worktreeUsed : Boolean(meta.worktree?.used);
+    if (targetThread.codex.worktreeUsed !== wtUsed) {
+      targetThread.codex.worktreeUsed = wtUsed;
+      changed = true;
+    }
+    if (wtUsed && meta.worktree?.topology === 'multi-repo' && meta.cwd) {
+      targetThread.codex.worktreeTopology = 'multi-repo';
+      targetThread.worktreePath = String(meta.cwd);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function buildCodexMinimalCompletionFallback(thread) {
+  const exitCode =
+    thread?.codex?.exitCode !== null && thread?.codex?.exitCode !== undefined
+      ? Number(thread.codex.exitCode)
+      : 0;
+  const turnSeq = Math.max(1, Number(thread?.codex?.turnSeq) || 1);
+  const lines = [
+    `Codex 线程第 ${turnSeq} 轮已正常退出（exitCode=${exitCode}），但未采集到最终正文输出。`,
+  ];
+  if (thread?.codex?.statusFile) lines.push(`- 状态文件：\`${thread.codex.statusFile}\``);
+  if (thread?.codex?.finalFile) lines.push(`- 最终报告文件：\`${thread.codex.finalFile}\``);
+  if (thread?.codex?.sourceEventsFile) {
+    lines.push(`- 原始事件流：\`${thread.codex.sourceEventsFile}\``);
+  }
+  const aptEvents = getCodexEventsPath(thread);
+  if (aptEvents) lines.push(`- APT 事件流：\`${aptEvents}\``);
+  lines.push('- 请查看上述产物文件或调用 `get_thread_detail` 核查详情。');
+  return {
+    fullReport: lines.join('\n'),
+    cardSummary: `Codex 线程第 ${turnSeq} 轮已正常退出（exitCode=${exitCode}，无正文输出）`,
+  };
+}
+
 async function handleCodexTurnExit({ threadId, turnSeq = 0, code = null, signal = '', endedAt = '', statusMeta = null }) {
   const db = openStoreDb();
   const exitIso = endedAt || new Date().toISOString();
+  const cleanByStatus = !signal && isWorkerDispatchStatusCleanSuccess(statusMeta);
+  const effectiveCode = (code === null || code === undefined) && cleanByStatus ? 0 : code;
   const applyExitUpdate = () => {
     let foundThread = null;
     updateThreadFieldsOptimistic(
@@ -15359,30 +15660,28 @@ async function handleCodexTurnExit({ threadId, turnSeq = 0, code = null, signal 
         if (!freshT.codex || typeof freshT.codex !== 'object') {
           freshT.codex = {};
         }
+        const effectiveTurn = Number(turnSeq) || curTurn;
         freshT.codex.exitedAt = exitIso;
-        freshT.codex.exitedTurnSeq = Number(turnSeq) || curTurn;
-        freshT.codex.exitCode = code === null || code === undefined ? null : Number(code);
+        freshT.codex.exitedTurnSeq = effectiveTurn;
+        freshT.codex.exitCode =
+          effectiveCode === null || effectiveCode === undefined ? null : Number(effectiveCode);
         freshT.codex.exitSignal = String(signal || '');
 
+        if (statusMeta && typeof statusMeta === 'object') {
+          applyCodexStartupMetaToRecord(freshT, statusMeta, effectiveTurn);
+          if (statusMeta.sessionId) freshT.codex.sessionId = String(statusMeta.sessionId);
+          if (statusMeta.desktopUrl) freshT.codex.desktopUrl = String(statusMeta.desktopUrl);
+          if (statusMeta.errorKind) freshT.codex.errorKind = String(statusMeta.errorKind);
+          if (typeof statusMeta.serviceTierVerified === 'boolean') {
+            freshT.codex.serviceTierVerified = statusMeta.serviceTierVerified;
+          }
+        }
         const act = peekCodexLiveActivity(freshT, {
           overrideEventsPath: getCodexEventsPath(freshT),
           runState: 'RUN_STATE_IDLE',
         });
         if (act.codexSessionId) {
           freshT.codex.sessionId = act.codexSessionId;
-        }
-        if (statusMeta && typeof statusMeta === 'object') {
-          if (statusMeta.sessionId) freshT.codex.sessionId = String(statusMeta.sessionId);
-          if (statusMeta.desktopUrl) freshT.codex.desktopUrl = String(statusMeta.desktopUrl);
-          if (statusMeta.statusFile) freshT.codex.statusFile = String(statusMeta.statusFile);
-          if (statusMeta.errorKind) freshT.codex.errorKind = String(statusMeta.errorKind);
-          if (typeof statusMeta.serviceTierVerified === 'boolean') {
-            freshT.codex.serviceTierVerified = statusMeta.serviceTierVerified;
-          }
-          if (statusMeta.worktree?.used && statusMeta.worktree?.topology === 'multi-repo' && statusMeta.cwd) {
-            freshT.codex.worktreeTopology = 'multi-repo';
-            freshT.worktreePath = String(statusMeta.cwd);
-          }
         }
         if (!freshT.codex.desktopUrl && freshT.codex.sessionId) {
           freshT.codex.desktopUrl = buildCodexDesktopUrl(freshT.codex.sessionId);
@@ -15403,9 +15702,9 @@ async function handleCodexTurnExit({ threadId, turnSeq = 0, code = null, signal 
         const failed =
           !freshT.canceledAt &&
           (Boolean(act.hasTurnError) ||
-            (code !== null && code !== undefined && Number(code) !== 0) ||
+            (effectiveCode !== null && effectiveCode !== undefined && Number(effectiveCode) !== 0) ||
             Boolean(signal) ||
-            ((code === null || code === undefined) && !hasCompletedInTurn));
+            ((effectiveCode === null || effectiveCode === undefined) && !hasCompletedInTurn));
         if (failed) {
           freshT.codex.abnormalExit = true;
           const stderrTail = readCodexTurnStderrTail(
@@ -15437,6 +15736,7 @@ async function handleCodexTurnExit({ threadId, turnSeq = 0, code = null, signal 
         } else if (!freshT.canceledAt) {
           freshT.codex.abnormalExit = false;
           freshT.codex.lastError = '';
+          freshT.codex.errorKind = '';
           freshT.lastCompletedAt = act.turnCompletedAtInCurrentTurn || exitIso;
           if (act.lastSummary) {
             freshT.lastSummary = act.lastSummary;
@@ -15489,7 +15789,7 @@ async function handleCodexTurnExit({ threadId, turnSeq = 0, code = null, signal 
   if (isTaskDossierRefreshThread(latestT)) {
     await finalizeTaskDossierRefreshThread({
       threadId: latestT.threadId,
-      exitCode: code,
+      exitCode: effectiveCode,
       exitSignal: signal,
       canceled: Boolean(latestT.canceledAt || latestT.dossierCancelRequestedAt),
     }).catch(() => {});
@@ -15502,22 +15802,24 @@ async function handleCodexTurnExit({ threadId, turnSeq = 0, code = null, signal 
     }
     return;
   }
-  if ((code !== null && code !== undefined && Number(code) === 0) || latestT.lastCompletedAt) {
-    const comp = getDefaultCodexAdapter().extractCompletion(latestT);
-    if (comp.fullReport || latestT.lastSummary) {
-      await syncCompletionToCoordinator({ threadId, force: false }).catch(() => {});
+  if (
+    (effectiveCode !== null && effectiveCode !== undefined && Number(effectiveCode) === 0 && !signal) ||
+    latestT.lastCompletedAt
+  ) {
+    try {
+      const syncRes = await syncCompletionToCoordinator({ threadId, force: false });
+      if (
+        syncRes &&
+        syncRes.ok === false &&
+        syncRes.reason !== 'no_coordinator_bound' &&
+        syncRes.reason !== 'waiting_on_background_task'
+      ) {
+        logCodexSyncDiagnostic('codex-exit-sync', threadId, `non-ok reason=${syncRes.reason || 'unknown'}`);
+      }
+    } catch (syncErr) {
+      logCodexSyncDiagnostic('codex-exit-sync', threadId, `error=${syncErr?.message || syncErr}`);
     }
   }
-}
-
-function buildDossierCandidatePreview(content, maxChars = 400) {
-  const clean = String(content || '')
-    .replace(/\r?\n/g, '\n')
-    .replace(/\u00b7+/g, '-')
-    .trim();
-  if (!clean) return '';
-  if (clean.length <= maxChars) return clean;
-  return `${clean.slice(0, Math.max(1, maxChars - 3)).trimEnd()}...`;
 }
 
 export function extractSideThreadRawOutput(thread, transcriptPath = '') {
@@ -15785,7 +16087,27 @@ export async function finalizeTaskDossierRefreshThread({
     let candidateSha256 = '';
     let candidateBytes = 0;
     let candidatePreview = '';
+    let reviewSummary = '';
     let updatedTaskAfterWrite = targetTask;
+
+    const effCfg = getEffectiveDossierAutoRefreshSettings(scopeKey, baseDir);
+    const requireReview = Boolean(effCfg?.requireReview);
+    const triggerSource = normalizeDossierTriggerSource(freshT.dossierRefreshTriggerSource);
+    const refreshMode =
+      triggerSource === 'auto'
+        ? String(effCfg?.mode || DOSSIER_AUTO_REFRESH_DEFAULTS.mode)
+        : 'manual';
+    const cachedModel = freshT.conversationId ? threadModelCache.get(freshT.conversationId) : null;
+    const refreshModel = sanitizeModelDisplayText(
+      freshT.modelDisplayName ||
+        cachedModel?.modelDisplayName ||
+        freshT.codex?.model ||
+        freshT.resolvedModel ||
+        cachedModel?.resolvedModel ||
+        freshT.modelEnum ||
+        freshT.model ||
+        (isCodex ? 'codex' : ''),
+    ).replace(/\u00b7+/g, '-');
 
     const effectiveForcedCode = String(forcedErrorCode || freshT.dossierErrorCode || '').trim();
     const effectiveForcedError = String(forcedError || freshT.dossierError || '').trim();
@@ -15852,38 +16174,84 @@ export async function finalizeTaskDossierRefreshThread({
           candidateSha256 = extracted.sha256;
           candidateBytes = extracted.byteSize;
           candidatePreview = buildDossierCandidatePreview(extracted.content);
+          reviewSummary = buildDossierReviewSummary(
+            rawOut.rawText,
+            extracted.content,
+            freshT.lastSummary || '',
+          );
           const expectedBaseSha256 =
-            freshT.dossierBaseSha256 !== undefined ? String(freshT.dossierBaseSha256) : '';
-          try {
-            const writeRes = updateTaskDossierSection({
-              db,
-              task: targetTask,
-              baseDir,
-              repoRoot,
-              scopeKey,
-              briefPath,
-              section: 'full',
-              mode: 'replace',
-              content: extracted.content,
-              expectedBaseSha256,
-              nowIso,
-            });
-            if (writeRes.conflict) {
-              finalStatus = 'conflict';
-              currentSha256 = writeRes.currentSha256;
-              errorCode = 'dossier_conflict';
-              errorMessage = 'Task dossier changed on disk while background refresh was running.';
+            freshT.dossierBaseSha256 !== undefined
+              ? String(freshT.dossierBaseSha256).trim().toLowerCase()
+              : '';
+          const diskShaNow = readCurrentDiskSha();
+
+          if (requireReview) {
+            if (
+              (diskShaNow && candidateSha256 === diskShaNow) ||
+              (expectedBaseSha256 && candidateSha256 === expectedBaseSha256)
+            ) {
+              finalStatus = 'ok';
+              currentSha256 = diskShaNow;
+              cleanupTaskDossierDraftFiles({
+                stateDir: getStateDir(),
+                scopeKey,
+                task: targetTask,
+              });
             } else {
-              finalStatus = 'applied';
-              currentSha256 = writeRes.dossier.contentSha256;
-              appliedAt = nowIso;
-              updatedTaskAfterWrite = writeRes.task || targetTask;
+              try {
+                writeTaskDossierPendingDraft({
+                  stateDir: getStateDir(),
+                  scopeKey,
+                  task: targetTask,
+                  content: extracted.content,
+                  candidateSha256,
+                });
+                finalStatus = 'pending_review';
+                currentSha256 = diskShaNow;
+              } catch (draftErr) {
+                finalStatus = 'failed';
+                errorCode = draftErr?.code || 'draft_write_failed';
+                errorMessage = draftErr?.message || 'Failed to stage pending review draft.';
+                currentSha256 = diskShaNow;
+              }
             }
-          } catch (writeErr) {
-            finalStatus = 'failed';
-            errorCode = writeErr?.code || 'dossier_write_failed';
-            errorMessage = writeErr?.message || 'Failed to write updated dossier.';
-            currentSha256 = readCurrentDiskSha();
+          } else {
+            try {
+              const writeRes = updateTaskDossierSection({
+                db,
+                task: targetTask,
+                baseDir,
+                repoRoot,
+                scopeKey,
+                briefPath,
+                section: 'full',
+                mode: 'replace',
+                content: extracted.content,
+                expectedBaseSha256,
+                nowIso,
+              });
+              if (writeRes.conflict) {
+                finalStatus = 'conflict';
+                currentSha256 = writeRes.currentSha256;
+                errorCode = 'dossier_conflict';
+                errorMessage = 'Task dossier changed on disk while background refresh was running.';
+              } else {
+                finalStatus = 'applied';
+                currentSha256 = writeRes.dossier.contentSha256;
+                appliedAt = nowIso;
+                updatedTaskAfterWrite = writeRes.task || targetTask;
+                cleanupTaskDossierDraftFiles({
+                  stateDir: getStateDir(),
+                  scopeKey,
+                  task: targetTask,
+                });
+              }
+            } catch (writeErr) {
+              finalStatus = 'failed';
+              errorCode = writeErr?.code || 'dossier_write_failed';
+              errorMessage = writeErr?.message || 'Failed to write updated dossier.';
+              currentSha256 = readCurrentDiskSha();
+            }
           }
         }
       }
@@ -15891,6 +16259,8 @@ export async function finalizeTaskDossierRefreshThread({
 
     const statusSummaryMap = {
       applied: '[任务档案刷新] 已完成并自动写入',
+      ok: '[任务档案刷新] 内容无差异，无需更新',
+      pending_review: '[任务档案刷新] 已生成候选草稿，等待人工审核',
       conflict: '[任务档案刷新] 检测到盘面冲突，待确认覆盖',
       failed: `[任务档案刷新失败] ${errorMessage || errorCode || 'unknown'}`,
       canceled: '[任务档案刷新] 已取消',
@@ -15919,16 +16289,27 @@ export async function finalizeTaskDossierRefreshThread({
       { nowIso },
     );
 
+    const keepsCandidate = Boolean(
+      candidateSha256 &&
+        (finalStatus === 'applied' ||
+          finalStatus === 'conflict' ||
+          finalStatus === 'pending_review'),
+    );
     const nextRefreshRecord = {
       status: finalStatus,
+      mode: refreshMode,
       threadId: freshT.threadId,
       localId: getThreadDisplayId(freshT) || freshT.localId || freshT.threadId,
       conversationId: freshT.conversationId || '',
       engine: isCodex ? 'codex' : 'antigravity',
-      triggerSource: freshT.dossierRefreshTriggerSource === 'auto' ? 'auto' : 'manual',
+      model: refreshModel,
+      summary: reviewSummary,
+      triggerSource,
       autoReason: String(freshT.dossierRefreshAutoReason || ''),
       startedAt: String(freshT.dossierRefreshStartedAt || freshT.createdAt || nowIso),
       finishedAt: nowIso,
+      generatedAt: nowIso,
+      updatedAt: nowIso,
       baseSha256: String(freshT.dossierBaseSha256 || ''),
       currentSha256,
       appliedAt,
@@ -15936,18 +16317,11 @@ export async function finalizeTaskDossierRefreshThread({
       error: errorMessage,
       activeTool: '',
       toolStepCount: Number(nextThreadOut?.thread?.toolStepCount ?? freshT.toolStepCount) || 0,
-      hasCandidate: Boolean(
-        candidateSha256 && (finalStatus === 'applied' || finalStatus === 'conflict'),
-      ),
-      candidateBytes:
-        candidateSha256 && (finalStatus === 'applied' || finalStatus === 'conflict')
-          ? candidateBytes
-          : 0,
-      candidatePreview:
-        candidateSha256 && (finalStatus === 'applied' || finalStatus === 'conflict')
-          ? candidatePreview
-          : '',
+      hasCandidate: keepsCandidate,
+      candidateBytes: keepsCandidate ? candidateBytes : 0,
+      candidatePreview: keepsCandidate ? candidatePreview : '',
       candidateSha256: candidateSha256 || '',
+      requireReview,
       dismissedAt: '',
     };
 
@@ -16041,21 +16415,23 @@ export async function probeTaskDossierRefreshThread(threadId) {
         targetTask?.lastDossierRefresh?.status === 'running' &&
         targetTask.lastDossierRefresh.threadId === t.threadId
       ) {
-        const healedStatus = String(t.dossierRefreshStatus || 'failed').trim();
-        const coord = t.workspaceKey ? queryCoordinatorByScope(db, t.workspaceKey) : null;
+        const origStatus = String(t.dossierRefreshStatus || 'failed').trim();
+        let healedStatus = origStatus;
+        const effScope = t.workspaceKey || targetTask.workspaceKey || '';
+        const coord = effScope ? queryCoordinatorByScope(db, effScope) : null;
         const baseDir =
           t.repoRoot ||
           t.workspacePath ||
           coord?.repoRoot ||
           coord?.workspacePath ||
-          (isFilesystemPathKey(t.workspaceKey || '') ? t.workspaceKey : '') ||
+          (isFilesystemPathKey(effScope) ? effScope : '') ||
           '';
         let diskSha = '';
         try {
           const loc = resolveTaskDossierLocation({
             task: targetTask,
             baseDir,
-            scopeKey: t.workspaceKey || targetTask.workspaceKey || '',
+            scopeKey: effScope,
             briefPathOverride: t.dossierRefreshBriefPath || targetTask.briefPath || '',
           });
           if (loc.exists && loc.byteSize <= TASK_DOSSIER_MAX_BYTES) {
@@ -16064,47 +16440,145 @@ export async function probeTaskDossierRefreshThread(threadId) {
         } catch {
           diskSha = String(targetTask.lastDossierRefresh.currentSha256 || '');
         }
+        const effCfg = getEffectiveDossierAutoRefreshSettings(effScope, baseDir);
+        const requireReview = Boolean(effCfg?.requireReview);
         const finishedAt = String(
           t.dossierRefreshFinishedAt || t.archivedAt || t.updatedAt || new Date().toISOString(),
         );
-        const hasCand = Boolean(
-          t.dossierCandidateSha256 && (healedStatus === 'applied' || healedStatus === 'conflict'),
-        );
+        let candSha = String(t.dossierCandidateSha256 || '').trim().toLowerCase();
         let candBytes = 0;
         let candPreview = '';
-        if (hasCand) {
+        let reviewSummary = '';
+        let extractedCand = null;
+        if (
+          healedStatus === 'pending_review' ||
+          healedStatus === 'applied' ||
+          healedStatus === 'conflict' ||
+          healedStatus === 'ok'
+        ) {
           try {
             const rawOut = extractSideThreadRawOutput(t);
             const ext = extractDossierBlockFromText(rawOut?.rawText || '');
             if (ext.ok) {
+              extractedCand = ext;
+              if (!candSha) candSha = ext.sha256;
               candBytes = ext.byteSize;
               candPreview = buildDossierCandidatePreview(ext.content);
+              reviewSummary = buildDossierReviewSummary(
+                rawOut?.rawText || '',
+                ext.content,
+                t.lastSummary || '',
+              );
             }
           } catch {
             // Non-fatal candidate fallback
           }
         }
+        const effStateDir = getStateDir();
+        const baseSha = String(t.dossierBaseSha256 ?? targetTask.lastDossierRefresh?.baseSha256 ?? '')
+          .trim()
+          .toLowerCase();
+        // P3-2: Preserve historical `applied` status even if requireReview was later enabled.
+        // P2-2: Only `pending_review` undergoes no-op dedup (`candidate === disk || candidate === base`) or draft healing.
+        if (healedStatus === 'pending_review') {
+          if (
+            requireReview &&
+            ((diskSha && candSha && diskSha === candSha) ||
+              (baseSha && candSha && baseSha === candSha))
+          ) {
+            healedStatus = 'ok';
+            cleanupTaskDossierDraftFiles({ stateDir: effStateDir, scopeKey: effScope, task: targetTask });
+          } else if (extractedCand?.ok && effStateDir) {
+            try {
+              const existingDraft = readTaskDossierPendingDraft({
+                stateDir: effStateDir,
+                scopeKey: effScope,
+                task: targetTask,
+                expectedCandidateSha256: extractedCand.sha256,
+              });
+              if (!existingDraft.valid) {
+                writeTaskDossierPendingDraft({
+                  stateDir: effStateDir,
+                  scopeKey: effScope,
+                  task: targetTask,
+                  content: extractedCand.content,
+                  candidateSha256: extractedCand.sha256,
+                });
+              }
+              candSha = extractedCand.sha256;
+            } catch {
+              // Best-effort draft heal
+            }
+          }
+        }
+        if (healedStatus !== origStatus) {
+          try {
+            updateThreadFieldsOptimistic(
+              db,
+              t.threadId,
+              { dossierRefreshStatus: healedStatus },
+              { nowIso: finishedAt },
+            );
+          } catch {
+            // Ignore non-fatal thread status alignment error
+          }
+        }
+        const hasCand = Boolean(
+          candSha &&
+            (healedStatus === 'applied' ||
+              healedStatus === 'conflict' ||
+              healedStatus === 'pending_review'),
+        );
+        const triggerSource = normalizeDossierTriggerSource(
+          t.dossierRefreshTriggerSource || targetTask.lastDossierRefresh?.triggerSource,
+        );
+        const healedModel = sanitizeModelDisplayText(
+          t.modelDisplayName ||
+            t.codex?.model ||
+            t.resolvedModel ||
+            t.modelEnum ||
+            targetTask.lastDossierRefresh?.model ||
+            '',
+        ).replace(/\u00b7+/g, '-');
         const healedRec = {
           status: healedStatus,
+          mode: String(
+            targetTask.lastDossierRefresh?.mode ||
+              (triggerSource === 'auto' ? effCfg?.mode || 'milestone' : 'manual'),
+          ),
           threadId: t.threadId,
           localId: getThreadDisplayId(t) || t.localId || t.threadId,
           conversationId: t.conversationId || '',
           engine: getThreadEngineType(t) === 'codex' ? 'codex' : 'antigravity',
-          triggerSource: t.dossierRefreshTriggerSource === 'auto' ? 'auto' : 'manual',
+          model: healedModel,
+          summary: reviewSummary,
+          triggerSource,
           autoReason: String(t.dossierRefreshAutoReason || ''),
           startedAt: String(t.dossierRefreshStartedAt || t.createdAt || finishedAt),
           finishedAt,
+          generatedAt: finishedAt,
+          updatedAt: finishedAt,
           baseSha256: String(t.dossierBaseSha256 || ''),
           currentSha256: diskSha,
-          appliedAt: String(t.dossierAppliedAt || ''),
-          errorCode: String(t.dossierErrorCode || ''),
-          error: String(t.dossierError || ''),
+          appliedAt:
+            healedStatus === 'applied' || healedStatus === 'ok'
+              ? String(t.dossierAppliedAt || '')
+              : '',
+          errorCode:
+            healedStatus === 'pending_review' || healedStatus === 'ok'
+              ? ''
+              : String(t.dossierErrorCode || ''),
+          error:
+            healedStatus === 'pending_review' || healedStatus === 'ok'
+              ? ''
+              : String(t.dossierError || ''),
           activeTool: '',
           toolStepCount: Number(t.toolStepCount) || 0,
           hasCandidate: hasCand,
           candidateBytes: hasCand ? candBytes : 0,
           candidatePreview: hasCand ? candPreview : '',
-          ...(t.dossierCandidateSha256 ? { candidateSha256: String(t.dossierCandidateSha256) } : {}),
+          ...(candSha ? { candidateSha256: candSha } : {}),
+          requireReview: Boolean(requireReview || healedStatus === 'pending_review'),
           dismissedAt: '',
         };
         updateTaskLastDossierRefreshInDb(db, taskKey, (cur) => {
@@ -16272,7 +16746,36 @@ export async function syncCompletionToCoordinator({
     completion = extractLatestAssistantText(t.conversationId, transcriptPath);
   }
 
-  if (!completion.fullReport && !t.lastSummary) {
+  if (isCodex && !completion.fullReport) {
+    const allowMinimalCodexFallback =
+      !t.codex?.abnormalExit &&
+      !t.canceledAt &&
+      !completion.hasTurnError &&
+      !t.codex?.exitSignal &&
+      !completion.turnExitSignal &&
+      ((t.codex?.exitCode !== null &&
+        t.codex?.exitCode !== undefined &&
+        Number(t.codex.exitCode) === 0) ||
+        completion.turnExitCode === 0 ||
+        Boolean(completion.turnCompletedInCurrentTurn) ||
+        Boolean(t.lastCompletedAt));
+    if (allowMinimalCodexFallback) {
+      const minimal = buildCodexMinimalCompletionFallback(t);
+      const fallbackStepIdx =
+        Number.isInteger(completion.maxStepIndex) && completion.maxStepIndex >= 0
+          ? completion.maxStepIndex
+          : 0;
+      completion = {
+        ...completion,
+        stepIndex: completion.stepIndex >= 0 ? completion.stepIndex : fallbackStepIdx,
+        fullReport: minimal.fullReport,
+        cardSummary: completion.cardSummary || minimal.cardSummary,
+      };
+    } else if (!t.lastSummary) {
+      logCodexSyncDiagnostic('sync-completion', t.threadId, 'skipped reason=no_completion_content');
+      return { ok: false, synced: false, reason: 'no_completion_content' };
+    }
+  } else if (!completion.fullReport && !t.lastSummary) {
     return { ok: false, synced: false, reason: 'no_completion_content' };
   }
 
@@ -16282,6 +16785,14 @@ export async function syncCompletionToCoordinator({
     t.lastSyncedStepIndex === completion.stepIndex
   ) {
     return { ok: true, synced: false, reason: 'already_synced', stepIndex: completion.stepIndex };
+  }
+  if (
+    !force &&
+    completion.stepIndex < 0 &&
+    t.pushedToCoordinatorAt &&
+    (!t.lastCompletedAt || t.lastCompletedAt <= t.pushedToCoordinatorAt)
+  ) {
+    return { ok: true, synced: false, reason: 'already_synced', stepIndex: -1 };
   }
   if (!force && isSuppressedByRebindBaseline(t, completion)) {
     return {
@@ -24419,3 +24930,494 @@ export async function readThreadMediaForScope({
     name: cleanName,
   };
 }
+
+// ==================== REPORTS DISCOVERY & COORDINATOR RECENT REPORTS ====================
+
+function enrichThreadsWithReportsAndCoordBriefs(
+  decoratedList = [],
+  { coordSummary = null, baseDir = '', cacheOnly = true, maxLiveActiveScans = 0 } = {},
+) {
+  if (!Array.isArray(decoratedList) || decoratedList.length === 0) return;
+  const latestMap = coordSummary?.latestByThread instanceof Map ? coordSummary.latestByThread : null;
+  let liveScanned = 0;
+  for (const item of decoratedList) {
+    if (!item || typeof item !== 'object') continue;
+    if (latestMap && latestMap.size > 0) {
+      const localKey = String(item.localId || item.displayId || '').trim().toLowerCase();
+      const hit = localKey ? latestMap.get(localKey) : null;
+      if (hit) {
+        item.latestCoordReportId = hit.reportId || '';
+        item.latestCoordReportAt = hit.createdAt || '';
+        item.latestCoordReportHeadline = hit.headline || '';
+      }
+    }
+    const allowLive = !cacheOnly && !item.archived && maxLiveActiveScans > 0 && liveScanned < maxLiveActiveScans;
+    if (allowLive) liveScanned++;
+    const reps = getThreadReports(item, {
+      baseDir,
+      cacheOnly: !allowLive,
+      persist: allowLive,
+    });
+    if (reps.length > 0) {
+      item.reportCount = reps.length;
+    }
+  }
+}
+
+function computeWorkspaceRelativeReportPath(absPath, baseDir) {
+  const cleanAbs = String(absPath || '').trim();
+  const cleanBase = String(baseDir || '').trim();
+  if (!cleanAbs || !cleanBase) return '';
+  try {
+    const rel = relative(resolve(cleanBase), resolve(cleanAbs));
+    if (rel && rel !== '..' && !rel.startsWith('../') && !rel.startsWith('..\\') && !isAbsolute(rel)) {
+      return rel.replace(/\\/g, '/');
+    }
+  } catch {
+    // Non-fatal
+  }
+  return '';
+}
+
+function buildAutoReportDocId(reportId) {
+  const digest = createHash('sha1').update(String(reportId || '')).digest('hex').slice(0, 12);
+  return `auto:${digest}`;
+}
+
+async function resolveScopeContextForReports(params = {}, { includeArchivedThreads = true } = {}) {
+  const db = openStoreDb();
+  const rawScopeKey = String(params.workspaceKey || params.scopeKey || '').trim();
+  const rawWs = String(params.workspacePath || params.workspace || '').trim();
+  const rawCoord = String(params.coordinatorId || '').trim();
+  const rawConv = String(params.conversationId || '').trim();
+  const rawProj = String(params.projectId || '').trim();
+
+  let scopeKey = '';
+  let baseDir = '';
+  let repoRoot = '';
+  let coordinator = null;
+
+  if (rawScopeKey) {
+    coordinator = queryCoordinatorByScope(db, rawScopeKey);
+    if (coordinator || isFilesystemPathKey(rawScopeKey)) {
+      scopeKey = coordinator?.key || rawScopeKey;
+      baseDir = coordinator?.repoRoot || coordinator?.workspacePath || (isFilesystemPathKey(rawScopeKey) ? rawScopeKey : rawWs);
+      repoRoot = coordinator?.repoRoot || baseDir;
+    }
+  }
+
+  if (!scopeKey) {
+    const scope = await resolveProjectScope({
+      workspacePath: rawWs,
+      conversationId: rawConv,
+      coordinatorId: rawCoord,
+      projectId: rawProj,
+    });
+    scopeKey = String(scope?.scopeKey || '').trim();
+    coordinator = scopeKey ? queryCoordinatorByScope(db, scopeKey) : null;
+    baseDir =
+      scope?.baseDir ||
+      coordinator?.repoRoot ||
+      coordinator?.workspacePath ||
+      scope?.info?.mainRepoRoot ||
+      scope?.info?.repoRoot ||
+      rawWs;
+    repoRoot = scope?.info?.mainRepoRoot || scope?.info?.repoRoot || coordinator?.repoRoot || baseDir;
+  }
+
+  if (!scopeKey) {
+    throw Object.assign(new Error('Project scope is required (workspacePath or coordinatorId).'), {
+      code: 'scope_required',
+      statusCode: 400,
+    });
+  }
+
+  const scopeCtx = loadScopeContextFromDb(scopeKey, {
+    db,
+    includeActiveThreads: true,
+    includeTasks: true,
+    includeArchivedTasks: true,
+    includeTaskPrompt: false,
+  });
+  if (!coordinator) { coordinator = scopeCtx.coordinators?.[scopeKey] || null; }
+  if (!baseDir) baseDir = coordinator?.repoRoot || coordinator?.workspacePath || rawWs || '';
+  if (!repoRoot) repoRoot = coordinator?.repoRoot || baseDir || '';
+
+  const activeRows = Object.values(scopeCtx.threads || {});
+  const archivedRows = includeArchivedThreads
+    ? queryArchivedThreadsPage(db, scopeKey, {
+        limit: 0,
+        offset: 0,
+        includeTaskPrompt: false,
+        includeInternal: false,
+      })
+    : [];
+  const scopeSeqCache = new Map();
+  const allThreads = [...activeRows, ...archivedRows]
+    .filter((t) => t && !isTaskDossierRefreshThread(t))
+    .map((row) => {
+      const dec = decorateThreadRecord(row, scopeCtx, scopeSeqCache);
+      const linkedTask = dec.taskId ? scopeCtx.tasks?.[dec.taskId] || null : null;
+      if (linkedTask && !dec.taskTitle) dec.taskTitle = linkedTask.title || '';
+      return dec;
+    })
+    .sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')));
+
+  const tasks = Object.values(scopeCtx.tasks || {}).map((tk) => ({
+    ...tk,
+    localId: getTaskDisplayId(tk) || tk.localId || tk.taskKey,
+  }));
+
+  const activeCoordId = String(coordinator?.conversationId || '').trim();
+  const histCoordSet = new Set();
+  try {
+    const rows = db
+      .prepare(
+        "SELECT DISTINCT coordinator_id FROM threads WHERE workspace_key = ? AND coordinator_id IS NOT NULL AND coordinator_id != ''",
+      )
+      .all(scopeKey);
+    for (const r of rows) {
+      const cid = String(r?.coordinator_id || '').trim();
+      if (cid && cid !== activeCoordId) histCoordSet.add(cid);
+    }
+  } catch {
+    // Fallback to scanning loaded threads
+    for (const t of allThreads) {
+      const cid = String(t.coordinatorId || '').trim();
+      if (cid && cid !== activeCoordId) histCoordSet.add(cid);
+    }
+  }
+
+  const extraWorktreePaths = [...new Set(allThreads.map((t) => String(t.worktreePath || '').trim()).filter(Boolean))];
+
+  return {
+    db,
+    scopeKey,
+    baseDir,
+    repoRoot,
+    coordinator,
+    activeCoordId,
+    historicalCoordIds: [...histCoordSet],
+    allThreads,
+    tasks,
+    extraWorktreePaths,
+  };
+}
+
+export async function listProjectReportsForScope(params = {}) {
+  const includeArchived = params.includeArchived !== false && params.includeArchived !== '0' && params.includeArchived !== 'false';
+  const ctx = await resolveScopeContextForReports(params, { includeArchivedThreads: includeArchived });
+  const rawMaxCold = params.maxColdScans;
+  const maxColdScans =
+    rawMaxCold === undefined || rawMaxCold === null || rawMaxCold === ''
+      ? 60
+      : Math.max(0, Math.min(500, Number(rawMaxCold) || 0));
+  const limit = Math.max(1, Math.min(500, Number(params.limit) || 120));
+  const res = collectProjectReports({
+    threads: ctx.allThreads,
+    tasks: ctx.tasks,
+    baseDir: ctx.baseDir,
+    taskFilter: String(params.taskId || '').trim(),
+    threadFilter: String(params.threadId || '').trim(),
+    query: String(params.query || '').trim(),
+    includeArchived,
+    limit,
+    maxColdScans,
+  });
+  const items = res.items.map((r) => {
+    if (r.kind === 'url') return r;
+    const relPath = computeWorkspaceRelativeReportPath(r.path, ctx.baseDir);
+    let fileUri = '';
+    try {
+      fileUri = pathToFileURL(r.path).href;
+    } catch {
+      fileUri = '';
+    }
+    return {
+      ...r,
+      absPath: r.path,
+      relPath,
+      displayPath: relPath || r.path,
+      fileUri,
+    };
+  });
+  const taskOptions = ctx.tasks
+    .map((tk) => ({
+      taskKey: tk.taskKey,
+      localId: tk.localId,
+      title: tk.title || tk.localId,
+      status: tk.status || 'active',
+    }))
+    .sort((a, b) => String(b.localId || '').localeCompare(String(a.localId || '')));
+  return {
+    ok: true,
+    scopeKey: ctx.scopeKey,
+    total: res.total,
+    items,
+    coldScanned: res.coldScanned,
+    skippedUncached: res.skippedUncached,
+    hasMoreUnscanned: res.hasMoreUnscanned,
+    tasks: taskOptions,
+  };
+}
+
+export async function readProjectReportContentForScope(params = {}) {
+  const ctx = await resolveScopeContextForReports(params, { includeArchivedThreads: true });
+  const targetPath = String(params.path || params.targetPath || params.target || '').trim();
+  const res = readSafeReportFileContent({
+    targetPath,
+    workspacePath: ctx.baseDir,
+    repoRoot: ctx.repoRoot,
+    extraWorktreePaths: ctx.extraWorktreePaths,
+  });
+  const relPath = computeWorkspaceRelativeReportPath(res.path, ctx.baseDir);
+  let fileUri = '';
+  try {
+    fileUri = pathToFileURL(res.path).href;
+  } catch {
+    fileUri = '';
+  }
+  return {
+    ...res,
+    absPath: res.path,
+    relPath,
+    displayPath: relPath || res.path,
+    fileUri,
+  };
+}
+
+export async function openProjectReportExternallyForScope(params = {}) {
+  const ctx = await resolveScopeContextForReports(params, { includeArchivedThreads: true });
+  const targetPath = String(params.path || params.targetPath || params.target || '').trim();
+  return openSafeReportExternally({
+    targetPath,
+    workspacePath: ctx.baseDir,
+    repoRoot: ctx.repoRoot,
+    extraWorktreePaths: ctx.extraWorktreePaths,
+  });
+}
+
+export async function listCoordinatorReportsForScope(params = {}) {
+  const ctx = await resolveScopeContextForReports(params, { includeArchivedThreads: true });
+  const rawThreadRef = String(params.threadId || '').trim();
+  const rawTaskRef = String(params.taskId || '').trim();
+  const query = String(params.query || '').trim();
+  const limit = Math.max(1, Math.min(200, Number(params.limit) || 40));
+  const includeRetiredExplicit =
+    params.includeRetired === true || params.includeRetired === '1' || params.includeRetired === 'true';
+
+  let targetThread = null;
+  if (rawThreadRef) {
+    const normRef = rawThreadRef.toLowerCase();
+    const seqMatch = /^#?(\d+)$/.exec(normRef);
+    const targetSeq = seqMatch ? Number(seqMatch[1]) : 0;
+    targetThread =
+      ctx.allThreads.find(
+        (t) =>
+          String(t.threadId || '').toLowerCase() === normRef ||
+          String(t.localId || '').toLowerCase() === normRef ||
+          (targetSeq > 0 && Number(t.projectSeq) === targetSeq),
+      ) || null;
+  }
+
+  const historicalCoordIds = [...ctx.historicalCoordIds];
+  if (targetThread?.coordinatorId && targetThread.coordinatorId !== ctx.activeCoordId) {
+    if (!historicalCoordIds.includes(targetThread.coordinatorId)) {
+      historicalCoordIds.unshift(targetThread.coordinatorId);
+    }
+  }
+
+  const includeRetired = includeRetiredExplicit || Boolean(targetThread);
+  const threadLocalId = targetThread?.localId || (rawThreadRef && /^thr-\d+$/i.test(rawThreadRef) ? rawThreadRef : '');
+  const taskLocalId = rawTaskRef;
+
+  const result = queryCoordinatorReports({
+    activeCoordId: ctx.activeCoordId,
+    historicalCoordIds,
+    includeRetired,
+    threadLocalId,
+    taskLocalId,
+    query,
+    baseDir: ctx.baseDir,
+    limit,
+  });
+
+  const payload = {
+    ok: true,
+    scopeKey: ctx.scopeKey,
+    activeCoordId: ctx.activeCoordId,
+    historicalCoordCount: historicalCoordIds.length,
+    includeRetired,
+    ...result,
+  };
+
+  if (targetThread) {
+    const threadReports = getThreadReports(targetThread, {
+      baseDir: ctx.baseDir,
+      cacheOnly: false,
+      persist: true,
+    }).map((r) => {
+      if (r.kind === 'url') return r;
+      const relPath = computeWorkspaceRelativeReportPath(r.path, ctx.baseDir);
+      let fileUri = '';
+      try {
+        fileUri = pathToFileURL(r.path).href;
+      } catch {
+        fileUri = '';
+      }
+      return {
+        ...r,
+        absPath: r.path,
+        relPath,
+        displayPath: relPath || r.path,
+        fileUri,
+      };
+    });
+    let threadFullReport = '';
+    try {
+      const isCodex = getThreadEngineType(targetThread) === 'codex';
+      const comp = isCodex
+        ? getDefaultCodexAdapter().extractCompletion(targetThread)
+        : extractLatestAssistantText(targetThread.conversationId);
+      const rawText = String(comp?.rawFullText || comp?.rawText || comp?.fullReport || '').trim();
+      threadFullReport = rawText.length > 40000 ? `${rawText.slice(0, 40000).trimEnd()}\n\n...(内容过长，已截断前 40,000 字符)` : rawText;
+    } catch {
+      threadFullReport = '';
+    }
+    payload.thread = {
+      threadId: targetThread.threadId,
+      localId: targetThread.localId || targetThread.threadId,
+      title: targetThread.title || targetThread.localId || targetThread.threadId,
+      archived: Boolean(targetThread.archived),
+      bucket: targetThread.bucket || (targetThread.archived ? 'archived' : 'idle'),
+      engine: targetThread.engine || 'antigravity',
+      taskId: targetThread.taskId || '',
+      taskLocalId: targetThread.taskLocalId || '',
+      taskTitle: targetThread.taskTitle || '',
+      coordinatorId: targetThread.coordinatorId || '',
+      conversationId: targetThread.conversationId || '',
+      updatedAt: targetThread.updatedAt || targetThread.createdAt || '',
+      completionSummary: targetThread.completionSummary || targetThread.lastSummary || '',
+    };
+    payload.threadReports = threadReports;
+    payload.threadFullReport = threadFullReport;
+  }
+
+  return payload;
+}
+
+export async function enrichTaskDossierWithAutoReports(dossierRes, params = {}) {
+  if (!dossierRes || !dossierRes.ok || !dossierRes.task) return dossierRes;
+  const ctx = await resolveScopeContextForReports(params, { includeArchivedThreads: true });
+  const taskKey = String(dossierRes.task.taskKey || dossierRes.task.id || '').trim();
+  const taskLocalId = String(dossierRes.task.localId || dossierRes.task.displayId || dossierRes.taskId || '').trim();
+  const linkedSet = new Set(
+    Array.isArray(dossierRes.task.threadIds) ? dossierRes.task.threadIds.map((x) => String(x || '').trim()).filter(Boolean) : [],
+  );
+  if (Array.isArray(dossierRes.timeline)) {
+    for (const item of dossierRes.timeline) {
+      const tid = String(item?.threadId || '').trim();
+      if (tid) linkedSet.add(tid);
+    }
+  }
+  const taskThreads = ctx.allThreads.filter(
+    (t) =>
+      (taskKey && t.taskId === taskKey) ||
+      linkedSet.has(t.threadId) ||
+      (taskLocalId && String(t.taskLocalId || '').toLowerCase() === taskLocalId.toLowerCase()),
+  );
+  if (taskThreads.length === 0) return dossierRes;
+
+  const collected = collectProjectReports({
+    threads: taskThreads,
+    tasks: [dossierRes.task],
+    baseDir: ctx.baseDir,
+    includeArchived: true,
+    limit: 80,
+    maxColdScans: 0,
+  });
+  if (!collected.items.length) return dossierRes;
+
+  const existingDocs = Array.isArray(dossierRes.docs) ? [...dossierRes.docs] : [];
+  const seenNorm = new Set();
+  const normCmp = (v) => {
+    const s = String(v || '').trim().replace(/\\/g, '/');
+    return process.platform === 'win32' ? s.toLowerCase() : s;
+  };
+  for (const d of existingDocs) {
+    if (!d) continue;
+    if (typeof d === 'string') {
+      seenNorm.add(normCmp(d));
+      continue;
+    }
+    for (const cand of [d.url, d.absPath, d.path, d.target]) {
+      if (cand) seenNorm.add(normCmp(cand));
+    }
+  }
+
+  let addedCount = 0;
+  for (const r of collected.items) {
+    const sourceThreads = Array.isArray(r.threads)
+      ? r.threads.map((x) => String(x?.localId || x?.threadId || '').trim()).filter(Boolean)
+      : [];
+    if (r.kind === 'url') {
+      const key = normCmp(r.url);
+      if (!key || seenNorm.has(key)) continue;
+      seenNorm.add(key);
+      const docId = buildAutoReportDocId(r.id);
+      existingDocs.push({
+        id: docId,
+        docId,
+        kind: 'url',
+        docKind: 'url',
+        url: r.url,
+        target: r.url,
+        label: r.title || r.url,
+        autoDiscovered: true,
+        sourceThreads,
+        updatedAt: r.createdAt || '',
+      });
+      addedCount++;
+    } else {
+      const relPath = computeWorkspaceRelativeReportPath(r.path, ctx.baseDir);
+      const absCmp = normCmp(r.path);
+      const relCmp = relPath ? normCmp(relPath) : '';
+      if ((absCmp && seenNorm.has(absCmp)) || (relCmp && seenNorm.has(relCmp))) continue;
+      if (absCmp) seenNorm.add(absCmp);
+      if (relCmp) seenNorm.add(relCmp);
+      const docId = buildAutoReportDocId(r.id);
+      let fileUri = '';
+      try {
+        fileUri = pathToFileURL(r.path).href;
+      } catch {
+        fileUri = '';
+      }
+      existingDocs.push({
+        id: docId,
+        docId,
+        kind: 'file',
+        docKind: r.kind === 'artifact' ? 'artifact' : 'file',
+        path: relPath || r.path,
+        target: relPath || r.path,
+        absPath: r.path,
+        fileUri,
+        uri: fileUri,
+        label: r.title || r.fileName || r.path,
+        exists: r.exists !== false,
+        autoDiscovered: true,
+        sourceThreads,
+        updatedAt: r.fileMtimeIso || r.createdAt || '',
+      });
+      addedCount++;
+    }
+  }
+
+  if (addedCount === 0) return dossierRes;
+  return {
+    ...dossierRes,
+    docs: existingDocs,
+    autoReportsCount: addedCount,
+  };
+}
+
+export { resetReportsIndexCaches };

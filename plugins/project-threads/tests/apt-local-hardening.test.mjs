@@ -83,7 +83,8 @@ test('A1 & UI defaults: app.js bounds getWorkspaceUris (#38), defaults zh-CN, co
   assert.ok(html.includes('id="set-codex-fast"'));
   assert.ok(html.includes('id="goal-coord-usage"'));
   assert.match(appJs, /function renderCoordinatorUsageHtml\(/);
-  assert.match(appJs, /function isThreadCardOpen\(th\)\s*\{[\s\S]*?return true;\s*\}/);
+  assert.match(appJs, /function isThreadDefaultOpen\(th\)\s*\{[\s\S]*?th\.bucket === 'working' \|\| th\.bucket === 'waiting'[\s\S]*?return false;\s*\}/);
+  assert.match(appJs, /function isThreadCardOpen\(th\)\s*\{[\s\S]*?if \(threadOpenState\.has\(th\.threadId\)\)[\s\S]*?return isThreadDefaultOpen\(th\);\s*\}/);
   assert.match(appJs, /if \(action === 'open-primary'\)\s*\{\s*e\.stopPropagation\?\.\(\);\s*popoutThreadToMain\(/);
   assert.match(appJs, /if \(row && row\.dataset\?\.tid\)\s*\{\s*popoutThreadToMain\(row\.dataset\.tid\);/);
   assert.match(appJs, /popoutThreadToMain\(card\.dataset\.thCard\);/);

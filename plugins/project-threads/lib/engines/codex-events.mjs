@@ -17,6 +17,10 @@ import { sanitizeModelDisplayText } from '../model-format.mjs';
 import { stripSkillTriggerBlocks } from '../slash-commands.mjs';
 import { CODEX_SESSION_ID_RE, redactPotentialSecrets } from './codex-client.mjs';
 import {
+  readWorkerDispatchFinalMessageSafe,
+  readWorkerDispatchStatusSafe,
+} from './codex-worker-dispatch.mjs';
+import {
   buildCardSummary,
   buildCoordinatorReport,
   buildPendingUserMessagesStampPart,
@@ -772,22 +776,40 @@ function resolveTraceHeaderFromCalls(calls = [], thinking = '') {
 }
 
 function readTurnLastMessageFallback(threadOrId, turnSeq, { overrideEventsPath = '' } = {}) {
+  const seq = Math.max(1, Number(turnSeq) || 1);
   let lastMsgFile = '';
   if (overrideEventsPath) {
-    const seq = Math.max(1, Number(turnSeq) || 1);
     lastMsgFile = join(
       dirname(String(overrideEventsPath)),
       `turn-${String(seq).padStart(3, '0')}.last-message.md`,
     );
   } else {
-    lastMsgFile = getCodexTurnFiles(threadOrId, turnSeq).lastMsgFile;
+    lastMsgFile = getCodexTurnFiles(threadOrId, seq).lastMsgFile;
   }
-  if (!lastMsgFile || !existsSync(lastMsgFile)) return '';
-  try {
-    return sanitizePreserveNewlines(readFileSync(lastMsgFile, 'utf8')).trim();
-  } catch {
-    return '';
+  if (lastMsgFile && existsSync(lastMsgFile)) {
+    try {
+      const txt = sanitizePreserveNewlines(readFileSync(lastMsgFile, 'utf8')).trim();
+      if (txt) return txt;
+    } catch {
+      // Fall through to worker-dispatch finalFile / status.final fallback
+    }
   }
+  if (threadOrId && typeof threadOrId === 'object' && threadOrId.codex) {
+    const curTurn = Number(threadOrId.codex.turnSeq) || 1;
+    const srcTurn = Number(threadOrId.codex.sourceTurnSeq) || 1;
+    if (seq === curTurn && seq === srcTurn) {
+      let candFinal = String(threadOrId.codex.finalFile || '').trim();
+      if (!candFinal && threadOrId.codex.statusFile) {
+        const stObj = readWorkerDispatchStatusSafe(threadOrId.codex.statusFile);
+        if (stObj?.final) candFinal = String(stObj.final).trim();
+      }
+      if (candFinal) {
+        const rawFinal = readWorkerDispatchFinalMessageSafe(candFinal);
+        if (rawFinal) return sanitizePreserveNewlines(rawFinal).trim();
+      }
+    }
+  }
+  return '';
 }
 
 /**
@@ -929,6 +951,8 @@ export function reduceCodexEvents(
   let turnLastRawText = '';
   let turnHasError = false;
   let turnHasFatalFailure = false;
+  let turnRealFatalFailure = false;
+  let turnSyntheticExitErrorOnly = false;
   let turnPendingTopLevelError = '';
   let turnFailedMessage = '';
   let turnNonFatalItemErrors = [];
@@ -939,6 +963,7 @@ export function reduceCodexEvents(
   let turnExitSignal = '';
   let turnClosed = false;
   let turnOpenFromInput = false;
+  let seenSourceOffsets = new Set();
   let lastEventIso = '';
   let turnStartedIso = '';
   let lastTraceActivityIso = '';
@@ -1051,6 +1076,9 @@ export function reduceCodexEvents(
     turnLastRawText = '';
     turnHasError = false;
     turnHasFatalFailure = false;
+    turnRealFatalFailure = false;
+    turnSyntheticExitErrorOnly = false;
+    seenSourceOffsets = new Set();
     turnPendingTopLevelError = '';
     turnFailedMessage = '';
     turnNonFatalItemErrors = [];
@@ -1137,11 +1165,36 @@ export function reduceCodexEvents(
     }
   };
 
+  const clearSyntheticExitErrorState = () => {
+    if (!turnSyntheticExitErrorOnly || turnRealFatalFailure) return false;
+    turnHasFatalFailure = false;
+    turnHasError = false;
+    turnFailedMessage = '';
+    lastError = '';
+    turnSyntheticExitErrorOnly = false;
+    if (String(turnLastSummary || '').startsWith('[Codex 异常退出]')) {
+      turnLastSummary = '';
+    }
+    for (let k = items.length - 1; k >= turnStartItemIdx; k--) {
+      if (items[k]?.kind === 'error' && items[k]?.syntheticExit) {
+        items.splice(k, 1);
+      }
+    }
+    return true;
+  };
+
   for (let i = 0; i < list.length; i++) {
     const ev = list[i];
     if (!ev || typeof ev !== 'object') continue;
     maxStepIndex = i;
     const evType = String(ev.type || '').trim();
+    if (evType && !evType.startsWith('pt.')) {
+      const srcOff = Number(ev.ptSourceOffset);
+      if (Number.isInteger(srcOff) && srcOff > 0) {
+        if (seenSourceOffsets.has(srcOff)) continue;
+        seenSourceOffsets.add(srcOff);
+      }
+    }
     const createdAt = String(ev.ptTimestamp || ev.createdAt || ev.created_at || ev.timestamp || '').trim();
     if (createdAt) lastEventIso = createdAt;
 
@@ -1434,6 +1487,7 @@ export function reduceCodexEvents(
         turnCompletedAtInTurn = createdAt;
         backfillCurrentTurnTraceEnd(createdAt);
       }
+      clearSyntheticExitErrorState();
       if (!turnHasFatalFailure) {
         turnCompletedInTurn = true;
         if (turnPendingTopLevelError) {
@@ -1487,8 +1541,11 @@ export function reduceCodexEvents(
       const errMsg = redactPotentialSecrets(ev.error?.message || ev.message || 'Codex turn failed');
       if (evType === 'turn.failed') {
         turnHasFatalFailure = true;
+        turnRealFatalFailure = true;
+        turnSyntheticExitErrorOnly = false;
       } else {
         turnPendingTopLevelError = errMsg;
+        turnSyntheticExitErrorOnly = false;
       }
       lastError = errMsg;
       turnFailedMessage = errMsg;
@@ -1523,13 +1580,17 @@ export function reduceCodexEvents(
       if (endedAt) {
         backfillCurrentTurnTraceEnd(endedAt);
       }
-      if (endedAt && code === 0 && !sig && !turnHasFatalFailure && !turnPendingTopLevelError) {
+      const isAuthoritativeCleanExit = code === 0 && !sig && ev.abnormal !== true;
+      if (isAuthoritativeCleanExit) {
+        clearSyntheticExitErrorState();
+      }
+      if (endedAt && isAuthoritativeCleanExit && !turnHasFatalFailure && !turnPendingTopLevelError) {
         if (!turnCompletedAtInTurn) {
           lastCompletedAt = endedAt;
           turnCompletedAtInTurn = endedAt;
         }
       }
-      if (code === 0 && !sig && !lastAssistantItem && typeof fallbackLastMessageReader === 'function') {
+      if (isAuthoritativeCleanExit && !lastAssistantItem && typeof fallbackLastMessageReader === 'function') {
         const fb = fallbackLastMessageReader(Number(ev.turn) || turnSeq || 1);
         if (fb) {
           applyAssistantText(fb, { stepIdx: i, createdAt: endedAt, isCompleted: true });
@@ -1540,11 +1601,19 @@ export function reduceCodexEvents(
       if ((code !== null && code !== 0) || sig || abnormalMissingCompletion) {
         turnCompletedInTurn = false;
         turnHasFatalFailure = true;
+        const isSyntheticNullExit = code === null && !sig;
+        if (!isSyntheticNullExit) {
+          turnRealFatalFailure = true;
+          turnSyntheticExitErrorOnly = false;
+        }
         const stderrTail =
           typeof fallbackStderrReader === 'function'
             ? String(fallbackStderrReader(Number(ev.turn) || turnSeq || 1) || '').trim()
             : '';
         if (!turnHasError) {
+          if (isSyntheticNullExit && !turnRealFatalFailure) {
+            turnSyntheticExitErrorOnly = true;
+          }
           const baseMsg = sig
             ? `Codex CLI exited with signal ${sig}`
             : code !== null
@@ -1566,6 +1635,7 @@ export function reduceCodexEvents(
             kind: 'error',
             text: errDisplay,
             createdAt: endedAt || lastEventIso || '',
+            ...(isSyntheticNullExit ? { syntheticExit: true } : {}),
           });
         } else if (stderrTail) {
           const tailAnchor = stderrTail.slice(-48);
@@ -1785,24 +1855,42 @@ export function extractCodexThreadCompletion(
   { overrideEventsPath = '', compactLimit = 0 } = {},
 ) {
   const { events } = loadCodexEvents(threadOrId, { overrideEventsPath });
+  const threadObj = threadOrId && typeof threadOrId === 'object' ? threadOrId : null;
+  const threadTurnSeq = Math.max(1, Number(threadObj?.codex?.turnSeq) || 1);
   if (!events.length) {
+    const cleanNoEvents =
+      Boolean(threadObj) &&
+      !threadObj.codex?.abnormalExit &&
+      ((threadObj.codex?.exitCode !== null &&
+        threadObj.codex?.exitCode !== undefined &&
+        Number(threadObj.codex.exitCode) === 0 &&
+        !threadObj.codex?.exitSignal) ||
+        Boolean(threadObj.lastCompletedAt));
+    const fbText = cleanNoEvents
+      ? readTurnLastMessageFallback(threadOrId, threadTurnSeq, { overrideEventsPath })
+      : '';
+    const fbSummary = fbText ? sanitizeDisplay(buildCardSummary(fbText)) : '';
+    const fbReport = fbText ? sanitizePreserveNewlines(buildCoordinatorReport(fbText)) : '';
     return {
-      stepIndex: -1,
-      cardSummary: '',
-      fullReport: '',
-      rawText: '',
+      stepIndex: fbReport ? 0 : -1,
+      cardSummary: fbSummary,
+      fullReport: fbReport,
+      rawText: fbText,
+      rawFullText: fbText,
+      rawFullTextLength: fbText.length,
+      reportTruncated: fbText.length > fbReport.length,
       waitingOnBackgroundTask: false,
       pendingTaskIds: [],
       latestUserStepIndex: -1,
       latestUserStepAt: '',
       maxStepIndex: -1,
-      codexSessionId: '',
+      codexSessionId: String(threadObj?.codex?.sessionId || '').trim(),
       turnCompletedCount: 0,
       turnCompletedInCurrentTurn: false,
       turnCompletedAtInCurrentTurn: '',
-      turnExitCode: null,
+      turnExitCode: cleanNoEvents ? (threadObj?.codex?.exitCode ?? 0) : null,
       turnExitSignal: '',
-      lastCompletedAt: '',
+      lastCompletedAt: String(threadObj?.lastCompletedAt || threadObj?.codex?.exitedAt || '').trim(),
       lastError: '',
       hasTurnError: false,
       nonFatalItemErrors: [],
@@ -1825,15 +1913,39 @@ export function extractCodexThreadCompletion(
   const lastAssistantItem = [...(reduced.items || [])]
     .reverse()
     .find((it) => it && it.kind === 'assistant' && !it.isProgress && String(it.text || '').trim());
-  const rawFullText = String(lastAssistantItem?.text || reduced.fullReport || '').trim();
+  let effectiveSummary = reduced.lastSummary;
+  let effectiveFullReport = reduced.fullReport;
+  let effectiveRawText = reduced.rawText || '';
+  let rawFullText = String(lastAssistantItem?.text || reduced.fullReport || '').trim();
+  let effectiveStepIndex = reduced.fullReport ? reduced.lastStepIndex : -1;
+  const cleanCompletedWithoutMsg =
+    !effectiveFullReport &&
+    !reduced.hasTurnError &&
+    !threadObj?.codex?.abnormalExit &&
+    (reduced.turnExitCode === 0 ||
+      reduced.turnCompletedInCurrentTurn ||
+      (threadObj?.codex?.exitCode !== null &&
+        threadObj?.codex?.exitCode !== undefined &&
+        Number(threadObj.codex.exitCode) === 0 &&
+        !threadObj?.codex?.exitSignal));
+  if (cleanCompletedWithoutMsg) {
+    const fbText = readTurnLastMessageFallback(threadOrId, threadTurnSeq, { overrideEventsPath });
+    if (fbText) {
+      effectiveSummary = sanitizeDisplay(buildCardSummary(fbText));
+      effectiveFullReport = sanitizePreserveNewlines(buildCoordinatorReport(fbText));
+      effectiveRawText = fbText;
+      rawFullText = fbText;
+      effectiveStepIndex = reduced.maxStepIndex >= 0 ? reduced.maxStepIndex : 0;
+    }
+  }
   return {
-    stepIndex: reduced.fullReport ? reduced.lastStepIndex : -1,
-    cardSummary: reduced.lastSummary,
-    fullReport: reduced.fullReport,
-    rawText: reduced.rawText || '',
+    stepIndex: effectiveStepIndex,
+    cardSummary: effectiveSummary,
+    fullReport: effectiveFullReport,
+    rawText: effectiveRawText,
     rawFullText,
     rawFullTextLength: rawFullText.length,
-    reportTruncated: rawFullText.length > String(reduced.fullReport || '').length,
+    reportTruncated: rawFullText.length > String(effectiveFullReport || '').length,
     waitingOnBackgroundTask: false,
     pendingTaskIds: [],
     latestUserStepIndex: reduced.latestUserStepIndex,

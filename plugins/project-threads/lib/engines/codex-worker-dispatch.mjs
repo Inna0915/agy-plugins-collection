@@ -5,6 +5,7 @@ import {
   copyFileSync,
   createWriteStream,
   existsSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -13,11 +14,321 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { getGeminiDir } from '../ls-client.mjs';
 
 export const CODEX_DESKTOP_URL_RE = /^codex:\/\/threads\/[0-9a-f-]{8,64}$/i;
 const CODEX_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_WORKER_DISPATCH_JSON_BYTES = 2 * 1024 * 1024;
+const MAX_WORKER_DISPATCH_FINAL_BYTES = 2 * 1024 * 1024;
+
+export function parseWorkerStartupLine(rawLine) {
+  const trimmed = String(rawLine || '').replace(/^\uFEFF/, '').trim();
+  if (!trimmed) return null;
+  const m = trimmed.match(/^WORKER_STARTUP(?:=|\s+)(\{.*\})$/);
+  if (!m) return null;
+  try {
+    const meta = JSON.parse(m[1]);
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return null;
+    const worktreeUsed =
+      typeof meta.worktreeUsed === 'boolean'
+        ? meta.worktreeUsed
+        : Boolean(meta.worktree?.used);
+    return {
+      ...meta,
+      eventsFile: String(meta.eventsFile || meta.events || '').trim(),
+      statusFile: String(meta.statusFile || '').trim(),
+      finalFile: String(meta.finalFile || meta.sourceFinalFile || meta.final || '').trim(),
+      runnerPid: Number(meta.runnerPid) || 0,
+      worktreeUsed,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function readWorkerDispatchStatusSafe(statusFile, { maxBytes = MAX_WORKER_DISPATCH_JSON_BYTES } = {}) {
+  const target = String(statusFile || '').trim();
+  if (!target || !isAbsolute(target)) return null;
+  try {
+    const st = lstatSync(target);
+    if (st.isSymbolicLink() || !st.isFile() || st.size <= 0 || st.size > maxBytes) return null;
+    const raw = readFileSync(target, 'utf8').replace(/^\uFEFF/, '').trim();
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function isWorkerDispatchStatusFailure(statusObj) {
+  if (!statusObj || typeof statusObj !== 'object') return false;
+  const state = String(statusObj.state || '').trim().toLowerCase();
+  if (state === 'failed' || state === 'timed_out' || state === 'stopped') return true;
+  if (statusObj.errorKind) return true;
+  if (
+    statusObj.exitCode !== null &&
+    statusObj.exitCode !== undefined &&
+    statusObj.exitCode !== '' &&
+    Number.isFinite(Number(statusObj.exitCode)) &&
+    Number(statusObj.exitCode) !== 0
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function isWorkerDispatchStatusCleanSuccess(statusObj) {
+  if (!statusObj || typeof statusObj !== 'object') return false;
+  if (isWorkerDispatchStatusFailure(statusObj)) return false;
+  const state = String(statusObj.state || '').trim().toLowerCase();
+  const hasExitCode =
+    statusObj.exitCode !== null &&
+    statusObj.exitCode !== undefined &&
+    statusObj.exitCode !== '' &&
+    Number.isFinite(Number(statusObj.exitCode));
+  const exitCodeOk = !hasExitCode || Number(statusObj.exitCode) === 0;
+  if (state === 'finished' && exitCodeOk) return true;
+  if (statusObj.turnCompleted === true && exitCodeOk && !statusObj.error) return true;
+  return false;
+}
+
+export function readWorkerDispatchFinalMessageSafe(finalFile, { maxBytes = MAX_WORKER_DISPATCH_FINAL_BYTES } = {}) {
+  const target = String(finalFile || '').trim();
+  if (!target || !isAbsolute(target)) return '';
+  try {
+    const st = lstatSync(target);
+    if (st.isSymbolicLink() || !st.isFile() || st.size <= 0 || st.size > maxBytes) return '';
+    return readFileSync(target, 'utf8').replace(/^\uFEFF/, '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function syncWorkerDispatchFinalMessage({
+  sourceFinalFile,
+  lastMsgFilePath,
+  maxBytes = MAX_WORKER_DISPATCH_FINAL_BYTES,
+} = {}) {
+  const src = String(sourceFinalFile || '').trim();
+  const dst = String(lastMsgFilePath || '').trim();
+  if (!src || !dst || !isAbsolute(src)) return false;
+  try {
+    const srcStat = lstatSync(src);
+    if (srcStat.isSymbolicLink() || !srcStat.isFile() || srcStat.size <= 0 || srcStat.size > maxBytes) {
+      return false;
+    }
+    const dstExists = existsSync(dst);
+    const dstSize = dstExists ? statSync(dst).size : 0;
+    if (!dstExists || dstSize === 0) {
+      mkdirSync(dirname(dst), { recursive: true });
+      copyFileSync(src, dst);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function buildNormalizedEventSignature(ev) {
+  if (!ev || typeof ev !== 'object' || Array.isArray(ev)) return '';
+  const clone = { ...ev };
+  delete clone.ptTimestamp;
+  delete clone.ptSourceOffset;
+  try {
+    return JSON.stringify(clone);
+  } catch {
+    return '';
+  }
+}
+
+function inspectCurrentTurnTargetEvents(targetEventsFile) {
+  const empty = { maxSourceOffset: 0, legacySigCounts: null, targetSize: 0 };
+  if (!targetEventsFile || !existsSync(targetEventsFile)) return empty;
+  try {
+    const st = statSync(targetEventsFile);
+    if (!st.isFile() || st.size === 0) return empty;
+    const raw = readFileSync(targetEventsFile, 'utf8');
+    const lines = raw.split(/\r?\n/).filter((l) => l.trim());
+    const parsedEvents = [];
+    for (const line of lines) {
+      try {
+        const obj = JSON.parse(line);
+        if (obj && typeof obj === 'object' && !Array.isArray(obj)) parsedEvents.push(obj);
+      } catch {
+        // ignore malformed line
+      }
+    }
+    let lastInputIdx = -1;
+    for (let i = parsedEvents.length - 1; i >= 0; i--) {
+      if (parsedEvents[i]?.type === 'pt.turn_input') {
+        lastInputIdx = i;
+        break;
+      }
+    }
+    const curTurnEvents = lastInputIdx >= 0 ? parsedEvents.slice(lastInputIdx + 1) : parsedEvents;
+    let maxSourceOffset = 0;
+    let hasLegacyWithoutOffset = false;
+    for (const ev of curTurnEvents) {
+      const off = Number(ev.ptSourceOffset);
+      if (Number.isFinite(off) && off > maxSourceOffset) {
+        maxSourceOffset = off;
+      } else if (ev.type && !String(ev.type).startsWith('pt.')) {
+        hasLegacyWithoutOffset = true;
+      }
+    }
+    let legacySigCounts = null;
+    if (maxSourceOffset === 0 && hasLegacyWithoutOffset) {
+      legacySigCounts = new Map();
+      for (const ev of curTurnEvents) {
+        if (!ev.type || String(ev.type).startsWith('pt.')) continue;
+        const sig = buildNormalizedEventSignature(ev);
+        if (sig) legacySigCounts.set(sig, (legacySigCounts.get(sig) || 0) + 1);
+      }
+    }
+    return { maxSourceOffset, legacySigCounts, targetSize: st.size };
+  } catch {
+    return empty;
+  }
+}
+
+function isSafeAbsoluteWorkerPath(rawPath) {
+  const p = String(rawPath || '').trim();
+  if (!p || /[\x00-\x1f\x7f]/.test(p)) return false;
+  return isAbsolute(p);
+}
+
+export function syncWorkerDispatchSourceEvents({
+  sourceEventsFile,
+  targetEventsFile,
+  startOffset = null,
+  allowIncompleteTail = false,
+} = {}) {
+  const src = String(sourceEventsFile || '').trim();
+  const dst = String(targetEventsFile || '').trim();
+  let targetSizeBefore = 0;
+  if (dst) {
+    try {
+      targetSizeBefore = existsSync(dst) ? statSync(dst).size : 0;
+    } catch {
+      targetSizeBefore = 0;
+    }
+  }
+  const noop = {
+    appendedCount: 0,
+    nextOffset: Number.isFinite(Number(startOffset)) && Number(startOffset) > 0 ? Number(startOffset) : 0,
+    detectedSessionId: '',
+    targetSizeAfter: targetSizeBefore,
+  };
+  if (!src || !dst || !isAbsolute(src) || !existsSync(src)) return noop;
+  try {
+    const st = lstatSync(src);
+    if (st.isSymbolicLink() || !st.isFile() || st.size <= 0) return noop;
+
+    let effectiveOffset = 0;
+    let legacySigCounts = null;
+    if (startOffset !== null && startOffset !== undefined && Number.isFinite(Number(startOffset)) && Number(startOffset) >= 0) {
+      effectiveOffset = Number(startOffset);
+    } else {
+      const inspected = inspectCurrentTurnTargetEvents(dst);
+      effectiveOffset = inspected.maxSourceOffset;
+      legacySigCounts = inspected.legacySigCounts;
+      targetSizeBefore = inspected.targetSize;
+    }
+
+    if (st.size <= effectiveOffset) {
+      return { ...noop, nextOffset: effectiveOffset, targetSizeAfter: targetSizeBefore };
+    }
+
+    const toRead = st.size - effectiveOffset;
+    const fd = openSync(src, 'r');
+    let buf;
+    let n = 0;
+    try {
+      buf = Buffer.alloc(toRead);
+      n = readSync(fd, buf, 0, toRead, effectiveOffset);
+    } finally {
+      closeSync(fd);
+    }
+    if (n <= 0) {
+      return { ...noop, nextOffset: effectiveOffset, targetSizeAfter: targetSizeBefore };
+    }
+    const chunk = n < toRead ? buf.subarray(0, n) : buf;
+    const validLines = [];
+    let detectedSessionId = '';
+    let pos = 0;
+    let consumedBytes = 0;
+    const stampIso = new Date().toISOString();
+
+    const processSegment = (lineBuf, endByteOffset) => {
+      const rawLine = lineBuf.toString('utf8').replace(/^\uFEFF/, '').replace(/\r$/, '').trim();
+      if (!rawLine) return;
+      try {
+        const parsed = JSON.parse(rawLine);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+        if (parsed.type === 'thread.started' && parsed.thread_id && !detectedSessionId) {
+          detectedSessionId = String(parsed.thread_id).trim();
+        }
+        if (legacySigCounts && legacySigCounts.size > 0) {
+          const sig = buildNormalizedEventSignature(parsed);
+          const cnt = sig ? legacySigCounts.get(sig) || 0 : 0;
+          if (cnt > 0) {
+            legacySigCounts.set(sig, cnt - 1);
+            return;
+          }
+        }
+        if (!parsed.ptTimestamp) {
+          parsed.ptTimestamp = stampIso;
+        }
+        if (!Number.isFinite(Number(parsed.ptSourceOffset))) {
+          parsed.ptSourceOffset = endByteOffset;
+        }
+        validLines.push(JSON.stringify(parsed));
+      } catch {
+        // Ignore non-JSON or truncated line
+      }
+    };
+
+    while (pos < chunk.length) {
+      const nlIdx = chunk.indexOf(0x0a, pos);
+      if (nlIdx === -1) break;
+      const lineBuf = chunk.subarray(pos, nlIdx);
+      const endOff = effectiveOffset + nlIdx + 1;
+      pos = nlIdx + 1;
+      consumedBytes = pos;
+      processSegment(lineBuf, endOff);
+    }
+    if (allowIncompleteTail && pos < chunk.length) {
+      const tailBuf = chunk.subarray(pos);
+      const endOff = effectiveOffset + chunk.length;
+      consumedBytes = chunk.length;
+      processSegment(tailBuf, endOff);
+    }
+
+    let targetSizeAfter = targetSizeBefore;
+    if (validLines.length > 0) {
+      mkdirSync(dirname(dst), { recursive: true });
+      const payload = `${validLines.join('\n')}\n`;
+      appendFileSync(dst, payload, 'utf8');
+      try {
+        targetSizeAfter = statSync(dst).size;
+      } catch {
+        targetSizeAfter = targetSizeBefore + Buffer.byteLength(payload, 'utf8');
+      }
+    }
+    return {
+      appendedCount: validLines.length,
+      nextOffset: effectiveOffset + consumedBytes,
+      detectedSessionId,
+      targetSizeAfter,
+    };
+  } catch {
+    return noop;
+  }
+}
 
 export function buildCodexDesktopUrl(sessionId = '') {
   const sid = String(sessionId || '').trim();
@@ -229,103 +540,207 @@ export function spawnWorkerDispatchCodexTurn({
   });
 
   const stderrStream = createWriteStream(stderrFilePath, { flags: 'a', encoding: 'utf8' });
+  const stdoutDecoder = new StringDecoder('utf8');
+  const stderrDecoder = new StringDecoder('utf8');
   let stderrBuf = '';
+  let stdoutBuf = '';
   let sourceEventsFile = '';
   let sourceStatusFile = '';
   let sourceFinalFile = '';
+  let runnerPid = 0;
+  let worktreeUsed = null;
+  let worktreeInfo = null;
+  let startupCwd = '';
   let desktopUrl = '';
+  let lastEmittedStartupKey = '';
+  let lastEmittedDesktopUrl = '';
   let detectedSessionId = String(sessionId || '').trim();
   let tailOffset = 0;
-  let tailCarry = Buffer.alloc(0);
+  let lastTargetSize = -1;
+  try {
+    lastTargetSize = existsSync(eventsFilePath) ? statSync(eventsFilePath).size : 0;
+  } catch {
+    lastTargetSize = -1;
+  }
 
-  const flushSourceEvents = () => {
+  const flushSourceEvents = ({ allowIncompleteTail = false } = {}) => {
     if (!sourceEventsFile || !existsSync(sourceEventsFile)) return;
     try {
-      const st = statSync(sourceEventsFile);
-      if (!st.isFile() || st.size <= tailOffset) return;
-      const toRead = st.size - tailOffset;
-      const fd = openSync(sourceEventsFile, 'r');
-      let chunk = Buffer.alloc(0);
+      let curTargetSize = 0;
       try {
-        const buf = Buffer.alloc(toRead);
-        const n = readSync(fd, buf, 0, toRead, tailOffset);
-        chunk = n < toRead ? buf.subarray(0, n) : buf;
-        tailOffset += n;
-      } finally {
-        closeSync(fd);
+        curTargetSize = existsSync(eventsFilePath) ? statSync(eventsFilePath).size : 0;
+      } catch {
+        curTargetSize = 0;
       }
-      if (chunk.length === 0) return;
-      const combined = tailCarry.length > 0 ? Buffer.concat([tailCarry, chunk]) : chunk;
-      const lastNl = combined.lastIndexOf(0x0a);
-      if (lastNl === -1) {
-        tailCarry = combined;
-        return;
+      const externallyModified = lastTargetSize < 0 || curTargetSize !== lastTargetSize;
+      const syncRes = syncWorkerDispatchSourceEvents({
+        sourceEventsFile,
+        targetEventsFile: eventsFilePath,
+        startOffset: externallyModified ? null : tailOffset,
+        allowIncompleteTail,
+      });
+      if (syncRes.nextOffset > tailOffset) {
+        tailOffset = syncRes.nextOffset;
       }
-      const ready = combined.subarray(0, lastNl + 1);
-      tailCarry = combined.subarray(lastNl + 1);
-      const text = ready.toString('utf8');
-      const lines = text.split(/\r?\n/).filter((l) => l.trim());
-      const validLines = [];
-      for (const line of lines) {
-        try {
-          const parsed = JSON.parse(line);
-          if (parsed && typeof parsed === 'object') {
-            if (parsed.type === 'thread.started' && parsed.thread_id && !detectedSessionId) {
-              detectedSessionId = String(parsed.thread_id).trim();
-            }
-            validLines.push(JSON.stringify(parsed));
-          }
-        } catch {
-          // Ignore non-JSON line
-        }
+      if (syncRes.targetSizeAfter >= 0) {
+        lastTargetSize = syncRes.targetSizeAfter;
       }
-      if (validLines.length > 0) {
-        appendFileSync(eventsFilePath, `${validLines.join('\n')}\n`, 'utf8');
+      if (syncRes.detectedSessionId && !detectedSessionId) {
+        detectedSessionId = syncRes.detectedSessionId;
       }
     } catch {
       // Transient read errors while Invoke-CodexTask writes
     }
   };
 
-  const tailTimer = setInterval(flushSourceEvents, 250);
+  const enrichFromStatusFile = () => {
+    if (!sourceStatusFile) return null;
+    const stObj = readWorkerDispatchStatusSafe(sourceStatusFile);
+    if (!stObj) return null;
+    if (!sourceEventsFile && stObj.events) sourceEventsFile = String(stObj.events).trim();
+    if (!sourceFinalFile && stObj.final) sourceFinalFile = String(stObj.final).trim();
+    if (!runnerPid && stObj.runnerPid) runnerPid = Number(stObj.runnerPid) || 0;
+    if (!startupCwd && stObj.cwd) startupCwd = String(stObj.cwd).trim();
+    if (!worktreeInfo && stObj.worktree && typeof stObj.worktree === 'object') {
+      worktreeInfo = stObj.worktree;
+      if (worktreeUsed === null && typeof stObj.worktree.used === 'boolean') {
+        worktreeUsed = stObj.worktree.used;
+      }
+    }
+    return stObj;
+  };
+
+  const emitStartupMetaIfChanged = (baseMeta = null) => {
+    if (typeof onStartupMeta !== 'function') return;
+    if (!sourceStatusFile && !sourceEventsFile && !sourceFinalFile && !runnerPid) return;
+    const payload = {
+      ...(baseMeta && typeof baseMeta === 'object' ? baseMeta : {}),
+      statusFile: sourceStatusFile,
+      eventsFile: sourceEventsFile,
+      sourceEventsFile,
+      finalFile: sourceFinalFile,
+      sourceFinalFile,
+      runnerPid: runnerPid || Number(baseMeta?.runnerPid) || 0,
+      ...(startupCwd ? { cwd: startupCwd } : {}),
+      ...(worktreeInfo ? { worktree: worktreeInfo } : {}),
+      ...(typeof worktreeUsed === 'boolean' ? { worktreeUsed } : {}),
+    };
+    const dedupKey = JSON.stringify([
+      payload.statusFile,
+      payload.eventsFile,
+      payload.finalFile,
+      payload.runnerPid,
+      payload.worktreeUsed ?? null,
+      payload.worktree?.topology || '',
+    ]);
+    if (dedupKey === lastEmittedStartupKey) return;
+    lastEmittedStartupKey = dedupKey;
+    try {
+      onStartupMeta(payload);
+    } catch {
+      // Non-fatal startup metadata callback error
+    }
+  };
+
+  const emitDesktopUrlIfValid = (rawUrl) => {
+    const url = String(rawUrl || '').trim();
+    if (!CODEX_DESKTOP_URL_RE.test(url)) return;
+    desktopUrl = url;
+    const m = url.match(/codex:\/\/threads\/([0-9a-f-]{8,64})/i);
+    if (m?.[1]) detectedSessionId = m[1];
+    if (url === lastEmittedDesktopUrl) return;
+    lastEmittedDesktopUrl = url;
+    if (typeof onDesktopUrl === 'function') {
+      onDesktopUrl({ desktopUrl, sessionId: detectedSessionId });
+    }
+  };
+
+  const tailTimer = setInterval(() => flushSourceEvents(), 250);
   tailTimer.unref?.();
 
   const handleStderrLine = (rawLine) => {
-    const line = String(rawLine || '').trim();
+    const line = String(rawLine || '').replace(/^\uFEFF/, '').trim();
     if (!line) return;
-    if (line.startsWith('WORKER_STARTUP=')) {
-      try {
-        const meta = JSON.parse(line.slice('WORKER_STARTUP='.length));
-        if (meta && typeof meta === 'object') {
-          if (meta.eventsFile) sourceEventsFile = String(meta.eventsFile);
-          if (meta.statusFile) sourceStatusFile = String(meta.statusFile);
-          if (meta.finalFile) sourceFinalFile = String(meta.finalFile);
-          if (typeof onStartupMeta === 'function') {
-            onStartupMeta(meta);
-          }
-        }
-      } catch {
-        // Ignore malformed startup JSON
+    const meta = parseWorkerStartupLine(line);
+    if (meta) {
+      if (meta.eventsFile) sourceEventsFile = meta.eventsFile;
+      if (meta.statusFile) sourceStatusFile = meta.statusFile;
+      if (meta.finalFile) sourceFinalFile = meta.finalFile;
+      if (meta.runnerPid) runnerPid = meta.runnerPid;
+      if (meta.cwd) startupCwd = String(meta.cwd).trim();
+      if (typeof meta.worktreeUsed === 'boolean') worktreeUsed = meta.worktreeUsed;
+      if (meta.worktree && typeof meta.worktree === 'object') worktreeInfo = meta.worktree;
+      if (sourceStatusFile && (!sourceFinalFile || !sourceEventsFile || !worktreeInfo)) {
+        enrichFromStatusFile();
+      }
+      emitStartupMetaIfChanged(meta);
+      if (sourceEventsFile) flushSourceEvents();
+      return;
+    }
+    const desktopMatch = line.match(/^CODEX_DESKTOP_URL(?:=|\s+)(.+)$/);
+    if (desktopMatch?.[1]) {
+      emitDesktopUrlIfValid(desktopMatch[1]);
+    }
+  };
+
+  const handleStdoutLine = (rawLine) => {
+    const line = String(rawLine || '').replace(/^\uFEFF/, '').trim();
+    if (!line) return;
+    const statusMatch = line.match(/^状态[：:]\s*(.+)$/) || line.match(/^statusFile[：:=]\s*(.+)$/i);
+    if (statusMatch?.[1]) {
+      const cand = statusMatch[1].trim();
+      if (isSafeAbsoluteWorkerPath(cand) && !sourceStatusFile) {
+        sourceStatusFile = cand;
+        enrichFromStatusFile();
+        emitStartupMetaIfChanged();
+        if (sourceEventsFile) flushSourceEvents();
       }
       return;
     }
-    if (line.startsWith('CODEX_DESKTOP_URL=')) {
-      const url = line.slice('CODEX_DESKTOP_URL='.length).trim();
-      if (CODEX_DESKTOP_URL_RE.test(url)) {
-        desktopUrl = url;
-        const m = url.match(/codex:\/\/threads\/([0-9a-f-]{8,64})/i);
-        if (m?.[1]) detectedSessionId = m[1];
-        if (typeof onDesktopUrl === 'function') {
-          onDesktopUrl({ desktopUrl, sessionId: detectedSessionId });
-        }
+    const eventsMatch = line.match(/^进度[：:]\s*(.+)$/) || line.match(/^eventsFile[：:=]\s*(.+)$/i);
+    if (eventsMatch?.[1]) {
+      const cand = eventsMatch[1].trim();
+      if (isSafeAbsoluteWorkerPath(cand) && !sourceEventsFile) {
+        sourceEventsFile = cand;
+        emitStartupMetaIfChanged();
+        flushSourceEvents();
+      }
+      return;
+    }
+    const sessionMatch = line.match(/^会话[：:]\s*([0-9a-f-]{8,64})$/i);
+    if (sessionMatch?.[1] && !detectedSessionId) {
+      detectedSessionId = sessionMatch[1].trim();
+      return;
+    }
+    const desktopMatch = line.match(/^桌面直达[：:]\s*(codex:\/\/threads\/[0-9a-f-]{8,64})$/i);
+    if (desktopMatch?.[1]) {
+      emitDesktopUrlIfValid(desktopMatch[1]);
+      return;
+    }
+    const finalMatch =
+      line.match(/^(?:结束[：:].*[；;]\s*)?最终报告[：:]\s*(.+)$/) ||
+      line.match(/^finalFile[：:=]\s*(.+)$/i);
+    if (finalMatch?.[1]) {
+      const cand = finalMatch[1].trim();
+      if (isSafeAbsoluteWorkerPath(cand) && !sourceFinalFile) {
+        sourceFinalFile = cand;
+        emitStartupMetaIfChanged();
       }
     }
   };
 
-  child.stdout?.on('data', () => {});
+  child.stdout?.on('data', (chunk) => {
+    const str = Buffer.isBuffer(chunk) ? stdoutDecoder.write(chunk) : String(chunk || '');
+    stdoutBuf += str;
+    const parts = stdoutBuf.split(/\r?\n/);
+    stdoutBuf = parts.pop() || '';
+    for (const part of parts) {
+      handleStdoutLine(part);
+    }
+  });
 
   child.stderr?.on('data', (chunk) => {
-    const str = chunk.toString('utf8');
+    const str = Buffer.isBuffer(chunk) ? stderrDecoder.write(chunk) : String(chunk || '');
     try {
       stderrStream.write(str);
     } catch {
@@ -344,59 +759,54 @@ export function spawnWorkerDispatchCodexTurn({
     if (finished) return;
     finished = true;
     clearInterval(tailTimer);
-    if (stderrBuf.trim()) handleStderrLine(stderrBuf);
+    const remStderr = stderrDecoder.end();
+    if (remStderr) {
+      try {
+        stderrStream.write(remStderr);
+      } catch {
+        // ignore
+      }
+      stderrBuf += remStderr;
+    }
+    const remStdout = stdoutDecoder.end();
+    if (remStdout) stdoutBuf += remStdout;
+    for (const part of stderrBuf.split(/\r?\n/)) {
+      if (part.trim()) handleStderrLine(part);
+    }
+    stderrBuf = '';
+    for (const part of stdoutBuf.split(/\r?\n/)) {
+      if (part.trim()) handleStdoutLine(part);
+    }
+    stdoutBuf = '';
     try {
       stderrStream.end();
     } catch {
       // ignore
     }
-    flushSourceEvents();
-    if (tailCarry.length > 0) {
-      const tailStr = tailCarry.toString('utf8').trim();
-      tailCarry = Buffer.alloc(0);
-      if (tailStr) {
-        try {
-          const parsed = JSON.parse(tailStr);
-          if (parsed && typeof parsed === 'object') {
-            appendFileSync(eventsFilePath, `${JSON.stringify(parsed)}\n`, 'utf8');
-          }
-        } catch {
-          // ignore
-        }
+
+    const statusMeta = sourceStatusFile ? readWorkerDispatchStatusSafe(sourceStatusFile) : null;
+    if (statusMeta) {
+      if (!sourceEventsFile && statusMeta.events) {
+        sourceEventsFile = String(statusMeta.events).trim();
+      }
+      if (!sourceFinalFile && statusMeta.final) {
+        sourceFinalFile = String(statusMeta.final).trim();
+      }
+      if (!runnerPid && statusMeta.runnerPid) {
+        runnerPid = Number(statusMeta.runnerPid) || 0;
+      }
+      if (statusMeta.desktopUrl && CODEX_DESKTOP_URL_RE.test(statusMeta.desktopUrl)) {
+        desktopUrl = statusMeta.desktopUrl;
+      }
+      if (statusMeta.sessionId) {
+        detectedSessionId = String(statusMeta.sessionId).trim();
       }
     }
 
-    let statusMeta = null;
-    if (sourceStatusFile && existsSync(sourceStatusFile)) {
-      try {
-        statusMeta = JSON.parse(readFileSync(sourceStatusFile, 'utf8'));
-        if (!sourceEventsFile && statusMeta?.events) {
-          sourceEventsFile = String(statusMeta.events);
-          flushSourceEvents();
-        }
-        if (!sourceFinalFile && statusMeta?.final) {
-          sourceFinalFile = String(statusMeta.final);
-        }
-        if (statusMeta?.desktopUrl && CODEX_DESKTOP_URL_RE.test(statusMeta.desktopUrl)) {
-          desktopUrl = statusMeta.desktopUrl;
-        }
-        if (statusMeta?.sessionId) {
-          detectedSessionId = String(statusMeta.sessionId).trim();
-        }
-      } catch {
-        statusMeta = null;
-      }
-    }
+    flushSourceEvents({ allowIncompleteTail: true });
 
-    if (lastMsgFilePath && sourceFinalFile && existsSync(sourceFinalFile)) {
-      try {
-        if (!existsSync(lastMsgFilePath) || statSync(lastMsgFilePath).size === 0) {
-          mkdirSync(dirname(lastMsgFilePath), { recursive: true });
-          copyFileSync(sourceFinalFile, lastMsgFilePath);
-        }
-      } catch {
-        // ignore
-      }
+    if (lastMsgFilePath && sourceFinalFile) {
+      syncWorkerDispatchFinalMessage({ sourceFinalFile, lastMsgFilePath });
     }
 
     if (typeof onExit === 'function') {
@@ -406,8 +816,11 @@ export function spawnWorkerDispatchCodexTurn({
         statusMeta: {
           ...(statusMeta || {}),
           statusFile: sourceStatusFile,
+          eventsFile: sourceEventsFile,
           sourceEventsFile,
+          finalFile: sourceFinalFile,
           sourceFinalFile,
+          ...(runnerPid ? { runnerPid } : {}),
           desktopUrl: desktopUrl || buildCodexDesktopUrl(detectedSessionId),
           sessionId: detectedSessionId,
         },

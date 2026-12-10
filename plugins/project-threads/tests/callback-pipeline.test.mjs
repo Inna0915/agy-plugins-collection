@@ -574,7 +574,7 @@ test('hooks.json and hook runner scripts satisfy cross-platform invocation and l
   const hooks = JSON.parse(readFileSync(new URL('../hooks.json', import.meta.url), 'utf8'));
   const lifecycle = hooks['apt-lifecycle'];
   assert.equal(lifecycle.enabled, true);
-  assert.equal(lifecycle.PreInvocation[0].timeout, 5);
+  assert.equal(lifecycle.PreInvocation[0].timeout, 10);
   assert.equal(lifecycle.PreToolUse[0].hooks[0].timeout, 5);
   assert.equal(lifecycle.Stop[0].timeout, 8);
 

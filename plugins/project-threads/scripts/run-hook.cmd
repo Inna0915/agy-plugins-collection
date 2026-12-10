@@ -5,9 +5,20 @@ set "HANDLER=%~dp0hook-handler.mjs"
 set "NODE_PROBE=const [a,b]=process.versions.node.split('.').map(Number),ok=a===22?Math.sign(b-12.5)===1:Math.sign(a-22.5)===1;process.exit(ok?(typeof require('node:sqlite').DatabaseSync==='function'?0:1):1)"
 set "_APT_WIN_BIN="
 set "_APT_WIN_MODE="
+set "_APT_FAST_TRY="
+set "_APT_FAST_SRC="
+set "_APT_SEEN_NODE="
+
+call :try_agy_fast ANTIGRAVITY_USER_DATA_DIR "\bin\agy-node.cmd" cmd user_data
+if defined _APT_WIN_BIN goto :run_selected
+:after_fast_user_data
+call :try_agy_fast APPDATA "\Antigravity\bin\agy-node.cmd" cmd appdata
+if defined _APT_WIN_BIN goto :run_selected
+:after_fast_appdata
 
 for /f "delims=" %%N in ('where node 2^>nul') do (
   set "_APT_CAND=%%N"
+  if not defined _APT_SEEN_NODE set "_APT_SEEN_NODE=%%N"
   call :probe_cand exe
   if defined _APT_WIN_BIN goto :run_selected
 )
@@ -25,11 +36,7 @@ if defined _APT_WIN_BIN goto :run_selected
 
 call :try_env_rel ANTIGRAVITY_USER_DATA_DIR "\bin\agy-node.exe" exe
 if defined _APT_WIN_BIN goto :run_selected
-call :try_env_rel ANTIGRAVITY_USER_DATA_DIR "\bin\agy-node.cmd" cmd
-if defined _APT_WIN_BIN goto :run_selected
 call :try_env_rel APPDATA "\Antigravity\bin\agy-node.exe" exe
-if defined _APT_WIN_BIN goto :run_selected
-call :try_env_rel APPDATA "\Antigravity\bin\agy-node.cmd" cmd
 if defined _APT_WIN_BIN goto :run_selected
 
 for /f "delims=" %%N in ('where agy-node 2^>nul') do (
@@ -48,17 +55,18 @@ goto :fail_open
 :run_selected
 if "%_APT_WIN_MODE%"=="cmd" (
   call "%_APT_WIN_BIN%" "%HANDLER%" %*
-  if not errorlevel 1 exit /b 0
+  if not errorlevel 1 if errorlevel 0 exit /b 0
+  if defined _APT_FAST_TRY goto :handle_fast_failure
   goto :fail_open
 )
 if "%_APT_WIN_MODE%"=="electron" (
   set "ELECTRON_RUN_AS_NODE=1"
   "%_APT_WIN_BIN%" "%HANDLER%" %*
-  if not errorlevel 1 exit /b 0
+  if not errorlevel 1 if errorlevel 0 exit /b 0
   goto :fail_open
 )
 "%_APT_WIN_BIN%" "%HANDLER%" %*
-if not errorlevel 1 exit /b 0
+if not errorlevel 1 if errorlevel 0 exit /b 0
 
 :fail_open
 if /i "%~1"=="Stop" (
@@ -70,6 +78,34 @@ if /i "%~1"=="Stop" (
 )
 exit /b 0
 
+:handle_fast_failure
+set "_APT_FAST_TRY="
+call "%_APT_WIN_BIN%" -e "%NODE_PROBE%" <nul >nul 2>nul
+if not errorlevel 1 if errorlevel 0 goto :fail_open
+set "_APT_WIN_BIN="
+set "_APT_WIN_MODE="
+if "%_APT_FAST_SRC%"=="user_data" goto :after_fast_user_data
+goto :after_fast_appdata
+
+:try_agy_fast
+if not defined %~1 exit /b 1
+setlocal EnableDelayedExpansion
+set "_APT_ENV=!%~1!"
+set _APT_NOQ=!_APT_ENV:"=!
+if not "!_APT_NOQ!"=="!_APT_ENV!" (endlocal & exit /b 1)
+set "_APT_CAND=!_APT_ENV!%~2"
+if /i "%~3"=="cmd" set "_APT_NOP=!_APT_CAND:%%=!"
+if /i "%~3"=="cmd" if not "!_APT_NOP!"=="!_APT_CAND!" (endlocal & exit /b 1)
+if /i "%~3"=="cmd" set "_APT_NOC=!_APT_CAND:^=!"
+if /i "%~3"=="cmd" if not "!_APT_NOC!"=="!_APT_CAND!" (endlocal & exit /b 1)
+endlocal & set "_APT_CAND=%_APT_CAND%"
+if not exist "%_APT_CAND%" exit /b 1
+set "_APT_WIN_BIN=%_APT_CAND%"
+set "_APT_WIN_MODE=%~3"
+set "_APT_FAST_TRY=1"
+set "_APT_FAST_SRC=%~4"
+exit /b 0
+
 :try_env_rel
 if not defined %~1 exit /b 1
 setlocal EnableDelayedExpansion
@@ -78,6 +114,7 @@ set _APT_NOQ=!_APT_ENV:"=!
 if not "!_APT_NOQ!"=="!_APT_ENV!" (endlocal & exit /b 1)
 set "_APT_CAND=!_APT_ENV!%~2"
 endlocal & set "_APT_CAND=%_APT_CAND%"
+if defined _APT_SEEN_NODE if /i "%_APT_CAND%"=="%_APT_SEEN_NODE%" exit /b 1
 call :probe_cand %~3
 exit /b %errorlevel%
 
@@ -94,7 +131,7 @@ if "%_APT_CAND_EXT%"=="" exit /b 1
 if "%~1"=="electron" (
   set "ELECTRON_RUN_AS_NODE=1"
   "%_APT_CAND%" -e "%NODE_PROBE%" <nul >nul 2>nul
-  if not errorlevel 1 (
+  if not errorlevel 1 if errorlevel 0 (
     set "_APT_WIN_BIN=%_APT_CAND%"
     set "_APT_WIN_MODE=electron"
     exit /b 0
@@ -106,7 +143,7 @@ if /i "%_APT_CAND_EXT%"==".cmd" goto :probe_cmd_shim
 if /i "%_APT_CAND_EXT%"==".bat" goto :probe_cmd_shim
 if "%~1"=="cmd" exit /b 1
 "%_APT_CAND%" -e "%NODE_PROBE%" <nul >nul 2>nul
-if not errorlevel 1 (
+if not errorlevel 1 if errorlevel 0 (
   set "_APT_WIN_BIN=%_APT_CAND%"
   set "_APT_WIN_MODE=exe"
   exit /b 0
@@ -115,11 +152,13 @@ exit /b 1
 
 :probe_cmd_shim
 setlocal EnableDelayedExpansion
-set _APT_NOP=!_APT_CAND:%%=!
+set "_APT_NOP=!_APT_CAND:%%=!"
 if not "!_APT_NOP!"=="!_APT_CAND!" (endlocal & exit /b 1)
+set "_APT_NOC=!_APT_CAND:^=!"
+if not "!_APT_NOC!"=="!_APT_CAND!" (endlocal & exit /b 1)
 endlocal
 call "%_APT_CAND%" -e "%NODE_PROBE%" <nul >nul 2>nul
-if not errorlevel 1 (
+if not errorlevel 1 if errorlevel 0 (
   set "_APT_WIN_BIN=%_APT_CAND%"
   set "_APT_WIN_MODE=cmd"
   exit /b 0

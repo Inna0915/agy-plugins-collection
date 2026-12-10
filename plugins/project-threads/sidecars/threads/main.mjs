@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Response, SidecarApp } from 'sidecar_sdk';
 import {
@@ -72,12 +72,17 @@ import {
   listScopedWorkspaceFiles,
   listTasksForScope,
   loadSettings,
+  enrichTaskDossierWithAutoReports,
+  listCoordinatorReportsForScope,
+  listProjectReportsForScope,
   markThreadRead,
   migrateProjectMemory,
+  openProjectReportExternallyForScope,
   parseAndValidateRawScopeInputs,
   probeCodexEnvironment,
   readMemoryTopic,
   readProjectMemory,
+  readProjectReportContentForScope,
   readTaskDossierDocForScope,
   readThreadMediaForScope,
   rebindCoordinator,
@@ -107,7 +112,7 @@ function resolvePluginRoot() {
 }
 
 const PLUGIN_ROOT = resolvePluginRoot();
-const SERVER_API_REVISION = 26;
+const SERVER_API_REVISION = 27;
 const SERVER_CAPABILITIES = [
   'settings',
   'settings_save_fast',
@@ -145,6 +150,7 @@ const SERVER_CAPABILITIES = [
   'task_dossier_todo_edit',
   'task_dossier_todo_advance',
   'task_dossier_todo_reorder',
+  'task_dossier_review_approval',
 ];
 try {
   assertNodeSqliteRuntime('sidecar');
@@ -397,6 +403,89 @@ app.page('/app.js', () =>
   }),
 );
 
+const WHALECHAN_ASSET_DIR = resolve(HERE, 'assets', 'whalechan');
+const WHALECHAN_ASSET_WHITELIST = new Set(['running.jpg', 'idle.jpg', 'warn.jpg']);
+const whalechanAssetCache = new Map();
+
+export function serveWhalechanAsset(rawName) {
+  const name = typeof rawName === 'string' ? rawName.trim() : '';
+  if (!name || /[\\/]|%2e|%2f|%5c|\.\.|\0/i.test(name)) {
+    return new Response('Bad Request', {
+      status: 400,
+      contentType: 'text/plain; charset=utf-8',
+      headers: {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'no-store',
+      },
+    });
+  }
+  if (!WHALECHAN_ASSET_WHITELIST.has(name)) {
+    return new Response('Not Found', {
+      status: 404,
+      contentType: 'text/plain; charset=utf-8',
+      headers: {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'no-store',
+      },
+    });
+  }
+  const resolvedPath = resolve(WHALECHAN_ASSET_DIR, name);
+  if (!resolvedPath.startsWith(`${WHALECHAN_ASSET_DIR}${sep}`)) {
+    return new Response('Bad Request', {
+      status: 400,
+      contentType: 'text/plain; charset=utf-8',
+      headers: {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'no-store',
+      },
+    });
+  }
+  let buf = whalechanAssetCache.get(name);
+  if (!buf) {
+    if (!existsSync(resolvedPath)) {
+      return new Response('Not Found', {
+        status: 404,
+        contentType: 'text/plain; charset=utf-8',
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'no-store',
+        },
+      });
+    }
+    try {
+      buf = readFileSync(resolvedPath);
+      whalechanAssetCache.set(name, buf);
+    } catch {
+      return new Response('Not Found', {
+        status: 404,
+        contentType: 'text/plain; charset=utf-8',
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'no-store',
+        },
+      });
+    }
+  }
+  return new Response(buf, {
+    status: 200,
+    contentType: 'image/jpeg',
+    headers: {
+      'Content-Type': 'image/jpeg',
+      'Cache-Control': 'public, max-age=86400',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  });
+}
+
+for (const assetName of WHALECHAN_ASSET_WHITELIST) {
+  app.page(`/assets/whalechan/${assetName}`, () => serveWhalechanAsset(assetName));
+}
+
 const STATE_SYNC_BUDGET_MS = 7000;
 const STATE_INFLIGHT_STALE_MS = 30_000;
 const SLOW_STATE_LOG_THRESHOLD_MS = 5000;
@@ -439,6 +528,13 @@ function ensureStateTasksFields(snap, { archivedOnly = false } = {}) {
       : 0,
     coordinatorLive:
       snap.coordinatorLive && typeof snap.coordinatorLive === 'object' ? snap.coordinatorLive : null,
+    latestCoordReport:
+      snap.latestCoordReport && typeof snap.latestCoordReport === 'object'
+        ? snap.latestCoordReport
+        : null,
+    coordReportCount: Number.isFinite(Number(snap.coordReportCount))
+      ? Number(snap.coordReportCount)
+      : 0,
   };
 }
 
@@ -1964,18 +2060,22 @@ async function handleTaskDossier(data = {}) {
       data.createIfMissing !== undefined &&
       data.createIfMissing !== null &&
       data.createIfMissing !== '';
-    const res = await getTaskDossierForScope({
+    const scopeParams = {
       workspacePath: data.workspacePath || data.workspace || '',
       workspaceKey: data.workspaceKey || data.scopeKey || '',
       coordinatorId: data.coordinatorId || '',
       conversationId: data.conversationId || '',
       projectId: data.projectId || '',
+    };
+    const res = await getTaskDossierForScope({
+      ...scopeParams,
       taskId: data.taskId || '',
       ...(typeof data.briefPath === 'string' ? { briefPath: data.briefPath } : {}),
       ...(hasCreateIfMissing ? { createIfMissing: parseBool(data.createIfMissing, false) } : {}),
     });
+    const enriched = await enrichTaskDossierWithAutoReports(res, scopeParams).catch(() => res);
     return {
-      ...res,
+      ...enriched,
       locale: resolveAppLocale(),
       serverInfo: buildServerInfo(),
     };
@@ -1994,6 +2094,39 @@ app.api('/api/task_dossier', handleTaskDossier, 'GET');
 
 async function handleTaskDossierDoc(data = {}) {
   try {
+    const docIdStr = String(data.docId || '').trim();
+    const rawTarget = String(data.target || data.path || '').trim();
+    if (docIdStr.startsWith('auto:') && rawTarget) {
+      const autoRes = await readProjectReportContentForScope({
+        workspacePath: data.workspacePath || data.workspace || '',
+        workspaceKey: data.workspaceKey || data.scopeKey || '',
+        coordinatorId: data.coordinatorId || '',
+        conversationId: data.conversationId || '',
+        projectId: data.projectId || '',
+        targetPath: rawTarget,
+      });
+      return {
+        ok: true,
+        taskId: String(data.taskId || '').trim(),
+        doc: {
+          id: docIdStr,
+          label: autoRes.fileName || basename(autoRes.absPath || rawTarget),
+          target: autoRes.displayPath || autoRes.absPath,
+          kind: 'file',
+          exists: true,
+          absPath: autoRes.absPath,
+          fileUri: autoRes.fileUri,
+          uri: autoRes.fileUri,
+          content: autoRes.content,
+          truncated: Boolean(autoRes.truncated),
+          byteSize: Number(autoRes.sizeBytes) || 0,
+          updatedAt: autoRes.mtimeIso || '',
+          autoDiscovered: true,
+        },
+        locale: resolveAppLocale(),
+        serverInfo: buildServerInfo(),
+      };
+    }
     const res = await readTaskDossierDocForScope({
       workspacePath: data.workspacePath || data.workspace || '',
       workspaceKey: data.workspaceKey || data.scopeKey || '',
@@ -2001,8 +2134,8 @@ async function handleTaskDossierDoc(data = {}) {
       conversationId: data.conversationId || '',
       projectId: data.projectId || '',
       taskId: data.taskId || '',
-      docId: data.docId || '',
-      target: data.target || data.path || '',
+      docId: docIdStr,
+      target: rawTarget,
     });
     return {
       ...res,
@@ -2021,6 +2154,137 @@ async function handleTaskDossierDoc(data = {}) {
   }
 }
 app.api('/api/task_dossier_doc', handleTaskDossierDoc, 'GET');
+
+function inferReportErrorStatusCode(err) {
+  if (Number.isInteger(err?.statusCode)) return err.statusCode;
+  const code = String(err?.code || '').trim();
+  if (code === 'forbidden') return 403;
+  if (code === 'not_found') return 404;
+  if (code === 'too_large') return 413;
+  if (code === 'invalid_argument' || code === 'scope_required') return 400;
+  return 500;
+}
+
+async function handleProjectReports(data = {}) {
+  try {
+    const res = await listProjectReportsForScope({
+      workspacePath: data.workspacePath || data.workspace || '',
+      workspaceKey: data.workspaceKey || data.scopeKey || '',
+      coordinatorId: data.coordinatorId || '',
+      conversationId: data.conversationId || '',
+      projectId: data.projectId || '',
+      taskId: data.taskId || '',
+      threadId: data.threadId || '',
+      query: data.query || data.q || '',
+      includeArchived: data.includeArchived === undefined ? true : parseBool(data.includeArchived, true),
+      limit: data.limit,
+      maxColdScans: data.maxColdScans,
+    });
+    return {
+      ...res,
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      statusCode: inferReportErrorStatusCode(err),
+      errorCode: String(err?.code || 'reports_error'),
+      error: err.message,
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  }
+}
+app.api('/api/project_reports', handleProjectReports, 'GET');
+
+async function handleReportFile(data = {}) {
+  try {
+    const res = await readProjectReportContentForScope({
+      workspacePath: data.workspacePath || data.workspace || '',
+      workspaceKey: data.workspaceKey || data.scopeKey || '',
+      coordinatorId: data.coordinatorId || '',
+      conversationId: data.conversationId || '',
+      projectId: data.projectId || '',
+      path: data.path || data.target || '',
+    });
+    return {
+      ...res,
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      statusCode: inferReportErrorStatusCode(err),
+      errorCode: String(err?.code || 'report_read_error'),
+      error: err.message,
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  }
+}
+app.api('/api/report_file', handleReportFile, 'GET');
+
+async function handleReportOpen(data = {}) {
+  try {
+    const res = await openProjectReportExternallyForScope({
+      workspacePath: data.workspacePath || data.workspace || '',
+      workspaceKey: data.workspaceKey || data.scopeKey || '',
+      coordinatorId: data.coordinatorId || '',
+      conversationId: data.conversationId || '',
+      projectId: data.projectId || '',
+      path: data.path || data.target || '',
+    });
+    return {
+      ...res,
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      statusCode: inferReportErrorStatusCode(err),
+      errorCode: String(err?.code || 'report_open_error'),
+      error: err.message,
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  }
+}
+app.api('/api/report_open', handleReportOpen, 'POST');
+
+async function handleCoordReports(data = {}) {
+  try {
+    const res = await listCoordinatorReportsForScope({
+      workspacePath: data.workspacePath || data.workspace || '',
+      workspaceKey: data.workspaceKey || data.scopeKey || '',
+      coordinatorId: data.coordinatorId || '',
+      conversationId: data.conversationId || '',
+      projectId: data.projectId || '',
+      threadId: data.threadId || '',
+      taskId: data.taskId || '',
+      query: data.query || data.q || '',
+      includeRetired: parseBool(data.includeRetired, false),
+      limit: data.limit,
+    });
+    return {
+      ...res,
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      statusCode: inferReportErrorStatusCode(err),
+      errorCode: String(err?.code || 'coord_reports_error'),
+      error: err.message,
+      locale: resolveAppLocale(),
+      serverInfo: buildServerInfo(),
+    };
+  }
+}
+app.api('/api/coord_reports', handleCoordReports, 'GET');
 
 async function handleTaskDossierAction(data = {}) {
   const normAction = String(data?.action || '').trim().toLowerCase();
@@ -2060,6 +2324,9 @@ async function handleTaskDossierAction(data = {}) {
       ...(data.expectedCurrentSha256 !== undefined
         ? { expectedCurrentSha256: data.expectedCurrentSha256 }
         : {}),
+      ...(data.expectedCandidateSha256 !== undefined
+        ? { expectedCandidateSha256: data.expectedCandidateSha256 }
+        : {}),
       ...(data.docId !== undefined ? { docId: data.docId } : {}),
       ...(resolvedDocKind !== undefined ? { docKind: resolvedDocKind } : {}),
       ...(data.label !== undefined ? { label: data.label } : {}),
@@ -2098,12 +2365,18 @@ async function handleTaskDossierAction(data = {}) {
       errorCode: inferTaskErrorCode(err),
       error: err.message,
       ...(err?.deduplicated !== undefined ? { deduplicated: Boolean(err.deduplicated) } : {}),
+      ...(err?.conflictReason !== undefined ? { conflictReason: err.conflictReason } : {}),
       ...(err?.backgroundRefresh !== undefined ? { backgroundRefresh: err.backgroundRefresh } : {}),
+      ...(err?.pendingReview !== undefined ? { pendingReview: err.pendingReview } : {}),
       ...(err?.dossier !== undefined ? { dossier: err.dossier } : {}),
       ...(err?.task !== undefined ? { task: err.task } : {}),
       ...(err?.currentSha256 !== undefined ? { currentSha256: err.currentSha256 } : {}),
       ...(err?.expectedCurrentSha256 !== undefined
         ? { expectedCurrentSha256: err.expectedCurrentSha256 }
+        : {}),
+      ...(err?.candidateSha256 !== undefined ? { candidateSha256: err.candidateSha256 } : {}),
+      ...(err?.expectedCandidateSha256 !== undefined
+        ? { expectedCandidateSha256: err.expectedCandidateSha256 }
         : {}),
       locale: resolveAppLocale(),
       serverInfo: buildServerInfo(),
