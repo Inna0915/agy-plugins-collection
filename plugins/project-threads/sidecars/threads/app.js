@@ -1740,6 +1740,13 @@
       gcSkinPopoverTitle: 'Companion Skin',
       gcSkinPopoverHint: 'Shift+Click cycles',
       gcPokeTip: 'Poke companion',
+      gcWhalePokeTip: 'Poke Whale-chan to interact (use the skin pill or Settings to switch skins)',
+      gcFxPokeTip: 'Click to interact & view live status (use the skin pill or Settings to switch FX)',
+      gcBubbleDismissAria: 'Dismiss companion speech bubble',
+      gcSwitchingBubbleLines: [
+        'Switching workspaces -- give me a moment to refresh the board~',
+        'Syncing the new workspace snapshot, almost ready~',
+      ],
       gcPokeAria: (skinName, moodLabel) =>
         `${skinName} (${moodLabel}), click to poke`,
       gcMoodLabels: {
@@ -1866,6 +1873,101 @@
         'Feeling the love! Companion motivation +100%!',
         'Triple-tap cheer unlocked, spirits soaring at max charge!',
       ],
+      gcWhaleDialogues: {
+        running: [
+          'Shh -- deep-thinking through your {running} running threads right now, do not nudge my train of thought~',
+          'Full CoT reasoning engaged! Grab a sip of water and I will report right back!',
+          'No rushing, compute at full throttle -- remember to treat me to an extra bowl of white rice later!',
+          '(Deep deduction mode... even my ahoge is standing straight up!)',
+          'Running {running}/{total} threads smoothly in parallel, keeping my eyes on the progress bar ✦',
+          'Digging through source files for hard evidence, maximum rigor engaged~',
+        ],
+        idle: [
+          'All {ready} threads settled and ready! Dinner time -- two big bowls of white rice first~',
+          'Board is all green! Taking a well-earned breather is totally justified, right?',
+          'Steamed white rice is the one true compute currency -- full energy today!',
+          'Headpats allowed, hands off my white rice bowl and mini blue whale plushie!',
+          'Hmph, wrapped up all {ready} threads already -- dispatch new work whenever you are ready~',
+          'Standby recharge mode... poke me once and a tiny bubble pops out ○°',
+        ],
+        waiting: [
+          '{waiting} pending decision(s) waiting for your call -- open the card and I will help you pick~',
+          'Options are ready on the table! Just tap your decision and I will jump right back to work~',
+          'Gentle nudge: there is an item waiting for your confirmation (no thread errors here~)',
+          'Waiting on your call... sneaking half a bowl of white rice while you decide is fine, right?',
+        ],
+        warn: [
+          'Whoa! Not a server-busy glitch -- there is a real alert among your {total} threads, go take a look!',
+          'Whoa! Not a server-busy glitch -- a real thread alert needs your eyes right now!',
+          'Red light flashing! I am breaking into anime sweat drops over here!',
+          'Something needs attention ({total} active threads) -- open the card and we will fix it together~',
+          'Firefighting time! Double bowls of white rice as soon as we clear this alert!',
+        ],
+        combo: [
+          'Hey! Poke me one more time and I will pretend "Server is busy, please try again later"!',
+          'Stop poking my ahoge! Bend it and my compute leaks out!',
+          'Half a bowl of rice per poke -- you already owe me three bowls of white rice!',
+          'Eek, stop poking so fast... quietly recharging right now (*/ω＼*)',
+          'My whale-fin ears are sensitive! One more poke and I am tail-slapping the keyboard!',
+        ],
+      },
+      gcCyberpetDialogues: {
+        running: [
+          'Tap-tap-tap... paws flying on the keyboard across {running} running threads!',
+          'Meow~ watching your {running} background tasks like a hawk, do not unplug me!',
+          'Paws smoking to hit the deadline -- extra dried fish treats today, meow~',
+          'Coding in the zone! Chin rubs okay, pawing my shortcut keys forbidden!',
+        ],
+        idle: [
+          'Purr purr... all {ready} threads wrapped cleanly, curling up for a quick catnap~',
+          'Zzz... low-power kitty standby on; shake the treat tin for a new task!',
+          'Keyboard polished and ready for the next tap-tap sprint!',
+          'Chin scritch received~ zero-bug guardian cat on duty!',
+        ],
+        waiting: [
+          'Meow~ {waiting} decision(s) waiting on your paw print, tap the card whenever ready!',
+          'Ears perked gently -- no bugs biting, just waiting for your call meow~',
+          'Proposal placed neatly beside your keyboard, ready for your sign-off!',
+        ],
+        warn: [
+          'Meow?! Fur puffed up -- a stalled or errored thread needs you!',
+          'Ears perked up! Alert light on the board, tap the card to inspect!',
+          'Hissing at the bug did not fix it... boss, your rescue is needed meow!',
+        ],
+        combo: [
+          'Meow! Easy on the toe beans or I will smash the spacebar!',
+          'Purr frequency overloaded! Entering midnight zoomies mode!',
+          'Triple headpat logged! Writing extra fish treats onto my tab~',
+        ],
+      },
+      gcFxPulseDialogues: {
+        running: [
+          'Live pulse: {running} running of {total} active threads, cadence steady.',
+          'Parallel orchestration active: {running} lanes advancing smoothly.',
+          'Coordinator actively orchestrating -- click the progress bar to jump to live steps.',
+          'Live telemetry active and advancing smoothly.',
+        ],
+        idle: [
+          'All {ready} threads settled and standing by in low-power cruise.',
+          'Board is calm and ready for your next dispatch anytime.',
+          'All clear on standby -- use the skin pill or Settings to switch companion FX.',
+        ],
+        waiting: [
+          '{waiting} pending decision(s) awaiting your confirmation -- tap the card to review.',
+          'Board is healthy and awaiting your decision to proceed.',
+          'Pending review items ready -- click the focus card or pill to jump right in.',
+        ],
+        warn: [
+          'Live alert: stalled or errored threads need attention.',
+          'Attention signal across {total} active threads -- open highlighted items to resolve.',
+          'Manual inspection required -- click the focus card or pill to jump right in.',
+        ],
+        combo: [
+          'Pulse resonance boosted! Board telemetry locked on target.',
+          'Rapid check-in acknowledged -- live status tracking stays crisp.',
+          'Companion FX in sync (switch skins anytime via the skin pill or Settings).',
+        ],
+      },
       appearanceHdr: 'Companion & Motion',
       appearanceResetBtn: 'Reset Defaults',
       appearanceSkinLabel: 'Companion Skin',
@@ -3516,6 +3618,13 @@
       gcSkinPopoverTitle: '情绪伴侣皮肤',
       gcSkinPopoverHint: 'Shift+点击可快速轮换',
       gcPokeTip: '轻戳互动',
+      gcWhalePokeTip: '戳一戳鲸鱼娘互动（切换皮肤请点皮肤胶囊或设置）',
+      gcFxPokeTip: '点击互动查看实时状态（切换特效请点皮肤胶囊或设置）',
+      gcBubbleDismissAria: '收起伴随对话气泡',
+      gcSwitchingBubbleLines: [
+        '正在切换工作区，等本鲸刷一下看板~',
+        '新工作区数据同步中，稍等片刻就好~',
+      ],
       gcPokeAria: (skinName, moodLabel) =>
         `${skinName}（${moodLabel}），点击轻戳互动`,
       gcMoodLabels: {
@@ -3636,6 +3745,101 @@
         '被你偏爱到了，干劲 +100%！',
         '收到三连鼓励，伴侣能量瞬间满格！',
       ],
+      gcWhaleDialogues: {
+        running: [
+          '嘘——正在给你的 {running} 条线程做深度推演呢，别戳歪了思路~',
+          'CoT 思考链拉满中！先喝口水，跑完本鲸立刻给你汇报！',
+          '别催别催，算力全开中，待会儿记得加一碗白米饭！',
+          '（认真推演中…呆毛都竖起来了！）',
+          '这波 {running}/{total} 并行干活很稳，本鲸帮你盯紧进度条 ✦',
+          '正在翻源码查证据呢，严谨度必须拉满~',
+        ],
+        idle: [
+          '全员 {ready} 条线程就绪啦！开饭开饭，先炫两大碗白米饭~',
+          '看板绿油油的，理直气壮摸会儿鱼不过分吧？',
+          '白米饭才是算力唯一硬通货，今天也要元气满满！',
+          '摸头可以，但不准顺走我怀里的白米饭和伴宠小蓝鲸！',
+          '哼哼，这 {ready} 条任务本鲸早就收尾啦，有新活随时派发~',
+          '待机充能中…戳我一下掉一颗小泡泡 ○°',
+        ],
+        waiting: [
+          '有 {waiting} 项待决策正排排坐等你拍板呢，点开卡片我陪你挑~',
+          '方案都端上桌啦！就差你点一下确认，本鲸立刻继续干活~',
+          '轻轻提醒一下：有待你确认的事项哦，放心不是报错告警~',
+          '等你拍板中…顺便先帮本鲸续半碗白米饭不过分吧？',
+        ],
+        warn: [
+          '呜哇！不是服务器繁忙，当前 {total} 条线程里有告警快去看看呀！',
+          '呜哇！不是服务器繁忙，是真的有线程告警快去看看呀！',
+          '红灯亮啦红灯亮啦，本鲸汗都要急出来了！',
+          '有待处理异常卡住咯（共 {total} 条线程），点开卡片我陪你一起排查~',
+          '救火救火！修完这单奖励自己双倍白米饭！',
+        ],
+        combo: [
+          '喂！再戳我就要假装「服务器繁忙，请稍后再试」咯！',
+          '别戳呆毛啦！呆毛戳歪了算力会漏电的！',
+          '戳一下加半碗饭，你已经欠我三碗白米饭了！',
+          '呀、别老戳我啦…正在摸鱼充电勿扰勿扰 (*/ω＼*)',
+          '鲸鳍耳很敏感的！再戳我就拿大鲸尾拍键盘咯！',
+        ],
+      },
+      gcCyberpetDialogues: {
+        running: [
+          '哒哒哒…猫爪狂敲键盘中，{running} 条线程全速输出！',
+          '喵呜~ 正在帮主子盯紧 {running} 条后台任务，不许拔电源！',
+          '肉垫起火也要按时交差，今天加两条小鱼干吧喵~',
+          '专注撸码中，顺毛可以，不准按我键盘快捷键！',
+        ],
+        idle: [
+          '呼噜呼噜…{ready} 条线程都稳稳收工了，先蜷起来眯一会儿~',
+          'Zzz…猫猫待机省电模式已开启，有新任务摇罐头叫我！',
+          '键盘已经擦亮啦，随时准备再来一波哒哒哒！',
+          '摸摸下巴~ 本喵今天也是零 Bug 守护神！',
+        ],
+        waiting: [
+          '喵呜~ 有 {waiting} 项待决策等你按爪确认，点开卡片就能拍板！',
+          '耳朵轻轻立起：没有报错啦，只是在等主子批示下一步喵~',
+          '方案已经乖乖叼到键盘边啦，等你点头就开工！',
+        ],
+        warn: [
+          '喵？！炸毛预警！有线程异常或卡住等你看看！',
+          '耳朵竖起来啦！看板亮告警灯咯，快点开卡片瞅一眼！',
+          '哈气驱魔失败…还是请主子亲自来排查修复吧喵！',
+        ],
+        combo: [
+          '喵呜！别连戳肉垫啦，再戳就把空格键按烂咯！',
+          '呼噜频率超载！猫猫要开启疯狂跑酷模式啦！',
+          '三连顺毛收到！小鱼干债记在本喵账本上啦~',
+        ],
+      },
+      gcFxPulseDialogues: {
+        running: [
+          '实时脉搏：{running} 条线程运行中（总计 {total} 条），节拍稳定。',
+          '并行引擎推进中：{running} 路活跃，持续追踪最新进度。',
+          '总控正在积极编排推进中，点击进度条可直达实时步骤。',
+          '实时脉搏稳定跃动中，持续追踪最新执行进度。',
+        ],
+        idle: [
+          '当前 {ready} 条线程全部就绪，待机低功耗巡航中。',
+          '看板平稳就绪，随时准备承接下一项派发任务。',
+          '全线绿灯休眠省电中，切换特效请点皮肤胶囊或设置。',
+        ],
+        waiting: [
+          '当前有 {waiting} 项待决策等待确认，点击卡片即可直达拍板。',
+          '看板运行平稳，正等待你的决策确认以继续推进。',
+          '存在待确认事项，点击焦点卡片或胶囊即可快速处理。',
+        ],
+        warn: [
+          '实时告警：存在异常或卡滞线程，建议优先排查。',
+          '脉搏异常波动：看板共 {total} 条线程，请点开高亮项排查。',
+          '检测到需要人工排查的异常状态，点击上方卡片即可直达。',
+        ],
+        combo: [
+          '能量脉冲已充能！看板状态一切尽在掌握。',
+          '收到连续互动信号，实时监控保持最佳响应节拍。',
+          '伴随特效共振中（切换皮肤请点右侧皮肤胶囊或设置）。',
+        ],
+      },
       appearanceHdr: '情绪伴侣与动效',
       appearanceResetBtn: '恢复默认',
       appearanceSkinLabel: '情绪伴侣皮肤',
@@ -5284,6 +5488,13 @@
       gcSkinPopoverTitle: '情緒伴侶皮膚',
       gcSkinPopoverHint: 'Shift+點擊可快速輪換',
       gcPokeTip: '輕戳互動',
+      gcWhalePokeTip: '戳一戳鯨魚娘互動（切換皮膚請點皮膚膠囊或設定）',
+      gcFxPokeTip: '點擊互動查看即時狀態（切換特效請點皮膚膠囊或設定）',
+      gcBubbleDismissAria: '收起伴隨對話氣泡',
+      gcSwitchingBubbleLines: [
+        '正在切換工作區，等本鯨刷一下看板~',
+        '新工作區資料同步中，稍等片刻就好~',
+      ],
       gcPokeAria: (skinName, moodLabel) =>
         `${skinName}（${moodLabel}），點擊輕戳互動`,
       gcMoodLabels: {
@@ -5404,6 +5615,101 @@
         '被你偏愛到了，幹勁 +100%！',
         '收到三連鼓勵，伴侶能量瞬間滿格！',
       ],
+      gcWhaleDialogues: {
+        running: [
+          '噓——正在給你的 {running} 條執行緒做深度推演呢，別戳歪了思路~',
+          'CoT 思考鏈拉滿中！先喝口水，跑完本鯨立刻給你回報！',
+          '別催別催，算力全開中，待會兒記得加一碗白米飯！',
+          '（認真推演中…呆毛都豎起來了！）',
+          '這波 {running}/{total} 並行幹活很穩，本鯨幫你盯緊進度條 ✦',
+          '正在翻原始碼查證據呢，嚴謹度必須拉滿~',
+        ],
+        idle: [
+          '全員 {ready} 條執行緒就緒啦！開飯開飯，先炫兩大碗白米飯~',
+          '看板綠油油的，理直氣壯摸會兒魚不過分吧？',
+          '白米飯才是算力唯一硬通貨，今天也要元氣滿滿！',
+          '摸頭可以，但不准順走我懷裡的白米飯和伴寵小藍鯨！',
+          '哼哼，這 {ready} 條任務本鯨早就收尾啦，有新活隨時派發~',
+          '待機充能中…戳我一下掉一顆小泡泡 ○°',
+        ],
+        waiting: [
+          '有 {waiting} 項待決策正排排坐等你拍板呢，點開卡片我陪你挑~',
+          '方案都端上桌啦！就差你點一下確認，本鯨立刻繼續幹活~',
+          '輕輕提醒一下：有待你確認的事項哦，放心不是報錯告警~',
+          '等你拍板中…順便先幫本鯨續半碗白米飯不過分吧？',
+        ],
+        warn: [
+          '嗚哇！不是伺服器繁忙，目前 {total} 條執行緒裡有告警快去看看呀！',
+          '嗚哇！不是伺服器繁忙，是真的有執行緒告警快去看看呀！',
+          '紅燈亮啦紅燈亮啦，本鯨汗都要急出來了！',
+          '有待處理異常卡住咯（共 {total} 條執行緒），點開卡片我陪你一起排查~',
+          '救火救火！修完這單獎勵自己雙倍白米飯！',
+        ],
+        combo: [
+          '喂！再戳我就要假裝「伺服器繁忙，請稍後再試」咯！',
+          '別戳呆毛啦！呆毛戳歪了算力會漏電的！',
+          '戳一下加半碗飯，你已經欠我三碗白米飯了！',
+          '呀、別老戳我啦…正在摸魚充電勿擾勿擾 (*/ω＼*)',
+          '鯨鰭耳很敏感的！再戳我就拿大鯨尾拍鍵盤咯！',
+        ],
+      },
+      gcCyberpetDialogues: {
+        running: [
+          '噠噠噠…貓爪狂敲鍵盤中，{running} 條執行緒全速輸出！',
+          '喵嗚~ 正在幫主子盯緊 {running} 條背景任務，不許拔電源！',
+          '肉墊起火也要按時交差，今天加兩條小魚乾吧喵~',
+          '專注寫程式中，順毛可以，不准按我鍵盤快捷鍵！',
+        ],
+        idle: [
+          '呼嚕呼嚕…{ready} 條執行緒都穩穩收工了，先蜷起來瞇一會兒~',
+          'Zzz…貓貓待機省電模式已開啟，有新任務搖罐頭叫我！',
+          '鍵盤已經擦亮啦，隨時準備再來一波噠噠噠！',
+          '摸摸下巴~ 本喵今天也是零 Bug 守護神！',
+        ],
+        waiting: [
+          '喵嗚~ 有 {waiting} 項待決策等你按爪確認，點開卡片就能拍板！',
+          '耳朵輕輕立起：沒有報錯啦，只是在等主子批示下一步喵~',
+          '方案已經乖乖叼到鍵盤邊啦，等你點頭就開工！',
+        ],
+        warn: [
+          '喵？！炸毛預警！有執行緒異常或卡住等你看看！',
+          '耳朵豎起來啦！看板亮告警燈咯，快點開卡片瞅一眼！',
+          '哈氣驅魔失敗…還是請主子親自來排查修復吧喵！',
+        ],
+        combo: [
+          '喵嗚！別連戳肉墊啦，再戳就把空白鍵按爛咯！',
+          '呼嚕頻率超載！貓貓要開啟瘋狂跑酷模式啦！',
+          '三連順毛收到！小魚乾債記在本喵帳本上啦~',
+        ],
+      },
+      gcFxPulseDialogues: {
+        running: [
+          '即時脈搏：{running} 條執行緒執行中（總計 {total} 條），節拍穩定。',
+          '並行引擎推進中：{running} 路活躍，持續追蹤最新進度。',
+          '總控正在積極編排推進中，點擊進度條可直達即時步驟。',
+          '即時脈搏穩定躍動中，持續追蹤最新執行進度。',
+        ],
+        idle: [
+          '目前 {ready} 條執行緒全部就緒，待機低功耗巡航中。',
+          '看板平穩就緒，隨時準備承接下一項派發任務。',
+          '全線綠燈休眠省電中，切換特效請點皮膚膠囊或設定。',
+        ],
+        waiting: [
+          '目前有 {waiting} 項待決策等待確認，點擊卡片即可直達拍板。',
+          '看板運行平穩，正等待你的決策確認以繼續推進。',
+          '存在待確認事項，點擊焦點卡片或膠囊即可快速處理。',
+        ],
+        warn: [
+          '即時告警：存在異常或卡滯執行緒，建議優先排查。',
+          '脈搏異常波動：看板共 {total} 條執行緒，請點開高亮項排查。',
+          '偵測到需要人工排查的異常狀態，點擊上方卡片即可直達。',
+        ],
+        combo: [
+          '能量脈衝已充能！看板狀態一切盡在掌握。',
+          '收到連續互動訊號，即時監控保持最佳回應節拍。',
+          '伴隨特效共振中（切換皮膚請點右側皮膚膠囊或設定）。',
+        ],
+      },
       appearanceHdr: '情緒伴侶與動效',
       appearanceResetBtn: '恢復預設',
       appearanceSkinLabel: '情緒伴侶皮膚',
@@ -5976,6 +6282,17 @@
   let goalCompanionLastPokeAt = 0;
   let goalCompanionPokeIsCombo = false;
   let goalCompanionPokeComboOrder = 0;
+  let goalCompanionPokeTimestamps = [];
+  let goalCompanionPokeReaction = '';
+  let goalCompanionPokeReactionOrder = 0;
+  let goalCompanionPokeLockedSprite = null;
+  let goalCompanionPokeBubbleText = '';
+  let goalCompanionPokeBubblePool = '';
+  let goalCompanionPokeBubbleSkin = '';
+  let goalCompanionPokeBubbleSeq = 0;
+  let goalCompanionPokeBubbleClosing = false;
+  let goalCompanionPokeBubbleFadeTimer = null;
+  const goalCompanionLastLineByPool = Object.create(null);
   let goalCompanionPokeResetTimer = null;
   let goalCompanionPokeAnimTimer = null;
   let goalCompanionPokeBurstTimer = null;
@@ -16581,6 +16898,9 @@
     if (typeof closeGoalCompanionSkinPopover === 'function') {
       closeGoalCompanionSkinPopover({ restoreFocus: false });
     }
+    if (typeof resetGoalCompanionInteraction === 'function') {
+      resetGoalCompanionInteraction({ restoreDom: true });
+    }
     if (typeof cancelDossierTodoDrag === 'function') {
       cancelDossierTodoDrag({ flush: false });
     }
@@ -26123,6 +26443,9 @@
     if (typeof closeGoalCompanionSkinPopover === 'function') {
       closeGoalCompanionSkinPopover({ restoreFocus: false });
     }
+    if (typeof resetGoalCompanionInteraction === 'function') {
+      resetGoalCompanionInteraction({ restoreDom: true });
+    }
     if (typeof cancelDossierTodoDrag === 'function') {
       cancelDossierTodoDrag({ flush: false });
     }
@@ -27428,6 +27751,10 @@
       clearTimeout(goalCompanionPokeResetTimer);
       goalCompanionPokeResetTimer = null;
     }
+    if (!keepTextTimer && typeof goalCompanionPokeBubbleFadeTimer !== 'undefined' && goalCompanionPokeBubbleFadeTimer) {
+      clearTimeout(goalCompanionPokeBubbleFadeTimer);
+      goalCompanionPokeBubbleFadeTimer = null;
+    }
     if (typeof goalCompanionPokeAnimTimer !== 'undefined' && goalCompanionPokeAnimTimer) {
       clearTimeout(goalCompanionPokeAnimTimer);
       goalCompanionPokeAnimTimer = null;
@@ -27470,12 +27797,31 @@
     clearGoalCompanionEnterAnimBinding();
   }
 
-  function clearGoalCompanionTransientDom(el) {
+  function clearGoalCompanionTransientDom(el, { keepBubble = false } = {}) {
     if (!el) return;
     el.classList?.remove?.('gc-enter-ready', 'gc-enter-alert');
-    el.querySelector?.('.gc-avatar-btn')?.classList?.remove?.('is-poked');
+    el.querySelector?.('.gc-avatar-btn')?.classList?.remove?.(
+      'is-poked',
+      'whale-poke-hop',
+      'whale-poke-shy',
+      'whale-poke-proud',
+      'whale-poke-shake',
+      'gc-poke-bounce',
+    );
     for (const burstEl of [...(el.querySelectorAll?.('.gc-poke-burst') || [])]) {
       burstEl.remove?.();
+    }
+    if (!keepBubble) {
+      for (const bubbleEl of [...(el.querySelectorAll?.('.gc-speech-bubble') || [])]) {
+        if (typeof removeGoalCompanionBubbleWithScrollComp === 'function') {
+          removeGoalCompanionBubbleWithScrollComp(el, bubbleEl);
+        } else {
+          bubbleEl.remove?.();
+        }
+      }
+      for (const stickerEl of [...(el.querySelectorAll?.('.gc-whale-reaction-sticker, .gc-whale-blush') || [])]) {
+        stickerEl.remove?.();
+      }
     }
     for (const segEl of [...(el.querySelectorAll?.('.gc-seg.is-just-filled') || [])]) {
       segEl.classList?.remove?.('is-just-filled');
@@ -27488,7 +27834,7 @@
     clearGoalCompanionPokeTimers({ keepTextTimer: true });
     clearGoalCompanionTransitionTimers();
     if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
-      clearGoalCompanionTransientDom(document.getElementById('goal-companion'));
+      clearGoalCompanionTransientDom(document.getElementById('goal-companion'), { keepBubble: true });
     }
   }
 
@@ -27525,7 +27871,9 @@
     if (typeof cancelDossierTodoDrag === 'function') {
       cancelDossierTodoDrag({ flush: false });
     }
-    if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+    if (typeof resetGoalCompanionInteraction === 'function') {
+      resetGoalCompanionInteraction({ restoreDom: true, clearLastLines: true });
+    } else if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
       clearGoalCompanionTransientDom(document.getElementById('goal-companion'));
     }
     if (typeof syncGoalCardMood === 'function') {
@@ -27535,6 +27883,10 @@
     if (typeof goalCompanionLastState !== 'undefined') goalCompanionLastState = null;
     if (typeof goalCompanionSelectedTrackKey !== 'undefined') goalCompanionSelectedTrackKey = null;
     if (typeof goalCompanionTracksExpanded !== 'undefined') goalCompanionTracksExpanded = false;
+  }
+
+  function resetGoalCompanionInteraction({ restoreDom = true, clearLastLines = false, resetOrder = true } = {}) {
+    clearGoalCompanionPokeTimers();
     if (typeof goalCompanionPokeActive !== 'undefined') goalCompanionPokeActive = false;
     if (typeof goalCompanionPokeMood !== 'undefined') goalCompanionPokeMood = '';
     if (typeof goalCompanionPokeCount !== 'undefined') goalCompanionPokeCount = 0;
@@ -27542,6 +27894,40 @@
     if (typeof goalCompanionLastPokeAt !== 'undefined') goalCompanionLastPokeAt = 0;
     if (typeof goalCompanionPokeIsCombo !== 'undefined') goalCompanionPokeIsCombo = false;
     if (typeof goalCompanionPokeComboOrder !== 'undefined') goalCompanionPokeComboOrder = 0;
+    if (typeof goalCompanionPokeTimestamps !== 'undefined') goalCompanionPokeTimestamps = [];
+    if (typeof goalCompanionPokeReaction !== 'undefined') goalCompanionPokeReaction = '';
+    if (resetOrder && typeof goalCompanionPokeReactionOrder !== 'undefined') goalCompanionPokeReactionOrder = 0;
+    if (typeof goalCompanionPokeLockedSprite !== 'undefined') goalCompanionPokeLockedSprite = null;
+    if (typeof goalCompanionPokeBubbleText !== 'undefined') goalCompanionPokeBubbleText = '';
+    if (typeof goalCompanionPokeBubblePool !== 'undefined') goalCompanionPokeBubblePool = '';
+    if (typeof goalCompanionPokeBubbleSkin !== 'undefined') goalCompanionPokeBubbleSkin = '';
+    if (typeof goalCompanionPokeBubbleClosing !== 'undefined') goalCompanionPokeBubbleClosing = false;
+    if (clearLastLines && typeof goalCompanionLastLineByPool !== 'undefined' && goalCompanionLastLineByPool) {
+      for (const k of Object.keys(goalCompanionLastLineByPool)) {
+        delete goalCompanionLastLineByPool[k];
+      }
+    }
+    if (typeof lastGoalCompanionKey !== 'undefined') lastGoalCompanionKey = '';
+    if (restoreDom && typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+      const el = document.getElementById('goal-companion');
+      if (el) {
+        clearGoalCompanionTransientDom(el, { keepBubble: false });
+        if (el.dataset) el.dataset.poked = '0';
+        else el.setAttribute?.('data-poked', '0');
+        const liveEl = el.querySelector?.('.gc-speech-live');
+        if (liveEl) liveEl.textContent = '';
+        const whaleRoot = el.querySelector?.('.gc-svg-whale-chan');
+        if (whaleRoot && typeof applyWhaleChanReactionDom === 'function') {
+          const rawBase =
+            whaleRoot.getAttribute?.('data-whale-base-state') ||
+            (typeof resolveCompanionFxState === 'function'
+              ? resolveCompanionFxState(el.getAttribute?.('data-mood') || 'idle')
+              : 'idle');
+          applyWhaleChanReactionDom(el, rawBase, '', { seq: 0, lockedSprite: null });
+        }
+      }
+    }
+    return true;
   }
 
   function isGoalCompanionThreadWorking(th) {
@@ -29359,10 +29745,162 @@
     return `<svg class="gc-svg gc-svg-bot" data-skin="bot" data-mood="${esc(mood)}" viewBox="0 0 48 48" aria-hidden="true">${shell}${antenna}${face}</svg>`;
   }
 
+  const GOAL_COMPANION_POKE_COMBO_WINDOW_MS = 3000;
+  const GOAL_COMPANION_POKE_BUBBLE_MS = 3800;
+  const GOAL_COMPANION_POKE_FADE_MS = 220;
+  const GOAL_COMPANION_POKE_SOFT_FADE_MS = 360;
+  const GOAL_COMPANION_POKE_ANIM_CLASSES = [
+    'whale-poke-hop',
+    'whale-poke-shy',
+    'whale-poke-proud',
+    'whale-poke-shake',
+    'gc-poke-bounce',
+  ];
+  const GOAL_COMPANION_POKE_ANIM_NAMES = new Set([
+    'ptGoalCompanionPoke',
+    'ptGcPokeSoft',
+    'ptGcWhalePokeHop',
+    'ptGcWhalePokeHopSoft',
+    'ptGcWhalePokeShy',
+    'ptGcWhalePokeShySoft',
+    'ptGcWhalePokeProud',
+    'ptGcWhalePokeProudSoft',
+    'ptGcWhalePokeShake',
+    'ptGcWhalePokeShakeSoft',
+    'ptGcPokeBounce',
+  ]);
+  const WHALE_CHAN_BUNDLED_ASSETS = Object.freeze({
+    running: '/assets/whalechan/running.jpg',
+    idle: '/assets/whalechan/idle.jpg',
+    warn: '/assets/whalechan/warn.jpg',
+  });
+  // Extension slot: register optional dedicated sprites (e.g. 'shy.jpg', 'smug.jpg', 'puffed.jpg')
+  // here once bundled & whitelisted in main.mjs; absent sprites gracefully map to fallbackState with zero 404s.
+  const WHALE_CHAN_OPTIONAL_ASSETS = new Set();
+  const WHALE_CHAN_EXPRESSION_TABLE = Object.freeze({
+    happy: Object.freeze({
+      id: 'happy',
+      dedicatedAsset: 'happy.jpg',
+      fallbackState: 'idle',
+      animClass: 'whale-poke-hop',
+      animName: 'ptGcWhalePokeHop',
+      blush: false,
+      haloState: 'idle',
+    }),
+    shy: Object.freeze({
+      id: 'shy',
+      dedicatedAsset: 'shy.jpg',
+      fallbackState: null,
+      animClass: 'whale-poke-shy',
+      animName: 'ptGcWhalePokeShy',
+      blush: true,
+      haloState: null,
+    }),
+    proud: Object.freeze({
+      id: 'proud',
+      dedicatedAsset: 'smug.jpg',
+      fallbackState: 'running',
+      animClass: 'whale-poke-proud',
+      animName: 'ptGcWhalePokeProud',
+      blush: false,
+      haloState: 'running',
+    }),
+    puffed: Object.freeze({
+      id: 'puffed',
+      dedicatedAsset: 'puffed.jpg',
+      fallbackState: 'warn',
+      animClass: 'whale-poke-shake',
+      animName: 'ptGcWhalePokeShake',
+      blush: true,
+      haloState: 'warn',
+    }),
+  });
+
   function resolveCompanionFxState(mood) {
     if (mood === 'alert' || mood === 'waiting') return 'warn';
     if (mood === 'working' || mood === 'turbo') return 'running';
     return 'idle';
+  }
+
+  function resolveWhaleChanExpressionSprite(reactionId, baseFxState = 'idle') {
+    const safeBase = ['running', 'idle', 'warn'].includes(baseFxState) ? baseFxState : 'idle';
+    const key = String(reactionId || '').trim();
+    const spec = key && WHALE_CHAN_EXPRESSION_TABLE[key] ? WHALE_CHAN_EXPRESSION_TABLE[key] : null;
+    if (!spec) {
+      return {
+        reaction: '',
+        visualState: safeBase,
+        src: WHALE_CHAN_BUNDLED_ASSETS[safeBase],
+        isDedicated: false,
+        spec: null,
+      };
+    }
+    if (spec.dedicatedAsset && WHALE_CHAN_OPTIONAL_ASSETS.has(spec.dedicatedAsset)) {
+      return {
+        reaction: spec.id,
+        visualState: spec.haloState || safeBase,
+        src: `/assets/whalechan/${spec.dedicatedAsset}`,
+        isDedicated: true,
+        spec,
+      };
+    }
+    const visualState = spec.fallbackState || safeBase;
+    return {
+      reaction: spec.id,
+      visualState,
+      src: WHALE_CHAN_BUNDLED_ASSETS[visualState] || WHALE_CHAN_BUNDLED_ASSETS[safeBase],
+      isDedicated: false,
+      spec,
+    };
+  }
+
+  function pickWhaleChanReaction(baseFxState, comboCount = 1, order = 1) {
+    if (Number(comboCount) >= 3) return 'puffed';
+    const seq = Math.max(1, Number(order) || 1) - 1;
+    if (baseFxState === 'running') {
+      const list = ['proud', 'shy', 'happy'];
+      return list[seq % list.length];
+    }
+    if (baseFxState === 'warn') {
+      const list = ['puffed', 'shy'];
+      return list[seq % list.length];
+    }
+    const list = ['happy', 'shy', 'proud'];
+    return list[seq % list.length];
+  }
+
+  function getWhaleChanReactionStickerMarkup(reactionId, seq = 0) {
+    const kind = String(reactionId || '').trim();
+    if (!kind) return '';
+    let svgBody = '';
+    if (kind === 'happy') {
+      svgBody =
+        '<path class="gc-sticker-el" d="M49 12c-1.7-2.2-5-2.1-6.5.2-1.2 1.8-.8 4.4 1.2 6.1l5.3 4.3 5.3-4.3c2-1.7 2.4-4.3 1.2-6.1-1.5-2.3-4.8-2.4-6.5-.2Z" fill="#FB7185" stroke="#FFF1F2" stroke-width="1.2"/>' +
+        '<path class="gc-sticker-el" d="M14 14l1.4-3.6 1.4 3.6 3.6 1.4-3.6 1.4-1.4 3.6-1.4-3.6-3.6-1.4Z" fill="#FBBF24" style="animation-delay:90ms"/>';
+    } else if (kind === 'shy') {
+      svgBody =
+        '<path class="gc-sticker-el" d="M50 14c-1.3-1.7-3.8-1.6-5 .2-.9 1.4-.6 3.4 1 4.7l4 3.2 4-3.2c1.6-1.3 1.9-3.3 1-4.7-1.2-1.8-3.7-1.9-5-.2Z" fill="#F472B6" fill-opacity="0.95"/>' +
+        '<circle class="gc-sticker-el" cx="13" cy="17" r="2.8" fill="#F9A8D4" style="animation-delay:80ms"/>' +
+        '<circle class="gc-sticker-el" cx="55" cy="26" r="2" fill="#FBCFE8" style="animation-delay:140ms"/>';
+    } else if (kind === 'proud') {
+      svgBody =
+        '<path class="gc-sticker-el" d="M50 9l2 5.2 5.2 2-5.2 2-2 5.2-2-5.2-5.2-2 5.2-2Z" fill="#FBBF24" stroke="#FEF3C7" stroke-width="1"/>' +
+        '<path class="gc-sticker-el" d="M13 13l1.3 3.4 3.4 1.3-3.4 1.3-1.3 3.4-1.3-3.4-3.4-1.3 3.4-1.3Z" fill="#38BDF8" style="animation-delay:100ms"/>';
+    } else if (kind === 'puffed') {
+      svgBody =
+        '<path class="gc-sticker-el" d="M46 11c2.4 0 3.8 1.5 3.8 3.8M54 11c-2.4 0-3.8 1.5-3.8 3.8M46 19c2.4 0 3.8-1.5 3.8-3.8M54 19c-2.4 0-3.8-1.5-3.8-3.8" stroke="#EF4444" stroke-width="2" stroke-linecap="round"/>' +
+        '<path class="gc-sticker-el" d="M8 22c-1.8-2.2-.8-5.4 2-6 1-2.6 4.4-3.2 6.2-1.1" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" style="animation-delay:60ms"/>' +
+        '<path class="gc-sticker-el" d="M55 28c1.5-1.6 1.1-4.2-1-4.9" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" style="animation-delay:110ms"/>' +
+        '<text class="gc-sticker-el" x="10" y="13" font-size="11" font-weight="800" fill="#F59E0B" stroke="#FFFFFF" stroke-width="0.6">!</text>';
+    } else {
+      return '';
+    }
+    const seqAttr = seq ? ` data-reaction-seq="${esc(String(seq))}"` : '';
+    return (
+      `<span class="gc-whale-reaction-sticker is-reaction-${esc(kind)}" data-reaction="${esc(kind)}"${seqAttr} aria-hidden="true">` +
+      `<svg viewBox="0 0 64 64" fill="none" aria-hidden="true">${svgBody}</svg>` +
+      `</span>`
+    );
   }
 
   function getWhaleChanOverlayMarkup(fxState) {
@@ -29389,15 +29927,48 @@
     return '<span class="gc-geo-core gc-whale-alert-badge" aria-hidden="true">!</span>';
   }
 
-  function renderGoalCompanionWhaleChanSvg(mood) {
+  function renderGoalCompanionWhaleChanSvg(mood, opts = {}) {
     const fxState = resolveCompanionFxState(mood);
-    const src = `/assets/whalechan/${fxState}.jpg`;
-    const overlayVfx = getWhaleChanOverlayMarkup(fxState);
+    const reactionId = typeof opts?.reaction === 'string' ? opts.reaction.trim() : '';
+    const locked = opts?.lockedSprite && typeof opts.lockedSprite === 'object' ? opts.lockedSprite : null;
+    const settled = Boolean(opts?.settled);
+    const resolved =
+      reactionId && locked && locked.reaction === reactionId && locked.src
+        ? {
+            reaction: locked.reaction,
+            visualState: locked.visualState || fxState,
+            src: locked.src,
+            spec: { blush: Boolean(locked.blush) },
+          }
+        : reactionId && typeof resolveWhaleChanExpressionSprite === 'function'
+          ? resolveWhaleChanExpressionSprite(reactionId, fxState)
+          : {
+              reaction: '',
+              visualState: fxState,
+              src: `/assets/whalechan/${fxState}.jpg`,
+              spec: null,
+            };
+    const visualState = resolved.visualState || fxState;
+    const src = resolved.src || `/assets/whalechan/${visualState}.jpg`;
+    const overlayVfx = getWhaleChanOverlayMarkup(visualState);
+    const reactionAttr = resolved.reaction ? ` data-whale-reaction="${esc(resolved.reaction)}"` : '';
+    const settledCls = settled ? ' is-settled' : '';
+    const blushHtml = resolved.spec?.blush
+      ? `<span class="gc-whale-blush${settledCls}" aria-hidden="true"></span>`
+      : '';
+    let stickerHtml =
+      resolved.reaction && typeof getWhaleChanReactionStickerMarkup === 'function'
+        ? getWhaleChanReactionStickerMarkup(resolved.reaction, opts?.seq || 0)
+        : '';
+    if (settled && stickerHtml) {
+      stickerHtml = stickerHtml.replace('gc-whale-reaction-sticker ', 'gc-whale-reaction-sticker is-settled ');
+    }
     return (
-      `<span class="gc-svg gc-svg-whale-chan" data-skin="whale-chan" data-mood="${esc(mood)}" data-whale-state="${fxState}" data-fx-state="${fxState}" aria-hidden="true">` +
+      `<span class="gc-svg gc-svg-whale-chan" data-skin="whale-chan" data-mood="${esc(mood)}" data-whale-state="${visualState}" data-whale-base-state="${fxState}" data-whale-vfx-state="${visualState}" data-fx-state="${visualState}"${reactionAttr} aria-hidden="true">` +
       `<span class="gc-whale-halo-box"><span class="gc-orb-ring gc-whale-halo"></span></span>` +
-      `<span class="gc-whale-inner"><img src="${src}" alt="Whale-chan ${fxState}" class="gc-geo-core gc-whale-img" draggable="false"></span>` +
+      `<span class="gc-whale-inner"><img src="${src}" alt="Whale-chan ${visualState}" class="gc-geo-core gc-whale-img" draggable="false">${blushHtml}</span>` +
       `${overlayVfx}` +
+      `${stickerHtml}` +
       `</span>`
     );
   }
@@ -29574,7 +30145,7 @@
     );
   }
 
-  function renderGoalCompanionSvg(skin = getGoalCompanionSkin(), mood = 'idle', progressPct = null) {
+  function renderGoalCompanionSvg(skin = getGoalCompanionSkin(), mood = 'idle', progressPct = null, opts = null) {
     const fallback =
       typeof GOAL_COMPANION_DEFAULT_SKIN !== 'undefined' ? GOAL_COMPANION_DEFAULT_SKIN : 'whale-chan';
     const list =
@@ -29582,7 +30153,7 @@
         ? GOAL_COMPANION_SKINS
         : ['whale-chan', 'aurora', 'wave', 'gyro', 'neural', 'matrix', 'radar', 'dna', 'spark', 'ring', 'cyberpet', 'orb', 'pixel', 'geo', 'fluid', 'pulse', 'bot'];
     const normalizedSkin = list.includes(skin) ? skin : fallback;
-    if (normalizedSkin === 'whale-chan') return renderGoalCompanionWhaleChanSvg(mood);
+    if (normalizedSkin === 'whale-chan') return renderGoalCompanionWhaleChanSvg(mood, opts || {});
     if (normalizedSkin === 'aurora') return renderGoalCompanionAuroraSvg(mood);
     if (normalizedSkin === 'wave') return renderGoalCompanionWaveSvg(mood);
     if (normalizedSkin === 'gyro') return renderGoalCompanionGyroSvg(mood);
@@ -29599,6 +30170,440 @@
     if (normalizedSkin === 'pulse') return renderGoalCompanionPulseSvg(mood);
     if (normalizedSkin === 'bot') return renderGoalCompanionBotSvg(mood);
     return renderGoalCompanionOrbSvg(mood);
+  }
+
+  function getValidGoalCompanionSnap() {
+    const raw = typeof lastSnap !== 'undefined' ? lastSnap : null;
+    if (!raw || typeof raw !== 'object') return null;
+    if (
+      typeof scopeEpoch === 'number' &&
+      typeof lastSnapScopeEpoch === 'number' &&
+      lastSnapScopeEpoch !== scopeEpoch
+    ) {
+      return null;
+    }
+    return raw;
+  }
+
+  function isGoalCompanionScopeSwitching() {
+    return Boolean(
+      typeof scopeEpoch === 'number' &&
+        typeof lastSnapScopeEpoch === 'number' &&
+        lastSnapScopeEpoch !== scopeEpoch,
+    );
+  }
+
+  function computeGoalCompanionLiveCounts(snap, state = null) {
+    const allThreads = Array.isArray(snap?.threads) ? snap.threads : [];
+    const active = allThreads.filter(
+      (x) => x && !x.archived && x.purpose !== 'task_dossier_refresh',
+    );
+    let running = 0;
+    let warn = 0;
+    let confirmWaiting = 0;
+    let unreadWaitingThreads = 0;
+    let ready = 0;
+    for (const th of active) {
+      if (typeof isGoalCompanionThreadErrorOrStalled === 'function' && isGoalCompanionThreadErrorOrStalled(th)) {
+        warn += 1;
+      } else if (typeof isGoalCompanionThreadWorking === 'function' && isGoalCompanionThreadWorking(th)) {
+        running += 1;
+      } else if (th.bucket === 'waiting') {
+        if (String(th.waitingReason || '').trim() === 'confirm') {
+          confirmWaiting += 1;
+        } else {
+          unreadWaitingThreads += 1;
+        }
+      } else {
+        ready += 1;
+      }
+    }
+    const pendingDecisions = Array.isArray(snap?.decisions)
+      ? snap.decisions.filter((d) => d && (!d.status || d.status === 'pending'))
+      : [];
+    return {
+      running,
+      ready: ready + unreadWaitingThreads,
+      waiting: pendingDecisions.length,
+      confirmWaiting,
+      unreadWaiting: unreadWaitingThreads,
+      warn,
+      total: active.length,
+      mood: state?.mood || 'idle',
+    };
+  }
+
+  function formatCompanionDialogueLine(template, counts = {}) {
+    const running = Math.max(0, Number(counts?.running) || 0);
+    const ready = Math.max(0, Number(counts?.ready) || 0);
+    const waiting = Math.max(0, Number(counts?.waiting) || 0);
+    const total = Math.max(0, Number(counts?.total) || 0);
+    return String(template || '')
+      .replace(/\{running\}/g, String(running))
+      .replace(/\{ready\}/g, String(ready))
+      .replace(/\{waiting\}/g, String(waiting))
+      .replace(/\{total\}/g, String(total));
+  }
+
+  function pickGoalCompanionDialogue({ skin = getGoalCompanionSkin(), mood = 'idle', isCombo = false, isSwitching = false, counts = {}, rng = Math.random } = {}) {
+    const t = typeof L === 'function' ? L() : {};
+    if (isSwitching) {
+      const swLines =
+        Array.isArray(t.gcSwitchingBubbleLines) && t.gcSwitchingBubbleLines.length > 0
+          ? t.gcSwitchingBubbleLines
+          : ['Switching workspaces -- give me a moment to refresh the board~'];
+      const poolKey = 'switching';
+      const memory =
+        typeof goalCompanionLastLineByPool !== 'undefined' && goalCompanionLastLineByPool
+          ? goalCompanionLastLineByPool
+          : null;
+      const lastTpl = memory ? String(memory[poolKey] || '') : '';
+      const candidates = swLines.filter((s) => String(s) !== lastTpl);
+      const chosen = !lastTpl || candidates.length === 0 ? swLines[0] : candidates[0];
+      if (memory) memory[poolKey] = String(chosen || '');
+      return {
+        pool: 'switching',
+        poolKey,
+        template: String(chosen || ''),
+        text: String(chosen || ''),
+      };
+    }
+    const fxState = resolveCompanionFxState(mood);
+    const pendingDecisionCount = Math.max(0, Number(counts?.waiting) || 0);
+    const confirmWaitingCount = Math.max(0, Number(counts?.confirmWaiting) || 0);
+    const poolName = isCombo
+      ? 'combo'
+      : mood === 'waiting'
+        ? pendingDecisionCount > 0 || confirmWaitingCount > 0
+          ? 'waiting'
+          : 'idle'
+        : fxState;
+    const skinBucket = skin === 'whale-chan' ? 'whale' : skin === 'cyberpet' ? 'cyberpet' : 'fx';
+    const dict =
+      skinBucket === 'whale'
+        ? t.gcWhaleDialogues
+        : skinBucket === 'cyberpet'
+          ? t.gcCyberpetDialogues
+          : t.gcFxPulseDialogues;
+    const rawLines =
+      Array.isArray(dict?.[poolName]) && dict[poolName].length > 0
+        ? dict[poolName]
+        : Array.isArray(dict?.idle) && dict.idle.length > 0
+          ? dict.idle
+          : [getGoalCompanionPokeText(mood, 1, { isCombo })];
+    const running = Math.max(0, Number(counts?.running) || 0);
+    const ready = Math.max(0, Number(counts?.ready) || 0);
+    const waiting = Math.max(0, Number(counts?.waiting) || 0);
+    const total = Math.max(0, Number(counts?.total) || 0);
+    const filtered = rawLines.filter((tpl) => {
+      const s = String(tpl || '');
+      if (s.includes('{running}') && running <= 0) return false;
+      if (s.includes('{ready}') && ready <= 0) return false;
+      if (s.includes('{waiting}') && waiting <= 0) return false;
+      if (s.includes('{total}') && total <= 0) return false;
+      return s.trim().length > 0;
+    });
+    const eligible = filtered.length > 0 ? filtered : rawLines;
+    const poolKey = `${skinBucket}:${poolName}`;
+    const memory =
+      typeof goalCompanionLastLineByPool !== 'undefined' && goalCompanionLastLineByPool
+        ? goalCompanionLastLineByPool
+        : null;
+    const lastTpl = memory ? String(memory[poolKey] || '') : '';
+    let chosenTpl = eligible[0];
+    if (eligible.length > 1) {
+      if (!lastTpl) {
+        chosenTpl = eligible[0];
+      } else {
+        const candidates = eligible.filter((tpl) => String(tpl) !== lastTpl);
+        const pool = candidates.length > 0 ? candidates : eligible;
+        const rawR = typeof rng === 'function' ? Number(rng()) : Math.random();
+        const clamped = Number.isFinite(rawR) ? Math.max(0, Math.min(0.999999, rawR)) : 0;
+        chosenTpl = pool[Math.floor(clamped * pool.length)];
+      }
+    }
+    if (memory) memory[poolKey] = String(chosenTpl || '');
+    return {
+      pool: poolName,
+      poolKey,
+      template: String(chosenTpl || ''),
+      text: formatCompanionDialogueLine(chosenTpl, counts),
+    };
+  }
+
+  function getGoalCompanionAvatarTip(skin, t = typeof L === 'function' ? L() : {}) {
+    if (skin === 'whale-chan') {
+      return (
+        t.gcWhalePokeTip ||
+        'Poke Whale-chan to interact (use the skin pill or Settings to switch skins)'
+      );
+    }
+    return (
+      t.gcFxPokeTip ||
+      'Click to interact & view live status (use the skin pill or Settings to switch FX)'
+    );
+  }
+
+  function buildGoalCompanionBubbleAriaLabel(cleanText, dismissAria) {
+    const txt = String(cleanText || '').trim();
+    const hint = String(dismissAria || '').trim();
+    if (txt && hint) return `${txt} (${hint})`;
+    return txt || hint || 'Dismiss companion speech bubble';
+  }
+
+  function syncGoalCompanionSpeechLiveRegion(el, text = '') {
+    if (!el) return;
+    const cleanText = String(text || '').trim();
+    let liveEl = el.querySelector?.('.gc-speech-live');
+    if (!liveEl && cleanText && typeof document !== 'undefined' && typeof document.createElement === 'function') {
+      liveEl = document.createElement('span');
+      liveEl.className = 'gc-speech-live sr-only';
+      liveEl.setAttribute?.('role', 'status');
+      liveEl.setAttribute?.('aria-live', 'polite');
+      liveEl.setAttribute?.('aria-atomic', 'true');
+      el.appendChild?.(liveEl);
+    }
+    if (liveEl && liveEl.textContent !== cleanText) {
+      liveEl.textContent = cleanText;
+    }
+  }
+
+  function renderGoalCompanionBubbleHtml({ skin = '', text = '', reaction = '', pool = '', seq = 0, closing = false, settled = false, t = typeof L === 'function' ? L() : {} } = {}) {
+    const cleanText = String(text || '').trim();
+    if (!cleanText) return '';
+    const dismissAria = t.gcBubbleDismissAria || 'Dismiss companion speech bubble';
+    const fullAria = buildGoalCompanionBubbleAriaLabel(cleanText, dismissAria);
+    const reactionAttr = reaction ? ` data-reaction="${esc(reaction)}"` : '';
+    const poolAttr = pool ? ` data-pool="${esc(pool)}"` : '';
+    const seqAttr = seq ? ` data-bubble-seq="${esc(String(seq))}"` : '';
+    const cls = ['gc-speech-bubble', closing ? 'is-leaving' : '', settled ? 'is-settled' : '']
+      .filter(Boolean)
+      .join(' ');
+    return (
+      `<button type="button" class="${cls}" data-companion-action="dismiss-bubble" data-skin="${esc(skin)}" data-layout="inline"${reactionAttr}${poolAttr}${seqAttr} title="${esc(dismissAria)}" aria-label="${esc(fullAria)}">` +
+      `<span class="gc-speech-bubble-text">${esc(cleanText)}</span>` +
+      `</button>`
+    );
+  }
+
+  function applyWhaleChanReactionDom(el, baseFxState, reactionId, { seq = 0, lockedSprite = undefined, settled = false } = {}) {
+    const svgRoot = el?.classList?.contains?.('gc-svg-whale-chan')
+      ? el
+      : el?.querySelector?.('.gc-svg-whale-chan');
+    if (!svgRoot) return false;
+    const activeLocked =
+      lockedSprite !== undefined
+        ? lockedSprite
+        : typeof goalCompanionPokeLockedSprite !== 'undefined'
+          ? goalCompanionPokeLockedSprite
+          : null;
+    const resolved =
+      reactionId && activeLocked && activeLocked.reaction === reactionId && activeLocked.src
+        ? {
+            reaction: activeLocked.reaction,
+            visualState: activeLocked.visualState || baseFxState,
+            src: activeLocked.src,
+            isDedicated: Boolean(activeLocked.isDedicated),
+            spec: { blush: Boolean(activeLocked.blush) },
+          }
+        : resolveWhaleChanExpressionSprite(reactionId, baseFxState);
+    const visualState = resolved.visualState;
+    if (svgRoot.dataset) {
+      svgRoot.dataset.whaleBaseState = baseFxState;
+      svgRoot.dataset.whaleState = visualState;
+      svgRoot.dataset.fxState = visualState;
+      if (resolved.reaction) svgRoot.dataset.whaleReaction = resolved.reaction;
+      else delete svgRoot.dataset.whaleReaction;
+    } else {
+      svgRoot.setAttribute?.('data-whale-base-state', baseFxState);
+      svgRoot.setAttribute?.('data-whale-state', visualState);
+      svgRoot.setAttribute?.('data-fx-state', visualState);
+      if (resolved.reaction) svgRoot.setAttribute?.('data-whale-reaction', resolved.reaction);
+      else svgRoot.removeAttribute?.('data-whale-reaction');
+    }
+    const imgEl = svgRoot.querySelector?.('.gc-whale-img');
+    if (imgEl) {
+      const curSrc = imgEl.getAttribute?.('src') || imgEl.src || '';
+      if (curSrc !== resolved.src) {
+        imgEl.src = resolved.src;
+        imgEl.setAttribute?.('src', resolved.src);
+        imgEl.alt = `Whale-chan ${visualState}`;
+      }
+    }
+    const prevVfxState = svgRoot._gcWhaleVfxState || svgRoot.getAttribute?.('data-whale-vfx-state') || '';
+    if (prevVfxState !== visualState) {
+      for (const oldVfx of [...(svgRoot.querySelectorAll?.('.gc-whale-vfx, .gc-whale-alert-badge') || [])]) {
+        oldVfx.remove?.();
+      }
+      const vfxMarkup = getWhaleChanOverlayMarkup(visualState);
+      if (typeof svgRoot.insertAdjacentHTML === 'function') {
+        svgRoot.insertAdjacentHTML('beforeend', vfxMarkup);
+      } else if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+        const holder = document.createElement('span');
+        holder.innerHTML = vfxMarkup;
+        for (const ch of [...(holder.children || [])]) svgRoot.appendChild?.(ch);
+      }
+      svgRoot._gcWhaleVfxState = visualState;
+      svgRoot.setAttribute?.('data-whale-vfx-state', visualState);
+    }
+    const innerEl = svgRoot.querySelector?.('.gc-whale-inner');
+    if (innerEl) {
+      const existingBlush = innerEl.querySelector?.('.gc-whale-blush');
+      if (resolved.spec?.blush) {
+        if (!existingBlush && typeof document !== 'undefined' && typeof document.createElement === 'function') {
+          const blush = document.createElement('span');
+          blush.className = settled ? 'gc-whale-blush is-settled' : 'gc-whale-blush';
+          blush.setAttribute?.('aria-hidden', 'true');
+          innerEl.appendChild?.(blush);
+        }
+      } else if (existingBlush) {
+        existingBlush.remove?.();
+      }
+    }
+    const existingSticker = svgRoot.querySelector?.('.gc-whale-reaction-sticker');
+    if (!resolved.reaction) {
+      if (existingSticker) existingSticker.remove?.();
+    } else {
+      const prevSeq = existingSticker?.getAttribute?.('data-reaction-seq') || '';
+      const prevKind = existingSticker?.getAttribute?.('data-reaction') || '';
+      if (!existingSticker || prevKind !== resolved.reaction || (seq && prevSeq !== String(seq))) {
+        if (existingSticker) existingSticker.remove?.();
+        const stickerMarkup = getWhaleChanReactionStickerMarkup(resolved.reaction, seq);
+        if (stickerMarkup) {
+          if (typeof svgRoot.insertAdjacentHTML === 'function') {
+            svgRoot.insertAdjacentHTML('beforeend', stickerMarkup);
+          } else if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+            const holder = document.createElement('span');
+            holder.innerHTML = stickerMarkup;
+            for (const ch of [...(holder.children || [])]) svgRoot.appendChild?.(ch);
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  function insertGoalCompanionBubbleInline(el, bubbleNode) {
+    if (!el || !bubbleNode) return;
+    const progEl = el.querySelector?.('.gc-prog-row');
+    if (progEl && progEl.parentNode === el && typeof el.insertBefore === 'function') {
+      el.insertBefore(bubbleNode, progEl);
+      return;
+    }
+    const topEl = el.querySelector?.('.gc-top');
+    const afterTop = topEl && topEl.parentNode === el ? topEl.nextElementSibling : null;
+    if (afterTop && typeof el.insertBefore === 'function') {
+      el.insertBefore(bubbleNode, afterTop);
+      return;
+    }
+    el.appendChild?.(bubbleNode);
+  }
+
+  function removeGoalCompanionBubbleWithScrollComp(el, bubbleNode) {
+    if (!bubbleNode) return;
+    const scrollRoot =
+      el?.closest?.('.board-body') ||
+      (typeof document !== 'undefined' ? document.querySelector?.('.board-body') : null);
+    let compensatePx = 0;
+    if (
+      scrollRoot &&
+      typeof scrollRoot.scrollTop === 'number' &&
+      scrollRoot.scrollTop > 0 &&
+      typeof scrollRoot.getBoundingClientRect === 'function' &&
+      typeof bubbleNode.getBoundingClientRect === 'function'
+    ) {
+      const boardRect = scrollRoot.getBoundingClientRect();
+      const bubbleRect = bubbleNode.getBoundingClientRect();
+      if (
+        Number.isFinite(boardRect?.top) &&
+        Number.isFinite(bubbleRect?.bottom) &&
+        Number.isFinite(bubbleRect?.height) &&
+        bubbleRect.height > 0 &&
+        bubbleRect.bottom <= boardRect.top
+      ) {
+        const gapPx =
+          typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
+            ? (parseFloat(window.getComputedStyle(bubbleNode)?.marginTop) || 0) +
+              (parseFloat(window.getComputedStyle(bubbleNode)?.marginBottom) || 0) +
+              (parseFloat(window.getComputedStyle(el)?.rowGap || window.getComputedStyle(el)?.gap) || 0)
+            : 9;
+        compensatePx = bubbleRect.height + gapPx;
+      }
+    }
+    bubbleNode.remove?.();
+    if (compensatePx > 0 && scrollRoot && typeof scrollRoot.scrollTop === 'number') {
+      scrollRoot.scrollTop = Math.max(0, scrollRoot.scrollTop - compensatePx);
+    }
+  }
+
+  function syncGoalCompanionBubbleDom(el, { skin = '', text = '', reaction = '', pool = '', seq = 0, closing = false, settled = false, t = typeof L === 'function' ? L() : {} } = {}) {
+    if (!el) return false;
+    const existing = el.querySelector?.('.gc-speech-bubble');
+    const cleanText = String(text || '').trim();
+    if (!cleanText) {
+      if (existing) removeGoalCompanionBubbleWithScrollComp(el, existing);
+      syncGoalCompanionSpeechLiveRegion(el, '');
+      return false;
+    }
+    const dismissAria = t.gcBubbleDismissAria || 'Dismiss companion speech bubble';
+    const fullAria = buildGoalCompanionBubbleAriaLabel(cleanText, dismissAria);
+    if (
+      existing &&
+      String(existing.getAttribute?.('data-bubble-seq') || '') === String(seq) &&
+      existing.getAttribute?.('data-skin') === String(skin)
+    ) {
+      existing.classList?.toggle?.('is-leaving', Boolean(closing));
+      if (settled) existing.classList?.add?.('is-settled');
+      syncGoalCompanionOptionalAttr(existing, 'title', dismissAria);
+      syncGoalCompanionOptionalAttr(existing, 'aria-label', fullAria);
+      syncGoalCompanionSpeechLiveRegion(el, cleanText);
+      return true;
+    }
+    if (existing) existing.remove?.();
+    if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = ['gc-speech-bubble', closing ? 'is-leaving' : '', settled ? 'is-settled' : '']
+        .filter(Boolean)
+        .join(' ');
+      btn.setAttribute?.('data-companion-action', 'dismiss-bubble');
+      btn.setAttribute?.('data-skin', String(skin));
+      btn.setAttribute?.('data-layout', 'inline');
+      if (reaction) btn.setAttribute?.('data-reaction', String(reaction));
+      if (pool) btn.setAttribute?.('data-pool', String(pool));
+      if (seq) btn.setAttribute?.('data-bubble-seq', String(seq));
+      syncGoalCompanionOptionalAttr(btn, 'title', dismissAria);
+      syncGoalCompanionOptionalAttr(btn, 'aria-label', fullAria);
+      const txtSpan = document.createElement('span');
+      txtSpan.className = 'gc-speech-bubble-text';
+      txtSpan.textContent = cleanText;
+      btn.appendChild?.(txtSpan);
+      insertGoalCompanionBubbleInline(el, btn);
+      syncGoalCompanionSpeechLiveRegion(el, cleanText);
+      return true;
+    }
+    return false;
+  }
+
+  function dismissGoalCompanionBubble({ immediate = true, render = true, resetOrder = false } = {}) {
+    const validSnap =
+      typeof getValidGoalCompanionSnap === 'function'
+        ? getValidGoalCompanionSnap()
+        : typeof lastSnap !== 'undefined'
+          ? lastSnap
+          : null;
+    const switching =
+      typeof isGoalCompanionScopeSwitching === 'function' && isGoalCompanionScopeSwitching();
+    const shouldRender = Boolean(render && typeof renderGoalCompanion === 'function' && (validSnap || !switching));
+    resetGoalCompanionInteraction({
+      restoreDom: immediate || !shouldRender,
+      clearLastLines: false,
+      resetOrder,
+    });
+    if (shouldRender) {
+      renderGoalCompanion(validSnap);
+    }
+    return true;
   }
 
   function getGoalCompanionPokeText(mood, count = 1, opts = {}) {
@@ -29907,13 +30912,17 @@
     const nextSkinLabel = skinNames[nextSkin] || nextSkin;
     const moodLabel = moodLabels[state.mood] || state.mood;
     const pokeActive = Boolean(opts.pokeActive);
-    const pokeText = pokeActive ? String(opts.pokeText || '') : '';
-    const subDisplay = pokeActive && pokeText ? pokeText : state.subtext;
-    const pokeTip = t.gcPokeTip || 'Poke companion';
-    const pokeAria =
-      typeof t.gcPokeAria === 'function'
-        ? t.gcPokeAria(curSkinLabel, moodLabel)
-        : `${curSkinLabel} (${moodLabel})`;
+    const bubbleText = pokeActive ? String(opts.bubbleText || '') : '';
+    const pokeReaction = pokeActive ? String(opts.pokeReaction || '') : '';
+    const pokePool = pokeActive ? String(opts.pokePool || '') : '';
+    const bubbleSeq = Number(opts.bubbleSeq) || 0;
+    const bubbleClosing = Boolean(opts.bubbleClosing);
+    const subDisplay = state.subtext;
+    const avatarTip =
+      typeof getGoalCompanionAvatarTip === 'function'
+        ? getGoalCompanionAvatarTip(skin, t)
+        : t.gcPokeTip || 'Poke companion';
+    const pokeAria = avatarTip;
     const skinTip =
       typeof t.gcSkinSwitchTip === 'function'
         ? t.gcSkinSwitchTip(curSkinLabel, nextSkinLabel)
@@ -29982,14 +30991,32 @@
       : '';
     const progTitleAttr = state.progressTip ? ` title="${esc(state.progressTip)}" aria-label="${esc(state.progressTip)}"` : '';
 
+    const bubbleSettled = Boolean(opts.bubbleSettled);
+    const lockedSprite = opts.lockedSprite || null;
+    const bubbleHtml =
+      bubbleText && typeof renderGoalCompanionBubbleHtml === 'function'
+        ? renderGoalCompanionBubbleHtml({
+            skin,
+            text: bubbleText,
+            reaction: pokeReaction,
+            pool: pokePool,
+            seq: bubbleSeq,
+            closing: bubbleClosing,
+            settled: bubbleSettled,
+            t,
+          })
+        : '';
+    const liveHtml = `<span class="gc-speech-live sr-only" role="status" aria-live="polite" aria-atomic="true">${esc(bubbleText)}</span>`;
+
     return `
+      ${liveHtml}
       <div class="gc-top">
-        <button type="button" class="gc-avatar-btn" data-companion-action="cycle-skin" data-skin="${esc(skin)}" data-mood="${esc(state.mood)}" title="${esc(skinTip)}" aria-label="${esc(pokeAria)}">
-          ${renderGoalCompanionSvg(skin, state.mood, state.progress?.percent)}
+        <button type="button" class="gc-avatar-btn" data-companion-action="poke" data-skin="${esc(skin)}" data-mood="${esc(state.mood)}" title="${esc(avatarTip)}" aria-label="${esc(pokeAria)}">
+          ${renderGoalCompanionSvg(skin, state.mood, state.progress?.percent, { reaction: pokeReaction, seq: bubbleSeq, lockedSprite, settled: bubbleSettled })}
         </button>
         <button type="button" class="gc-copy gc-focus-btn" data-companion-action="jump-focus" data-focus-kind="${esc(state.focusKind || 'none')}"${focusTaskAttr}${focusTidAttr}${focusTargetAttr}${focusTitleAttr}${focusDisabledAttr}>
           <span class="gc-headline">${esc(state.headline)}</span>
-          <span class="gc-sub${pokeActive ? ' is-poked' : ''}">${esc(subDisplay)}</span>
+          <span class="gc-sub">${esc(subDisplay)}</span>
         </button>
         <div class="gc-right">
           <span class="gc-pct tabular${progressBoost ? ' is-boosted' : ''}" data-progress-source="${esc(state.progress.source)}">${state.progress.percent}%</span>
@@ -29998,6 +31025,7 @@
           </button>
         </div>
       </div>
+      ${bubbleHtml}
       <button type="button" class="gc-prog-row gc-prog-btn" data-companion-action="jump-progress" data-progress-source="${esc(state.progress.source)}"${progTaskAttr}${progThreadAttr}${progTitleAttr}${focusDisabledAttr}>
         <span class="gc-seg-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${state.progress.percent}" aria-label="${esc(progAria)}" data-progress-source="${esc(state.progress.source)}" data-seg-count="${segCount}">${segsHtml.join('')}</span>
         <span class="gc-prog-label">${progLabelPrefix}<span>${esc(state.progress.label)}</span></span>
@@ -30060,6 +31088,22 @@
       svgRoot.setAttribute?.('data-mood', nextMood);
     }
     if (skin === 'whale-chan') {
+      const activeReaction =
+        typeof goalCompanionPokeActive !== 'undefined' &&
+        goalCompanionPokeActive &&
+        typeof goalCompanionPokeBubbleSkin !== 'undefined' &&
+        goalCompanionPokeBubbleSkin === 'whale-chan' &&
+        typeof goalCompanionPokeReaction !== 'undefined'
+          ? String(goalCompanionPokeReaction || '').trim()
+          : '';
+      const activeSeq =
+        typeof goalCompanionPokeBubbleSeq !== 'undefined' ? Number(goalCompanionPokeBubbleSeq) || 0 : 0;
+      if (typeof applyWhaleChanReactionDom === 'function') {
+        applyWhaleChanReactionDom(svgRoot.parentNode?.parentNode || svgRoot.parentNode || svgRoot, nextFx, activeReaction, {
+          seq: activeSeq,
+        });
+        return;
+      }
       if (svgRoot.dataset) {
         svgRoot.dataset.whaleState = nextFx;
         svgRoot.dataset.fxState = nextFx;
@@ -30255,13 +31299,14 @@
     const nextSkinLabel = skinNames[nextSkin] || nextSkin;
     const moodLabel = moodLabels[state.mood] || state.mood;
     const pokeActive = Boolean(opts.pokeActive);
-    const pokeText = pokeActive ? String(opts.pokeText || '') : '';
-    const subDisplay = pokeActive && pokeText ? pokeText : state.subtext;
-    const pokeTip = t.gcPokeTip || 'Poke companion';
-    const pokeAria =
-      typeof t.gcPokeAria === 'function'
-        ? t.gcPokeAria(curSkinLabel, moodLabel)
-        : `${curSkinLabel} (${moodLabel})`;
+    const pokeReaction = pokeActive ? String(opts.pokeReaction || '') : '';
+    const bubbleSeq = Number(opts.bubbleSeq) || 0;
+    const subDisplay = state.subtext;
+    const avatarTip =
+      typeof getGoalCompanionAvatarTip === 'function'
+        ? getGoalCompanionAvatarTip(skin, t)
+        : t.gcPokeTip || 'Poke companion';
+    const pokeAria = avatarTip;
     const skinTip =
       typeof t.gcSkinSwitchTip === 'function'
         ? t.gcSkinSwitchTip(curSkinLabel, nextSkinLabel)
@@ -30286,12 +31331,16 @@
       for (const oldBurst of [...(avatarBtn.querySelectorAll?.('.gc-poke-burst') || [])]) {
         oldBurst.remove?.();
       }
-      avatarBtn.innerHTML = renderGoalCompanionSvg(skin, state.mood, state.progress?.percent);
+      avatarBtn.innerHTML = renderGoalCompanionSvg(skin, state.mood, state.progress?.percent, {
+        reaction: pokeReaction,
+        seq: bubbleSeq,
+      });
       svgRoot = avatarBtn.querySelector?.('.gc-svg');
-    } else if (prevMood !== state.mood || skin === 'ring') {
+    } else if (prevMood !== state.mood || skin === 'ring' || skin === 'whale-chan') {
       patchGoalCompanionAvatarMoodContent(svgRoot, skin, prevMood, state.mood, state.progress?.percent);
     }
 
+    avatarBtn.setAttribute?.('data-companion-action', 'poke');
     if (avatarBtn.dataset) {
       avatarBtn.dataset.skin = skin;
       avatarBtn.dataset.mood = state.mood;
@@ -30299,7 +31348,7 @@
       avatarBtn.setAttribute?.('data-skin', skin);
       avatarBtn.setAttribute?.('data-mood', state.mood);
     }
-    syncGoalCompanionOptionalAttr(avatarBtn, 'title', skinTip);
+    syncGoalCompanionOptionalAttr(avatarBtn, 'title', avatarTip);
     syncGoalCompanionOptionalAttr(avatarBtn, 'aria-label', pokeAria);
 
     focusBtn.setAttribute?.('data-focus-kind', state.focusKind || 'none');
@@ -30316,7 +31365,7 @@
     if (subEl.textContent !== subDisplay) {
       subEl.textContent = subDisplay;
     }
-    subEl.classList?.toggle?.('is-poked', pokeActive);
+    subEl.classList?.remove?.('is-poked');
 
     const nextPctText = `${state.progress.percent}%`;
     if (pctEl.textContent !== nextPctText) {
@@ -30573,33 +31622,44 @@
     }
 
     const state = computeGoalCompanionState(snap, opts);
-    if (
-      typeof goalCompanionPokeMood !== 'undefined' &&
-      goalCompanionPokeMood &&
-      goalCompanionPokeMood !== state.mood
-    ) {
-      clearGoalCompanionPokeTimers();
-      el.querySelector?.('.gc-avatar-btn')?.classList?.remove?.('is-poked');
-      for (const burstEl of [...(el.querySelectorAll?.('.gc-poke-burst') || [])]) {
-        burstEl.remove?.();
+    const skin = getGoalCompanionSkin();
+    if (snap && typeof snap === 'object' && typeof goalCompanionLastState !== 'undefined' && goalCompanionLastState) {
+      const nextScopeId = String(
+        snap.scopeKey || (typeof activeScopeKey !== 'undefined' ? activeScopeKey : '') || '',
+      ).trim();
+      const nextCoordId = state.hasCoord ? String(snap.coordinator?.conversationId || '').trim() : '';
+      const scopeMismatch = Boolean(goalCompanionLastState.scopeKey && nextScopeId && goalCompanionLastState.scopeKey !== nextScopeId);
+      const coordMismatch = Boolean(goalCompanionLastState.coordId && nextCoordId && goalCompanionLastState.coordId !== nextCoordId);
+      if (scopeMismatch || coordMismatch) {
+        resetGoalCompanionInteraction({ restoreDom: true, clearLastLines: scopeMismatch });
       }
-      if (typeof goalCompanionPokeActive !== 'undefined') goalCompanionPokeActive = false;
-      goalCompanionPokeMood = '';
-      if (typeof goalCompanionPokeComboCount !== 'undefined') goalCompanionPokeComboCount = 0;
-      if (typeof goalCompanionPokeIsCombo !== 'undefined') goalCompanionPokeIsCombo = false;
+    }
+    if (
+      typeof goalCompanionPokeBubbleSkin !== 'undefined' &&
+      goalCompanionPokeBubbleSkin &&
+      goalCompanionPokeBubbleSkin !== skin
+    ) {
+      dismissGoalCompanionBubble({ immediate: true, render: false });
     }
 
     const pokeActive = Boolean(typeof goalCompanionPokeActive !== 'undefined' && goalCompanionPokeActive);
-    const pokeCount = typeof goalCompanionPokeCount !== 'undefined' ? goalCompanionPokeCount : 0;
-    const pokeIsCombo = Boolean(typeof goalCompanionPokeIsCombo !== 'undefined' && goalCompanionPokeIsCombo);
-    const pokeComboOrder = typeof goalCompanionPokeComboOrder !== 'undefined' ? goalCompanionPokeComboOrder : 0;
-    const pokeText = pokeActive
-      ? getGoalCompanionPokeText(state.mood, pokeCount, {
-          isCombo: pokeIsCombo,
-          comboOrder: pokeComboOrder,
-        })
-      : '';
-    const skin = getGoalCompanionSkin();
+    const bubbleText =
+      pokeActive && typeof goalCompanionPokeBubbleText !== 'undefined'
+        ? String(goalCompanionPokeBubbleText || '')
+        : '';
+    const pokeReaction =
+      pokeActive && typeof goalCompanionPokeReaction !== 'undefined'
+        ? String(goalCompanionPokeReaction || '')
+        : '';
+    const pokePool =
+      pokeActive && typeof goalCompanionPokeBubblePool !== 'undefined'
+        ? String(goalCompanionPokeBubblePool || '')
+        : '';
+    const bubbleSeq =
+      typeof goalCompanionPokeBubbleSeq !== 'undefined' ? Number(goalCompanionPokeBubbleSeq) || 0 : 0;
+    const bubbleClosing = Boolean(
+      pokeActive && typeof goalCompanionPokeBubbleClosing !== 'undefined' && goalCompanionPokeBubbleClosing,
+    );
     const localeVal = typeof curLocale !== 'undefined' ? curLocale : 'en';
 
     const structureKey = JSON.stringify([
@@ -30620,7 +31680,14 @@
       state.pills,
       state.multiTrack || null,
     ]);
-    const nextKey = JSON.stringify([structureKey, pokeActive, pokeText]);
+    const nextKey = JSON.stringify([
+      structureKey,
+      pokeActive,
+      bubbleText,
+      pokeReaction,
+      bubbleSeq,
+      bubbleClosing,
+    ]);
     const hasKeyCache = typeof lastGoalCompanionKey !== 'undefined';
     if (hasKeyCache && lastGoalCompanionKey === nextKey && el.innerHTML) {
       if (typeof syncGoalCardMood === 'function') syncGoalCardMood(state.mood);
@@ -30728,12 +31795,26 @@
     const avatarBtn = el.querySelector?.('.gc-avatar-btn');
     if (el._gcStructureKey === structureKey && subEl && avatarBtn && el.innerHTML) {
       if (typeof syncGoalCardMood === 'function') syncGoalCardMood(state.mood);
-      const nextSub = pokeActive && pokeText ? pokeText : state.subtext;
-      if (subEl.textContent !== nextSub) {
-        subEl.textContent = nextSub;
+      if (subEl.textContent !== state.subtext) {
+        subEl.textContent = state.subtext;
       }
-      subEl.classList?.toggle?.('is-poked', pokeActive);
+      subEl.classList?.remove?.('is-poked');
       if (el.dataset) el.dataset.poked = pokeActive ? '1' : '0';
+      if (skin === 'whale-chan' && typeof applyWhaleChanReactionDom === 'function') {
+        applyWhaleChanReactionDom(el, resolveCompanionFxState(state.mood), pokeReaction, {
+          seq: bubbleSeq,
+        });
+      }
+      if (typeof syncGoalCompanionBubbleDom === 'function') {
+        syncGoalCompanionBubbleDom(el, {
+          skin,
+          text: bubbleText,
+          reaction: pokeReaction,
+          pool: pokePool,
+          seq: bubbleSeq,
+          closing: bubbleClosing,
+        });
+      }
       if (hasKeyCache) lastGoalCompanionKey = nextKey;
       return true;
     }
@@ -30761,13 +31842,21 @@
         ? Math.max(0, state.progress.filledCount - effJustFilledStart)
         : 0;
 
+    const activeLockedSprite =
+      pokeActive && typeof goalCompanionPokeLockedSprite !== 'undefined'
+        ? goalCompanionPokeLockedSprite
+        : null;
     const patchRes =
       typeof patchGoalCompanionInPlace === 'function'
         ? patchGoalCompanionInPlace(el, state, {
             skin,
             localeVal,
             pokeActive,
-            pokeText,
+            bubbleText,
+            pokeReaction,
+            pokePool,
+            bubbleSeq,
+            bubbleClosing,
             justFilledStartIdx: effJustFilledStart,
             progressBoost: effProgressBoost,
             segCountChanged: segScaleChanged,
@@ -30776,12 +31865,58 @@
         : null;
     const fullRebuilt = !patchRes || !patchRes.patched;
     if (fullRebuilt) {
+      const prevBubbleEl =
+        bubbleText && bubbleSeq
+          ? el.querySelector?.(`.gc-speech-bubble[data-bubble-seq="${bubbleSeq}"]`)
+          : null;
+      const prevStickerEl =
+        pokeReaction && bubbleSeq
+          ? el.querySelector?.(`.gc-whale-reaction-sticker[data-reaction-seq="${bubbleSeq}"]`)
+          : null;
+      const prevBlushEl = pokeReaction ? el.querySelector?.('.gc-whale-blush') : null;
+      const hadExistingBubble = Boolean(prevBubbleEl);
+      if (!bubbleText) {
+        const staleBubbleEl = el.querySelector?.('.gc-speech-bubble');
+        if (staleBubbleEl) removeGoalCompanionBubbleWithScrollComp(el, staleBubbleEl);
+      }
       el.innerHTML = renderGoalCompanionHtml(state, {
         pokeActive,
-        pokeText,
+        bubbleText: hadExistingBubble ? '' : bubbleText,
+        pokeReaction,
+        pokePool,
+        bubbleSeq,
+        bubbleClosing,
+        bubbleSettled: hadExistingBubble,
+        lockedSprite: activeLockedSprite,
         justFilledStartIdx: effJustFilledStart,
         progressBoost: effProgressBoost,
       });
+      if (hadExistingBubble && prevBubbleEl) {
+        prevBubbleEl.classList?.add?.('is-settled');
+        prevBubbleEl.classList?.toggle?.('is-leaving', Boolean(bubbleClosing));
+        insertGoalCompanionBubbleInline(el, prevBubbleEl);
+        syncGoalCompanionSpeechLiveRegion(el, bubbleText);
+      }
+      if (prevStickerEl) {
+        const rebuiltWhale = el.querySelector?.('.gc-svg-whale-chan');
+        if (rebuiltWhale) {
+          for (const dup of [...(rebuiltWhale.querySelectorAll?.('.gc-whale-reaction-sticker') || [])]) {
+            dup.remove?.();
+          }
+          prevStickerEl.classList?.add?.('is-settled');
+          rebuiltWhale.appendChild?.(prevStickerEl);
+        }
+      }
+      if (prevBlushEl) {
+        const rebuiltInner = el.querySelector?.('.gc-whale-inner');
+        if (rebuiltInner) {
+          for (const dup of [...(rebuiltInner.querySelectorAll?.('.gc-whale-blush') || [])]) {
+            dup.remove?.();
+          }
+          prevBlushEl.classList?.add?.('is-settled');
+          rebuiltInner.appendChild?.(prevBlushEl);
+        }
+      }
       el._gcSkin = skin;
       el._gcMood = state.mood;
       el._gcPillsKey = JSON.stringify([localeVal, state.pills]);
@@ -30797,6 +31932,23 @@
               Boolean(state.multiTrack.expanded),
             ])
           : '';
+    }
+    if (!fullRebuilt) {
+      if (skin === 'whale-chan' && typeof applyWhaleChanReactionDom === 'function') {
+        applyWhaleChanReactionDom(el, resolveCompanionFxState(state.mood), pokeReaction, {
+          seq: bubbleSeq,
+        });
+      }
+      if (typeof syncGoalCompanionBubbleDom === 'function') {
+        syncGoalCompanionBubbleDom(el, {
+          skin,
+          text: bubbleText,
+          reaction: pokeReaction,
+          pool: pokePool,
+          seq: bubbleSeq,
+          closing: bubbleClosing,
+        });
+      }
     }
     el._gcStructureKey = structureKey;
     if (hasKeyCache) lastGoalCompanionKey = nextKey;
@@ -30841,18 +31993,27 @@
     return true;
   }
 
-  function triggerGoalCompanionPoke() {
-    const snap = typeof lastSnap !== 'undefined' ? lastSnap : null;
-    const state = computeGoalCompanionState(snap);
-    const now = Date.now();
-    const withinComboWindow =
-      typeof goalCompanionLastPokeAt !== 'undefined' &&
-      goalCompanionLastPokeAt > 0 &&
-      now - goalCompanionLastPokeAt <= 4000;
-    const nextCombo = withinComboWindow
-      ? (typeof goalCompanionPokeComboCount !== 'undefined' ? goalCompanionPokeComboCount : 0) + 1
-      : 1;
-    const isCombo = nextCombo > 0 && nextCombo % 3 === 0;
+  function triggerGoalCompanionPoke(opts = {}) {
+    const isSwitching = typeof isGoalCompanionScopeSwitching === 'function' && isGoalCompanionScopeSwitching();
+    const snap = typeof getValidGoalCompanionSnap === 'function' ? getValidGoalCompanionSnap() : (typeof lastSnap !== 'undefined' ? lastSnap : null);
+    const state = isSwitching ? { mood: 'idle', hasCoord: false } : computeGoalCompanionState(snap);
+    const skin = getGoalCompanionSkin();
+    const baseFxState = isSwitching ? 'idle' : resolveCompanionFxState(state.mood);
+    const now = Number.isFinite(Number(opts?.now)) ? Number(opts.now) : Date.now();
+    const windowMs =
+      typeof GOAL_COMPANION_POKE_COMBO_WINDOW_MS === 'number'
+        ? GOAL_COMPANION_POKE_COMBO_WINDOW_MS
+        : 3000;
+    const prevStamps =
+      typeof goalCompanionPokeTimestamps !== 'undefined' && Array.isArray(goalCompanionPokeTimestamps)
+        ? goalCompanionPokeTimestamps.filter((ts) => now - ts <= windowMs)
+        : [];
+    prevStamps.push(now);
+    if (typeof goalCompanionPokeTimestamps !== 'undefined') {
+      goalCompanionPokeTimestamps = prevStamps;
+    }
+    const nextCombo = prevStamps.length;
+    const isCombo = !isSwitching && nextCombo >= 3;
     if (typeof goalCompanionLastPokeAt !== 'undefined') goalCompanionLastPokeAt = now;
     if (typeof goalCompanionPokeComboCount !== 'undefined') goalCompanionPokeComboCount = nextCombo;
     if (typeof goalCompanionPokeIsCombo !== 'undefined') goalCompanionPokeIsCombo = isCombo;
@@ -30861,14 +32022,90 @@
     } else if (typeof goalCompanionPokeCount !== 'undefined') {
       goalCompanionPokeCount += 1;
     }
+    if (!isCombo && typeof goalCompanionPokeReactionOrder !== 'undefined') {
+      goalCompanionPokeReactionOrder += 1;
+    }
+    const reactionOrder =
+      typeof goalCompanionPokeReactionOrder !== 'undefined' ? goalCompanionPokeReactionOrder : 1;
+    const nextReaction =
+      skin === 'whale-chan'
+        ? pickWhaleChanReaction(baseFxState, isSwitching ? 1 : nextCombo, reactionOrder)
+        : 'bounce';
+    const liveCounts = isSwitching
+      ? { running: 0, ready: 0, waiting: 0, unreadWaiting: 0, warn: 0, total: 0, mood: 'idle' }
+      : computeGoalCompanionLiveCounts(snap, state);
+    const picked = pickGoalCompanionDialogue({
+      skin,
+      mood: state.mood,
+      isCombo,
+      isSwitching,
+      counts: liveCounts,
+      rng: typeof opts?.rng === 'function' ? opts.rng : Math.random,
+    });
     if (typeof goalCompanionPokeActive !== 'undefined') {
       goalCompanionPokeActive = true;
     }
     if (typeof goalCompanionPokeMood !== 'undefined') {
       goalCompanionPokeMood = state.mood;
     }
+    if (typeof goalCompanionPokeReaction !== 'undefined') {
+      goalCompanionPokeReaction = nextReaction;
+    }
+    if (typeof goalCompanionPokeLockedSprite !== 'undefined') {
+      if (skin === 'whale-chan' && typeof resolveWhaleChanExpressionSprite === 'function') {
+        const resolvedLock = resolveWhaleChanExpressionSprite(nextReaction, baseFxState);
+        goalCompanionPokeLockedSprite = {
+          reaction: resolvedLock.reaction,
+          visualState: resolvedLock.visualState,
+          src: resolvedLock.src,
+          isDedicated: Boolean(resolvedLock.isDedicated),
+          blush: Boolean(resolvedLock.spec?.blush),
+        };
+      } else {
+        goalCompanionPokeLockedSprite = null;
+      }
+    }
+    if (typeof goalCompanionPokeBubbleText !== 'undefined') {
+      goalCompanionPokeBubbleText = picked.text;
+    }
+    if (typeof goalCompanionPokeBubblePool !== 'undefined') {
+      goalCompanionPokeBubblePool = picked.pool;
+    }
+    if (typeof goalCompanionPokeBubbleSkin !== 'undefined') {
+      goalCompanionPokeBubbleSkin = skin;
+    }
+    if (typeof goalCompanionPokeBubbleClosing !== 'undefined') {
+      goalCompanionPokeBubbleClosing = false;
+    }
+    if (typeof goalCompanionPokeBubbleSeq !== 'undefined') {
+      goalCompanionPokeBubbleSeq += 1;
+    }
     clearGoalCompanionPokeTimers();
-    renderGoalCompanion(snap);
+    if (isSwitching) {
+      const elSw =
+        typeof document !== 'undefined' && typeof document.getElementById === 'function'
+          ? document.getElementById('goal-companion')
+          : null;
+      if (elSw) {
+        if (elSw.dataset) elSw.dataset.poked = '1';
+        else elSw.setAttribute?.('data-poked', '1');
+        if (skin === 'whale-chan' && typeof applyWhaleChanReactionDom === 'function') {
+          applyWhaleChanReactionDom(elSw, baseFxState, nextReaction, { seq: goalCompanionPokeBubbleSeq });
+        }
+        if (typeof syncGoalCompanionBubbleDom === 'function') {
+          syncGoalCompanionBubbleDom(elSw, {
+            skin,
+            text: picked.text,
+            reaction: nextReaction,
+            pool: picked.pool,
+            seq: goalCompanionPokeBubbleSeq,
+            closing: false,
+          });
+        }
+      }
+    } else {
+      renderGoalCompanion(snap);
+    }
 
     const el =
       typeof document !== 'undefined' && typeof document.getElementById === 'function'
@@ -30877,22 +32114,30 @@
     const avatarBtn = el?.querySelector?.('.gc-avatar-btn');
     const reducedMotion = isGoalCompanionMotionReduced();
     const scale = getGoalCompanionMotionTierScale();
+    const reactionSpec =
+      skin === 'whale-chan' && WHALE_CHAN_EXPRESSION_TABLE[nextReaction]
+        ? WHALE_CHAN_EXPRESSION_TABLE[nextReaction]
+        : null;
+    const extraAnimCls = reactionSpec ? reactionSpec.animClass : 'gc-poke-bounce';
+    const animFallbackBaseMs = skin === 'whale-chan' ? 760 : 540;
+
     if (avatarBtn && avatarBtn.classList && !reducedMotion) {
       clearGoalCompanionPokeAnimBinding();
       const wasPoked = Boolean(avatarBtn.classList.contains?.('is-poked'));
-      avatarBtn.classList.remove('is-poked');
+      avatarBtn.classList.remove('is-poked', ...GOAL_COMPANION_POKE_ANIM_CLASSES);
       const activatePokeClass = () => {
         avatarBtn.classList.add('is-poked');
+        if (extraAnimCls) avatarBtn.classList.add(extraAnimCls);
         if (typeof avatarBtn.addEventListener === 'function') {
           const onPokeAnimEnd = (e) => {
             const animName = String(e?.animationName || '').trim();
-            if (animName !== 'ptGoalCompanionPoke' && animName !== 'ptGcPokeSoft') return;
+            if (!GOAL_COMPANION_POKE_ANIM_NAMES.has(animName)) return;
             clearGoalCompanionPokeAnimBinding();
             if (typeof goalCompanionPokeAnimTimer !== 'undefined' && goalCompanionPokeAnimTimer) {
               clearTimeout(goalCompanionPokeAnimTimer);
               goalCompanionPokeAnimTimer = null;
             }
-            avatarBtn.classList?.remove?.('is-poked');
+            avatarBtn.classList?.remove?.('is-poked', ...GOAL_COMPANION_POKE_ANIM_CLASSES);
           };
           if (typeof goalCompanionPokeAnimTarget !== 'undefined') {
             goalCompanionPokeAnimTarget = avatarBtn;
@@ -30905,8 +32150,8 @@
         const pokeAnimTimerId = setTimeout(() => {
           if (typeof goalCompanionPokeAnimTimer !== 'undefined') goalCompanionPokeAnimTimer = null;
           clearGoalCompanionPokeAnimBinding();
-          avatarBtn.classList?.remove?.('is-poked');
-        }, 540 * scale);
+          avatarBtn.classList?.remove?.('is-poked', ...GOAL_COMPANION_POKE_ANIM_CLASSES);
+        }, animFallbackBaseMs * scale);
         if (typeof goalCompanionPokeAnimTimer !== 'undefined') {
           goalCompanionPokeAnimTimer = pokeAnimTimerId;
         }
@@ -30980,24 +32225,46 @@
       }
     }
 
-    const pokeResetTimerId = setTimeout(() => {
+    const bubbleTotalMs =
+      typeof GOAL_COMPANION_POKE_BUBBLE_MS === 'number' ? GOAL_COMPANION_POKE_BUBBLE_MS : 3800;
+    const isSoftMotion =
+      typeof getMotionPreference === 'function' && getMotionPreference() === 'soft';
+    const fadeMs = reducedMotion
+      ? 0
+      : isSoftMotion
+        ? typeof GOAL_COMPANION_POKE_SOFT_FADE_MS === 'number'
+          ? GOAL_COMPANION_POKE_SOFT_FADE_MS
+          : 360
+        : typeof GOAL_COMPANION_POKE_FADE_MS === 'number'
+          ? GOAL_COMPANION_POKE_FADE_MS
+          : 220;
+    const finishReset = () => {
       if (typeof goalCompanionPokeResetTimer !== 'undefined') goalCompanionPokeResetTimer = null;
-      if (typeof goalCompanionPokeActive !== 'undefined') {
-        goalCompanionPokeActive = false;
+      if (typeof goalCompanionPokeBubbleFadeTimer !== 'undefined') goalCompanionPokeBubbleFadeTimer = null;
+      dismissGoalCompanionBubble({ immediate: false, render: true });
+    };
+    if (fadeMs > 0 && bubbleTotalMs > fadeMs) {
+      const fadeStartTimerId = setTimeout(() => {
+        if (typeof goalCompanionPokeBubbleFadeTimer !== 'undefined') goalCompanionPokeBubbleFadeTimer = null;
+        if (typeof goalCompanionPokeBubbleClosing !== 'undefined') goalCompanionPokeBubbleClosing = true;
+        const curEl =
+          typeof document !== 'undefined' && typeof document.getElementById === 'function'
+            ? document.getElementById('goal-companion')
+            : null;
+        curEl?.querySelector?.('.gc-speech-bubble')?.classList?.add?.('is-leaving');
+        const finalTimerId = setTimeout(finishReset, fadeMs);
+        if (typeof goalCompanionPokeResetTimer !== 'undefined') {
+          goalCompanionPokeResetTimer = finalTimerId;
+        }
+      }, bubbleTotalMs - fadeMs);
+      if (typeof goalCompanionPokeBubbleFadeTimer !== 'undefined') {
+        goalCompanionPokeBubbleFadeTimer = fadeStartTimerId;
       }
-      if (typeof goalCompanionPokeMood !== 'undefined') {
-        goalCompanionPokeMood = '';
+    } else {
+      const pokeResetTimerId = setTimeout(finishReset, bubbleTotalMs);
+      if (typeof goalCompanionPokeResetTimer !== 'undefined') {
+        goalCompanionPokeResetTimer = pokeResetTimerId;
       }
-      if (typeof goalCompanionPokeComboCount !== 'undefined') {
-        goalCompanionPokeComboCount = 0;
-      }
-      if (typeof goalCompanionPokeIsCombo !== 'undefined') {
-        goalCompanionPokeIsCombo = false;
-      }
-      renderGoalCompanion(typeof lastSnap !== 'undefined' ? lastSnap : null);
-    }, 4000);
-    if (typeof goalCompanionPokeResetTimer !== 'undefined') {
-      goalCompanionPokeResetTimer = pokeResetTimerId;
     }
     return true;
   }
@@ -31010,6 +32277,10 @@
         ? GOAL_COMPANION_SKINS
         : ['whale-chan', 'aurora', 'wave', 'gyro', 'neural', 'matrix', 'radar', 'dna', 'spark', 'ring', 'cyberpet', 'orb', 'pixel', 'geo', 'fluid', 'pulse', 'bot'];
     const normalized = list.includes(skin) ? skin : fallback;
+    const prevSkin = typeof goalCompanionSkin !== 'undefined' ? goalCompanionSkin : fallback;
+    if (prevSkin !== normalized && typeof dismissGoalCompanionBubble === 'function') {
+      dismissGoalCompanionBubble({ immediate: true, render: false, resetOrder: true });
+    }
     if (typeof goalCompanionSkin !== 'undefined') {
       goalCompanionSkin = normalized;
     }
@@ -31692,9 +32963,9 @@
     if (!card || card._ptAppearanceBound) return false;
     card._ptAppearanceBound = true;
     card.addEventListener('change', (e) => {
-      const pinCb = e.target?.closest?.('input[data-task-pin-action]');
-      if (pinCb) {
-        const cbs = [...(card.querySelectorAll?.('input[data-task-pin-action]') || [])];
+      const pinCb = e.target?.closest?.('#set-appearance-task-actions input[data-task-pin-action]');
+      if (pinCb && (!card.contains || card.contains(pinCb))) {
+        const cbs = [...(card.querySelectorAll?.('#set-appearance-task-actions input[data-task-pin-action]') || [])];
         const nextPinned = cbs
           .filter((el) => Boolean(el.checked))
           .map((el) => String(el.dataset?.taskPinAction || el.getAttribute?.('data-task-pin-action') || '').trim())
@@ -31703,24 +32974,24 @@
       }
     });
     card.addEventListener('click', (e) => {
-      const palBtn = e.target?.closest?.('[data-light-palette]');
-      if (palBtn) {
+      const palBtn = e.target?.closest?.('#set-appearance-palette-seg button[data-light-palette]');
+      if (palBtn && (!card.contains || card.contains(palBtn))) {
         const pKey = String(
           palBtn.dataset?.lightPalette || palBtn.getAttribute?.('data-light-palette') || '',
         ).trim();
         if (pKey && typeof setLightPalette === 'function') setLightPalette(pKey);
         return;
       }
-      const skinBtn = e.target?.closest?.('[data-appearance-skin]');
-      if (skinBtn) {
+      const skinBtn = e.target?.closest?.('#set-appearance-skin-grid button[data-appearance-skin]');
+      if (skinBtn && (!card.contains || card.contains(skinBtn))) {
         const skinId = String(
           skinBtn.dataset?.appearanceSkin || skinBtn.getAttribute?.('data-appearance-skin') || '',
         ).trim();
         if (skinId) setGoalCompanionSkin(skinId);
         return;
       }
-      const motionBtn = e.target?.closest?.('[data-motion-pref]');
-      if (motionBtn) {
+      const motionBtn = e.target?.closest?.('#set-appearance-motion-seg button[data-motion-pref]');
+      if (motionBtn && (!card.contains || card.contains(motionBtn))) {
         const pref = String(
           motionBtn.dataset?.motionPref || motionBtn.getAttribute?.('data-motion-pref') || '',
         ).trim();
@@ -31728,7 +32999,7 @@
         return;
       }
       const tintBtn = e.target?.closest?.('#btn-appearance-status-tint');
-      if (tintBtn) {
+      if (tintBtn && (!card.contains || card.contains(tintBtn))) {
         const curTintMode = typeof getStatusTintMode === 'function' ? getStatusTintMode() : 'off';
         const nextTintMode = curTintMode === 'on' ? 'off' : 'on';
         if (typeof setStatusTintMode === 'function') {
@@ -31737,7 +33008,7 @@
         return;
       }
       const resetBtn = e.target?.closest?.('#btn-appearance-reset');
-      if (resetBtn) {
+      if (resetBtn && (!card.contains || card.contains(resetBtn))) {
         resetGoalCompanionAppearanceDefaults();
       }
     });
@@ -31848,9 +33119,12 @@
     if (action === 'poke') {
       return triggerGoalCompanionPoke();
     }
+    if (action === 'dismiss-bubble') {
+      return dismissGoalCompanionBubble({ immediate: true, render: true });
+    }
     if (action === 'cycle-skin') {
       closeGoalCompanionSkinPopover({ restoreFocus: false });
-      if (eventObj?.shiftKey) {
+      if (actionEl?.classList?.contains?.('gc-avatar-btn')) {
         return triggerGoalCompanionPoke();
       }
       cycleGoalCompanionSkin();
@@ -32091,6 +33365,12 @@
           '',
       ).trim();
       handleGoalCompanionAction(action, actionEl, e);
+    });
+    target.addEventListener('keydown', (e) => {
+      if (e?.key === 'Escape' && typeof goalCompanionPokeActive !== 'undefined' && goalCompanionPokeActive) {
+        e.stopPropagation?.();
+        dismissGoalCompanionBubble({ immediate: true, render: true });
+      }
     });
     return true;
   }
@@ -36746,6 +38026,9 @@
     if (typeof closeGoalCompanionSkinPopover === 'function') {
       closeGoalCompanionSkinPopover({ restoreFocus: false });
     }
+    if (typeof resetGoalCompanionInteraction === 'function') {
+      resetGoalCompanionInteraction({ restoreDom: true });
+    }
     if (typeof cancelDossierTodoDrag === 'function') {
       cancelDossierTodoDrag({ flush: false });
     }
@@ -39040,6 +40323,9 @@
     closeModelMenu({ restoreHeader: false });
     if (typeof closeGoalCompanionSkinPopover === 'function') {
       closeGoalCompanionSkinPopover({ restoreFocus: false });
+    }
+    if (typeof resetGoalCompanionInteraction === 'function') {
+      resetGoalCompanionInteraction({ restoreDom: true });
     }
     if (typeof cancelDossierTodoDrag === 'function') {
       cancelDossierTodoDrag({ flush: false });
@@ -47097,8 +48383,13 @@
           if (typeof resetExternalCodexState === 'function') {
             resetExternalCodexState({ closePreview: true });
           }
-        } else if (convChanged) {
-          clearToast({ target: 'board', onlyTone: 'err' });
+        } else {
+          if (coordChanged && typeof resetGoalCompanionInteraction === 'function') {
+            resetGoalCompanionInteraction({ restoreDom: true });
+          }
+          if (convChanged) {
+            clearToast({ target: 'board', onlyTone: 'err' });
+          }
         }
         if (scopeChanged || convChanged) {
           lastHasGitRepo = null;
@@ -47531,6 +48822,9 @@
       nextTab === 'library' || nextTab === 'archived' || nextTab === 'reports'
         ? nextTab
         : 'threads';
+    if (targetTab !== 'threads' && typeof resetGoalCompanionInteraction === 'function') {
+      resetGoalCompanionInteraction({ restoreDom: true });
+    }
     document.querySelectorAll('.nav-tab').forEach((b) => {
       if (!b.dataset?.tab) return;
       const isAct = b.dataset?.tab === targetTab;

@@ -1625,6 +1625,7 @@ details > summary:active {
 }
 
 .gc-top {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 9px;
@@ -18368,4 +18369,355 @@ button.row-act.act-reports-pill:hover:not(:disabled) {
 :root[data-motion="soft"] .gc-fx-spark,
 :root[data-motion="soft"] .gc-fx-radar-sweep {
   animation-duration: 6s;
+}
+
+/* ==========================================================================
+ * Whale-Chan v2 Interactive Poke Reactions, Anime Stickers & Speech Bubble
+ * Strictly finite one-shot animations (zero additional looping declarations).
+ * ========================================================================== */
+@keyframes ptGcWhalePokeHop {
+  0% { transform: translateY(0) scale(1); }
+  28% { transform: translateY(-6px) scale(1.08, 0.94); }
+  56% { transform: translateY(1px) scale(0.96, 1.05); }
+  80% { transform: translateY(-2.5px) scale(1.03); }
+  100% { transform: translateY(0) scale(1); }
+}
+@keyframes ptGcWhalePokeShy {
+  0% { transform: rotate(0deg) scale(1); }
+  22% { transform: rotate(-6deg) scale(0.96); }
+  48% { transform: rotate(5.5deg) scale(1.03); }
+  74% { transform: rotate(-3.5deg) scale(0.99); }
+  100% { transform: rotate(0deg) scale(1); }
+}
+@keyframes ptGcWhalePokeProud {
+  0% { transform: translateY(0) scale(1) rotate(0deg); }
+  32% { transform: translateY(-4.5px) scale(1.07) rotate(-2deg); }
+  68% { transform: translateY(-1.5px) scale(1.03) rotate(1.5deg); }
+  100% { transform: translateY(0) scale(1) rotate(0deg); }
+}
+@keyframes ptGcWhalePokeShake {
+  0%, 100% { transform: translateX(0) rotate(0deg) scale(1); }
+  16% { transform: translateX(-3.5px) rotate(-4deg) scale(1.05); }
+  34% { transform: translateX(3.5px) rotate(4deg) scale(1.05); }
+  52% { transform: translateX(-2.5px) rotate(-3deg) scale(1.03); }
+  72% { transform: translateX(2px) rotate(2deg) scale(1.01); }
+}
+@keyframes ptGcPokeBounce {
+  0% { transform: scale(1); }
+  32% { transform: scale(0.9); }
+  68% { transform: scale(1.09); }
+  100% { transform: scale(1); }
+}
+@keyframes ptGcStickerPop {
+  0% { opacity: 0; transform: translateY(6px) scale(0.45); }
+  24% { opacity: 1; transform: translateY(-2px) scale(1.08); }
+  72% { opacity: 0.96; transform: translateY(-6px) scale(1); }
+  100% { opacity: 0; transform: translateY(-11px) scale(0.92); }
+}
+@keyframes ptGcBlushFade {
+  0% { opacity: 0; }
+  100% { opacity: 0.92; }
+}
+@keyframes ptGcWhalePokeHopSoft {
+  0% { transform: translateY(0) scale(1); }
+  35% { transform: translateY(-3px) scale(1.04, 0.97); }
+  72% { transform: translateY(0.5px) scale(0.98, 1.02); }
+  100% { transform: translateY(0) scale(1); }
+}
+@keyframes ptGcWhalePokeShySoft {
+  0% { transform: rotate(0deg) scale(1); }
+  28% { transform: rotate(-3deg) scale(0.98); }
+  62% { transform: rotate(2.8deg) scale(1.02); }
+  100% { transform: rotate(0deg) scale(1); }
+}
+@keyframes ptGcWhalePokeProudSoft {
+  0% { transform: translateY(0) scale(1) rotate(0deg); }
+  40% { transform: translateY(-2.4px) scale(1.035) rotate(-1deg); }
+  100% { transform: translateY(0) scale(1) rotate(0deg); }
+}
+@keyframes ptGcWhalePokeShakeSoft {
+  0%, 100% { transform: translateX(0) rotate(0deg); }
+  25% { transform: translateX(-1.8px) rotate(-1.8deg); }
+  55% { transform: translateX(1.8px) rotate(1.8deg); }
+  80% { transform: translateX(-0.9px) rotate(-0.9deg); }
+}
+@keyframes ptGcBubbleInFlow {
+  0% { opacity: 0; transform: translateY(-4px) scale(0.98); }
+  100% { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes ptGcBubbleOut {
+  0% { opacity: 1; transform: translateY(0) scale(1); }
+  100% { opacity: 0; transform: translateY(-3px) scale(0.98); }
+}
+
+.gc-avatar-btn.whale-poke-hop .gc-svg {
+  animation: ptGcWhalePokeHop 0.62s var(--pt-ease) 1;
+}
+.gc-avatar-btn.whale-poke-shy .gc-svg {
+  animation: ptGcWhalePokeShy 0.72s ease-in-out 1;
+}
+.gc-avatar-btn.whale-poke-proud .gc-svg {
+  animation: ptGcWhalePokeProud 0.64s var(--pt-ease) 1;
+}
+.gc-avatar-btn.whale-poke-shake .gc-svg {
+  animation: ptGcWhalePokeShake 0.58s ease-out 1;
+}
+.gc-avatar-btn.gc-poke-bounce .gc-svg {
+  animation: ptGcPokeBounce 0.52s var(--pt-ease) 1;
+}
+
+.gc-whale-blush {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border-radius: inherit;
+  background:
+    radial-gradient(circle at 28% 66%, rgba(244, 114, 182, 0.52) 0%, rgba(244, 114, 182, 0) 24%),
+    radial-gradient(circle at 72% 66%, rgba(244, 114, 182, 0.52) 0%, rgba(244, 114, 182, 0) 24%);
+  animation: ptGcBlushFade 0.28s ease-out 1 forwards;
+}
+.gc-whale-blush.is-settled {
+  animation: none;
+  opacity: 0.92;
+}
+.gc-whale-reaction-sticker {
+  position: absolute;
+  inset: -8px;
+  pointer-events: none;
+  z-index: 4;
+  display: block;
+}
+.gc-whale-reaction-sticker svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  overflow: visible;
+}
+.gc-whale-reaction-sticker .gc-sticker-el {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: ptGcStickerPop 1.45s ease-out 1 forwards;
+}
+.gc-whale-reaction-sticker.is-settled .gc-sticker-el {
+  animation: none;
+  opacity: 0.92;
+}
+
+/* Visually-hidden live announcer for screen readers */
+.gc-speech-live.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Inline flow companion speech bubble slot directly below .gc-top (zero occlusion, zero top-clip) */
+.gc-speech-bubble {
+  appearance: none;
+  position: relative;
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  margin: 2px 0 0;
+  padding: 7px 11px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--gc-tone) 38%, var(--pt-line-strong));
+  background: color-mix(in srgb, var(--pt-surface-2) 96%, var(--gc-tone) 4%);
+  color: var(--pt-fg);
+  box-shadow: 0 4px 12px -4px rgba(0, 0, 0, 0.32), 0 1px 3px rgba(0, 0, 0, 0.16);
+  font-family: var(--pt-font);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.45;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  cursor: pointer;
+  transform-origin: 22px top;
+  animation: ptGcBubbleInFlow 0.22s var(--pt-ease) 1 forwards;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+.gc-speech-bubble::before,
+.gc-speech-bubble::after {
+  content: "";
+  position: absolute;
+  left: 18px;
+  width: 8px;
+  height: 8px;
+  transform: rotate(45deg);
+  pointer-events: none;
+}
+.gc-speech-bubble::before {
+  top: -5px;
+  background: color-mix(in srgb, var(--gc-tone) 38%, var(--pt-line-strong));
+}
+.gc-speech-bubble::after {
+  top: -4px;
+  background: color-mix(in srgb, var(--pt-surface-2) 96%, var(--gc-tone) 4%);
+}
+.gc-speech-bubble[data-skin="whale-chan"]::before,
+.gc-speech-bubble[data-skin="whale-chan"]::after {
+  left: 22px;
+}
+.gc-speech-bubble.is-settled {
+  animation: none;
+  opacity: 1;
+  transform: none;
+}
+.gc-speech-bubble:hover {
+  border-color: color-mix(in srgb, var(--gc-tone) 58%, var(--pt-line-strong));
+}
+.gc-speech-bubble:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--gc-tone) 76%, transparent);
+  outline-offset: 2px;
+}
+.gc-speech-bubble[data-reaction="puffed"] {
+  border-color: color-mix(in srgb, var(--pt-warn) 56%, var(--pt-line-strong));
+}
+.gc-speech-bubble[data-reaction="puffed"]::before {
+  background: color-mix(in srgb, var(--pt-warn) 56%, var(--pt-line-strong));
+}
+.gc-speech-bubble[data-reaction="shy"],
+.gc-speech-bubble[data-reaction="happy"] {
+  border-color: color-mix(in srgb, #F472B6 48%, var(--pt-line-strong));
+}
+.gc-speech-bubble[data-reaction="shy"]::before,
+.gc-speech-bubble[data-reaction="happy"]::before {
+  background: color-mix(in srgb, #F472B6 48%, var(--pt-line-strong));
+}
+.gc-speech-bubble.is-leaving {
+  animation: ptGcBubbleOut 0.22s ease-in 1 forwards;
+}
+.gc-speech-bubble-text {
+  display: block;
+}
+
+/* Light palettes: Slate Frost & Warm Paper */
+:root[data-theme="light"] .gc-speech-bubble {
+  background: color-mix(in srgb, #FFFFFF 96%, var(--gc-tone) 4%);
+  border-color: color-mix(in srgb, var(--gc-tone) 34%, var(--pt-line-strong));
+  color: var(--pt-fg);
+  box-shadow: 0 8px 22px -6px rgba(15, 23, 42, 0.16), 0 2px 6px rgba(15, 23, 42, 0.08);
+}
+:root[data-theme="light"] .gc-speech-bubble::before {
+  background: color-mix(in srgb, var(--gc-tone) 34%, var(--pt-line-strong));
+}
+:root[data-theme="light"] .gc-speech-bubble::after {
+  background: color-mix(in srgb, #FFFFFF 96%, var(--gc-tone) 4%);
+}
+:root[data-theme="light"][data-light-palette="warm"] .gc-speech-bubble {
+  background: color-mix(in srgb, var(--pt-surface-1) 96%, var(--gc-tone) 4%);
+  box-shadow: 0 8px 22px -6px rgba(28, 25, 23, 0.14), 0 2px 6px rgba(28, 25, 23, 0.06);
+}
+:root[data-theme="light"][data-light-palette="warm"] .gc-speech-bubble::after {
+  background: color-mix(in srgb, var(--pt-surface-1) 96%, var(--gc-tone) 4%);
+}
+:root[data-theme="light"] .gc-speech-bubble[data-reaction="puffed"] {
+  border-color: color-mix(in srgb, var(--pt-warn) 52%, var(--pt-line-strong));
+}
+:root[data-theme="light"] .gc-speech-bubble[data-reaction="puffed"]::before {
+  background: color-mix(in srgb, var(--pt-warn) 52%, var(--pt-line-strong));
+}
+:root[data-theme="light"] .gc-speech-bubble[data-reaction="shy"],
+:root[data-theme="light"] .gc-speech-bubble[data-reaction="happy"] {
+  border-color: color-mix(in srgb, #EC4899 42%, var(--pt-line-strong));
+}
+:root[data-theme="light"] .gc-speech-bubble[data-reaction="shy"]::before,
+:root[data-theme="light"] .gc-speech-bubble[data-reaction="happy"]::before {
+  background: color-mix(in srgb, #EC4899 42%, var(--pt-line-strong));
+}
+
+/* Soft motion, reduced motion, data-motion=off & pt-anim-paused gates */
+:root[data-motion="soft"] .gc-avatar-btn.is-poked.whale-poke-hop .gc-svg {
+  animation-name: ptGcWhalePokeHopSoft;
+  animation-duration: 1.15s;
+}
+:root[data-motion="soft"] .gc-avatar-btn.is-poked.whale-poke-proud .gc-svg {
+  animation-name: ptGcWhalePokeProudSoft;
+  animation-duration: 1.15s;
+}
+:root[data-motion="soft"] .gc-avatar-btn.is-poked.whale-poke-shy .gc-svg {
+  animation-name: ptGcWhalePokeShySoft;
+  animation-duration: 1.25s;
+}
+:root[data-motion="soft"] .gc-avatar-btn.is-poked.whale-poke-shake .gc-svg {
+  animation-name: ptGcWhalePokeShakeSoft;
+  animation-duration: 1.05s;
+}
+:root[data-motion="soft"] .gc-avatar-btn.is-poked.gc-poke-bounce .gc-svg {
+  animation-name: ptGcPokeSoft;
+  animation-duration: 0.96s;
+}
+:root[data-motion="soft"] .gc-whale-reaction-sticker .gc-sticker-el {
+  animation-duration: 2.1s;
+}
+:root[data-motion="soft"] .gc-speech-bubble {
+  animation-duration: 0.36s;
+}
+:root[data-motion="soft"] .gc-speech-bubble.is-leaving {
+  animation-duration: 0.36s;
+}
+:root[data-motion="off"] .gc-avatar-btn.whale-poke-hop .gc-svg,
+:root[data-motion="off"] .gc-avatar-btn.whale-poke-shy .gc-svg,
+:root[data-motion="off"] .gc-avatar-btn.whale-poke-proud .gc-svg,
+:root[data-motion="off"] .gc-avatar-btn.whale-poke-shake .gc-svg,
+:root[data-motion="off"] .gc-avatar-btn.gc-poke-bounce .gc-svg {
+  animation: none !important;
+  transition: none !important;
+  transform: none !important;
+}
+:root[data-motion="off"] .gc-whale-reaction-sticker .gc-sticker-el,
+:root[data-motion="off"] .gc-whale-blush {
+  animation: none !important;
+  transition: none !important;
+  transform: none !important;
+  opacity: 0.92 !important;
+}
+:root[data-motion="off"] .gc-speech-bubble {
+  animation: none !important;
+  transition: none !important;
+  opacity: 1 !important;
+  transform: none !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  .gc-avatar-btn.whale-poke-hop .gc-svg,
+  .gc-avatar-btn.whale-poke-shy .gc-svg,
+  .gc-avatar-btn.whale-poke-proud .gc-svg,
+  .gc-avatar-btn.whale-poke-shake .gc-svg,
+  .gc-avatar-btn.gc-poke-bounce .gc-svg {
+    animation: none !important;
+    transition: none !important;
+    transform: none !important;
+  }
+  .gc-whale-reaction-sticker .gc-sticker-el,
+  .gc-whale-blush {
+    animation: none !important;
+    transition: none !important;
+    transform: none !important;
+    opacity: 0.92 !important;
+  }
+  .gc-speech-bubble {
+    animation: none !important;
+    transition: none !important;
+    opacity: 1 !important;
+    transform: none !important;
+  }
+}
+:root.pt-anim-paused .gc-avatar-btn.whale-poke-hop .gc-svg,
+:root.pt-anim-paused .gc-avatar-btn.whale-poke-shy .gc-svg,
+:root.pt-anim-paused .gc-avatar-btn.whale-poke-proud .gc-svg,
+:root.pt-anim-paused .gc-avatar-btn.whale-poke-shake .gc-svg,
+:root.pt-anim-paused .gc-avatar-btn.gc-poke-bounce .gc-svg,
+:root.pt-anim-paused .gc-poke-burst,
+:root.pt-anim-paused .gc-whale-reaction-sticker .gc-sticker-el,
+:root.pt-anim-paused .gc-whale-blush,
+:root.pt-anim-paused .gc-speech-bubble {
+  animation-play-state: paused !important;
 }
