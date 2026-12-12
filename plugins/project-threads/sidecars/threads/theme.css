@@ -73,10 +73,10 @@
   --pt-r-xl: 16px;
   --pt-r-pill: 999px;
 
-  /* Centred column rhythm matching Swarm sidecar */
-  --pt-pad-x: 16px;
-  --pt-col: 760px;
-  --pt-inline: max(var(--pt-pad-x), calc((100% - var(--pt-col)) / 2));
+  /* Full-width fluid sidebar rhythm (consistent lightweight side padding, zero centered gutters) */
+  --pt-pad-x: 14px;
+  --pt-col: 100%;
+  --pt-inline: var(--pt-pad-x);
 }
 
 :root[data-theme="light"] {
@@ -240,6 +240,8 @@ summary:focus-visible,
 }
 
 .screen {
+  width: 100%;
+  max-width: none;
   height: 100%;
   display: flex;
   flex-direction: column;
@@ -613,6 +615,8 @@ button.gc-pill:active:not(:disabled),
 }
 
 .tasks-hdr:active:not(:disabled),
+.running-hdr-toggle:active:not(:disabled),
+.gc-tracks-toggle:active:not(:disabled),
 .decisions-hdr:active:not(:disabled),
 .o2-h-toggle:active:not(:disabled),
 .o2-bulk-fold-btn:active:not(:disabled),
@@ -749,6 +753,8 @@ details > summary:active {
 /* ==================== SWARM-STYLE HEADER & UNDERLINE TABS ==================== */
 .pt-header,
 .header {
+  width: 100%;
+  max-width: none;
   position: sticky;
   top: 0;
   z-index: 10;
@@ -762,6 +768,8 @@ details > summary:active {
 }
 
 .top-nav {
+  width: 100%;
+  max-width: none;
   padding: 10px var(--pt-inline) 0;
   border-bottom: 1px solid var(--pt-line);
   background: var(--pt-bg);
@@ -1067,6 +1075,8 @@ details > summary:active {
 /* ==================== SCROLLABLE OVERVIEW CONTAINER ==================== */
 .board-body,
 .main {
+  width: 100%;
+  max-width: none;
   flex: 1;
   overflow-y: auto;
   overflow-x: hidden;
@@ -5336,8 +5346,10 @@ select option {
 
 /* ==================== 1:1 NATIVE CHAT MATCHED INLINE THREAD SCREEN ==================== */
 .chat-hdr {
+  width: 100%;
+  max-width: none;
   height: 44px;
-  padding: 0 16px;
+  padding: 0 var(--pt-inline);
   border-bottom: 1px solid var(--pt-line);
   display: flex;
   align-items: center;
@@ -5422,12 +5434,14 @@ select option {
 /* Generous 20px native horizontal margins in #thread-screen */
 .chat-stream,
 #thread-screen .chat-stream {
+  width: 100%;
+  max-width: none;
   flex: 1;
   min-height: 0;
   min-width: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 16px 20px 16px;
+  padding: 14px var(--pt-inline) 16px;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -6764,8 +6778,10 @@ button.msg-user-att-thumb-btn.is-fallback:disabled {
 /* ==================== NATIVE AMBIENT TEAL COMPOSER + RUNNING STOP ==================== */
 .composer-wrap,
 #thread-screen .composer-wrap {
+  width: 100%;
+  max-width: none;
   position: relative;
-  padding: 6px 20px 14px;
+  padding: 6px var(--pt-inline) 14px;
   flex-shrink: 0;
   background: var(--pt-bg);
 }
@@ -9243,7 +9259,7 @@ button.send-circle.running-stop.is-canceling:disabled {
 }
 
 @media (max-width: 420px) {
-  :root { --pt-pad-x: 14px; }
+  :root { --pt-pad-x: 12px; }
 }
 @media (max-width: 360px) {
   .thread-toast-bar {
@@ -9968,6 +9984,8 @@ button.pt-merge-preset-pill.is-active .pt-merge-preset-tag {
 }
 
 .settings-body {
+  width: 100%;
+  max-width: none;
   flex: 1;
   min-height: 0;
   min-width: 0;
@@ -14655,7 +14673,7 @@ button.pt-ctask-cnt.is-review:focus-visible {
 }
 .pt-dossier-bg-bar {
   flex-shrink: 0;
-  margin: 8px 16px 2px;
+  margin: 8px var(--pt-inline) 2px;
   padding: 9px 11px;
   border-radius: var(--pt-r-md);
   border: 1px solid var(--pt-line);
@@ -14810,10 +14828,14 @@ button.row-act.act-warn:hover:not(:disabled) {
   color: var(--pt-warn);
 }
 .pt-dossier-tabs {
-  padding: 0 16px;
+  width: 100%;
+  max-width: none;
+  padding: 0 var(--pt-inline);
 }
 
 .pt-dossier-body {
+  width: 100%;
+  max-width: none;
   flex: 1;
   min-height: 0;
   min-width: 0;
@@ -18719,5 +18741,467 @@ button.row-act.act-reports-pill:hover:not(:disabled) {
 :root.pt-anim-paused .gc-whale-reaction-sticker .gc-sticker-el,
 :root.pt-anim-paused .gc-whale-blush,
 :root.pt-anim-paused .gc-speech-bubble {
+  animation-play-state: paused !important;
+}
+
+/* ==========================================================================
+ * Fluid Full-Width Sidebar Panes, Companion Tracks Full Collapse &
+ * Independent Split Running / Other-States Overview Blocks
+ * ========================================================================== */
+
+/* 1. Full-width fluid pane containers (modals/popovers retain width caps) */
+#threads-pane,
+#library-pane,
+#reports-pane,
+#archived-pane {
+  width: 100%;
+  max-width: none;
+  min-width: 0;
+}
+
+/* 2. Goal Companion full tracks collapse toggle (borderless ghost action) */
+.gc-pills.is-tracks-toggle-only {
+  justify-content: flex-end;
+}
+.gc-tracks-toggle {
+  appearance: none;
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: var(--pt-r-sm);
+  background: transparent;
+  color: var(--pt-sub);
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.14s var(--pt-ease), color 0.14s var(--pt-ease), border-color 0.14s var(--pt-ease);
+}
+.gc-tracks-toggle:hover:not(:disabled) {
+  background: var(--pt-hover);
+  color: var(--pt-fg);
+}
+.gc-tracks-toggle:focus-visible:not(:disabled) {
+  outline: 2px solid color-mix(in srgb, var(--gc-tone) 76%, transparent);
+  outline-offset: 1px;
+}
+.gc-tracks-toggle-chev {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+  flex: none;
+  color: var(--pt-dim);
+  transform: rotate(90deg);
+  transition: transform 0.16s var(--pt-ease), color 0.14s ease;
+}
+.gc-tracks-toggle-chev .ico {
+  width: 11px;
+  height: 11px;
+}
+.gc-tracks-toggle:hover:not(:disabled) .gc-tracks-toggle-chev,
+.gc-tracks-toggle:focus-visible:not(:disabled) .gc-tracks-toggle-chev {
+  color: var(--pt-fg);
+}
+.gc-tracks-toggle.is-collapsed .gc-tracks-toggle-chev,
+.gc-tracks-toggle[aria-expanded="false"] .gc-tracks-toggle-chev {
+  transform: rotate(0deg);
+}
+.gc-tracks-toggle-txt {
+  font-variant-numeric: tabular-nums;
+}
+.gc-tracks.is-collapsed,
+.gc-tracks[hidden] {
+  display: none;
+}
+:root[data-theme="light"] .gc-tracks-toggle {
+  color: var(--pt-sub);
+}
+:root[data-theme="light"] .gc-tracks-toggle:hover:not(:disabled) {
+  background: var(--pt-hover);
+  color: var(--pt-fg);
+}
+:root[data-theme="light"] .gc-tracks-toggle:focus-visible:not(:disabled) {
+  outline-color: color-mix(in srgb, var(--gc-tone) 72%, transparent);
+}
+
+/* 3. Independent Running Overview Card (top sibling above .overview-live-card) */
+.pt-card.overview-running-card {
+  margin: 0 0 10px;
+  padding: 0;
+  border: 1px solid color-mix(in srgb, var(--pt-accent) 20%, var(--pt-line));
+  border-radius: var(--pt-r-lg);
+  background: var(--pt-surface-1);
+  box-shadow: var(--pt-shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  --pt-row-hover: var(--pt-surface-2);
+}
+.pt-card.overview-running-card[data-running-status="error"] {
+  border-color: color-mix(in srgb, var(--pt-danger) 28%, var(--pt-line));
+}
+:root[data-theme="light"] .pt-card.overview-running-card {
+  background: #ffffff;
+  border-color: color-mix(in srgb, var(--pt-accent) 18%, var(--pt-line));
+}
+:root[data-theme="light"] .pt-card.overview-running-card[data-running-status="error"] {
+  border-color: color-mix(in srgb, var(--pt-danger) 24%, var(--pt-line));
+}
+:root[data-status-tint="off"] .pt-card.overview-running-card,
+:root[data-status-tint="off"] .pt-card.overview-running-card[data-running-status] {
+  --pt-row-hover: var(--pt-surface-2);
+  border: 1px solid var(--pt-line);
+  background: var(--pt-surface-1);
+  box-shadow: var(--pt-shadow-sm);
+}
+:root[data-theme="light"][data-status-tint="off"] .pt-card.overview-running-card,
+:root[data-theme="light"][data-status-tint="off"] .pt-card.overview-running-card[data-running-status] {
+  --pt-row-hover: var(--pt-surface-2);
+  border: 1px solid var(--pt-line);
+  background: #ffffff;
+  box-shadow: var(--pt-shadow-sm);
+}
+.overview-running-card > .running-hdr-toggle {
+  width: 100%;
+  appearance: none;
+  border: 0;
+  border-bottom: 1px solid var(--pt-line);
+  border-radius: calc(var(--pt-r-lg) - 1px) calc(var(--pt-r-lg) - 1px) 0 0;
+  margin: 0;
+  padding: 8px 12px;
+  min-height: 34px;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 7px;
+  min-width: 0;
+  cursor: pointer;
+  font: inherit;
+  font-size: var(--pt-text-xs);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: none;
+  color: var(--pt-fg);
+  text-align: left;
+  user-select: none;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+.overview-running-card.collapsed > .running-hdr-toggle {
+  border-radius: calc(var(--pt-r-lg) - 1px);
+  border-bottom: 0;
+  padding: 6px 10px;
+  min-height: 32px;
+}
+.overview-running-card > .running-hdr-toggle:hover:not(:disabled) {
+  background: var(--pt-hover);
+}
+.overview-running-card > .running-hdr-toggle:focus-visible:not(:disabled) {
+  outline: 2px solid color-mix(in srgb, var(--pt-accent) 70%, transparent);
+  outline-offset: -2px;
+}
+.overview-running-card .running-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: var(--pt-r-pill);
+  background: var(--pt-accent-soft);
+  color: var(--pt-accent);
+  font-size: var(--pt-text-2xs);
+  font-weight: 600;
+  line-height: 1;
+}
+.overview-running-card[data-running-status="error"] .running-count {
+  background: var(--pt-danger-soft);
+  color: var(--pt-danger);
+}
+.running-hdr-right {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.running-chev {
+  width: 14px;
+  height: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  color: var(--pt-dim);
+  transform: rotate(90deg);
+  transition: transform 0.16s var(--pt-ease), color 0.14s ease;
+}
+.overview-running-card > .running-hdr-toggle:hover:not(:disabled) .running-chev,
+.overview-running-card > .running-hdr-toggle:focus-visible:not(:disabled) .running-chev {
+  color: var(--pt-fg);
+}
+.overview-running-card.collapsed .running-chev,
+.running-hdr-toggle[aria-expanded="false"] .running-chev {
+  transform: rotate(0deg);
+}
+.overview-running-card > .running-list {
+  padding: 8px 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.overview-running-card.collapsed > .running-list,
+.overview-running-card > .running-list[hidden] {
+  display: none;
+}
+@media (max-width: 360px) {
+  .gc-tracks-toggle {
+    padding: 0 4px;
+    font-size: 10px;
+  }
+  .overview-running-card > .running-hdr-toggle {
+    padding: 7px 10px;
+  }
+  .overview-running-card > .running-list {
+    padding: 7px 10px 9px;
+  }
+}
+
+/* ==========================================================================
+ * Whale-Chan v3: Two-Column Enlarged Portrait Hero & 10-Sprite Pose Polish
+ * Strictly finite one-shot animations only (preserves 19 loop rule budget).
+ * ========================================================================== */
+@keyframes ptGcWhalePoseSwap {
+  0% { opacity: 0.72; transform: scale(0.965); }
+  100% { opacity: 1; transform: scale(1); }
+}
+
+.gc-hero-split {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 10px 14px;
+  align-items: center;
+  min-width: 0;
+}
+.gc-hero-main {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 8px;
+  min-width: 0;
+}
+.gc-hero-main > .gc-top {
+  width: 100%;
+  min-width: 0;
+  gap: 8px;
+}
+.gc-hero-main > .gc-prog-row {
+  width: 100%;
+  min-width: 0;
+}
+
+/* Enlarged Whale-chan portrait (86x86) spanning title/subtitle + segmented progress rows */
+.gc-hero-split[data-fx="whale-chan"] > .gc-avatar-btn,
+.gc-hero-split > .gc-avatar-btn[data-skin="whale-chan"] {
+  width: 86px;
+  height: 86px;
+  border-radius: 16px;
+  padding: 0;
+  align-self: center;
+}
+.gc-hero-split[data-fx="whale-chan"] .gc-svg-whale-chan,
+.gc-hero-split > .gc-avatar-btn[data-skin="whale-chan"] .gc-svg-whale-chan {
+  border-radius: 16px;
+  padding: 2.5px;
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--gc-tone) 26%, transparent),
+    0 6px 16px -6px color-mix(in srgb, var(--gc-tone) 34%, rgba(15, 23, 42, 0.35)),
+    0 1px 3px rgba(15, 23, 42, 0.16);
+}
+.gc-hero-split[data-fx="whale-chan"] .gc-whale-halo-box,
+.gc-hero-split > .gc-avatar-btn[data-skin="whale-chan"] .gc-whale-halo-box {
+  border-radius: 16px;
+}
+.gc-hero-split[data-fx="whale-chan"] .gc-whale-inner,
+.gc-hero-split > .gc-avatar-btn[data-skin="whale-chan"] .gc-whale-inner {
+  border-radius: 13.5px;
+}
+.gc-hero-split[data-fx="whale-chan"] .gc-whale-alert-badge {
+  top: -4px;
+  right: -4px;
+  width: 20px;
+  height: 20px;
+  font-size: 11px;
+  z-index: 5;
+}
+.gc-hero-split[data-fx="whale-chan"] .gc-whale-reaction-sticker {
+  inset: -9px;
+}
+.gc-whale-inner.is-pose-swapping {
+  animation: ptGcWhalePoseSwap 0.24s ease-out 1;
+}
+:root[data-motion="soft"] .gc-whale-inner.is-pose-swapping {
+  animation-duration: 0.36s;
+}
+:root[data-motion="off"] .gc-whale-inner.is-pose-swapping {
+  animation: none !important;
+}
+
+/* Balanced portrait sizing for the other 10+ pure CSS/SVG companion FX presets */
+.gc-hero-split:not([data-fx="whale-chan"]) > .gc-avatar-btn {
+  width: 58px;
+  height: 58px;
+  border-radius: 14px;
+  align-self: center;
+}
+.gc-hero-split:not([data-fx="whale-chan"]) > .gc-avatar-btn .gc-svg {
+  width: 42px;
+  height: 42px;
+}
+.gc-hero-split:not([data-fx="whale-chan"]) > .gc-avatar-btn .gc-fx-ring-svg {
+  width: 40px;
+  height: 40px;
+}
+
+/* Align docked full-width speech bubble pointer cleanly with the left column portrait */
+.goal-companion > .gc-speech-bubble {
+  transform-origin: 29px top;
+}
+.goal-companion > .gc-speech-bubble::before,
+.goal-companion > .gc-speech-bubble::after {
+  left: 25px;
+}
+.goal-companion > .gc-speech-bubble[data-skin="whale-chan"] {
+  transform-origin: 43px top;
+}
+.goal-companion > .gc-speech-bubble[data-skin="whale-chan"]::before,
+.goal-companion > .gc-speech-bubble[data-skin="whale-chan"]::after {
+  left: 39px;
+}
+.goal-companion > .gc-speech-bubble[data-reaction="eureka"] {
+  border-color: color-mix(in srgb, #38BDF8 52%, var(--pt-line-strong));
+}
+.goal-companion > .gc-speech-bubble[data-reaction="eureka"]::before {
+  background: color-mix(in srgb, #38BDF8 52%, var(--pt-line-strong));
+}
+.goal-companion > .gc-speech-bubble[data-reaction="sleepy"] {
+  border-color: color-mix(in srgb, #818CF8 46%, var(--pt-line-strong));
+}
+.goal-companion > .gc-speech-bubble[data-reaction="sleepy"]::before {
+  background: color-mix(in srgb, #818CF8 46%, var(--pt-line-strong));
+}
+.goal-companion > .gc-speech-bubble[data-reaction="alert"] {
+  border-color: color-mix(in srgb, var(--pt-warn) 54%, var(--pt-line-strong));
+}
+.goal-companion > .gc-speech-bubble[data-reaction="alert"]::before {
+  background: color-mix(in srgb, var(--pt-warn) 54%, var(--pt-line-strong));
+}
+
+/* Light palette contrast & portrait glow across Slate Frost & Warm Paper */
+:root[data-theme="light"] .gc-hero-split[data-fx="whale-chan"] .gc-svg-whale-chan,
+:root[data-theme="light"] .gc-hero-split > .gc-avatar-btn[data-skin="whale-chan"] .gc-svg-whale-chan {
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--gc-tone) 22%, transparent),
+    0 6px 16px -6px color-mix(in srgb, var(--gc-tone) 28%, rgba(15, 23, 42, 0.14)),
+    0 1px 3px rgba(15, 23, 42, 0.08);
+}
+:root[data-theme="light"] .goal-companion > .gc-speech-bubble[data-reaction="eureka"] {
+  border-color: color-mix(in srgb, #0284C7 44%, var(--pt-line-strong));
+}
+:root[data-theme="light"] .goal-companion > .gc-speech-bubble[data-reaction="eureka"]::before {
+  background: color-mix(in srgb, #0284C7 44%, var(--pt-line-strong));
+}
+:root[data-theme="light"] .goal-companion > .gc-speech-bubble[data-reaction="sleepy"] {
+  border-color: color-mix(in srgb, #6366F1 40%, var(--pt-line-strong));
+}
+:root[data-theme="light"] .goal-companion > .gc-speech-bubble[data-reaction="sleepy"]::before {
+  background: color-mix(in srgb, #6366F1 40%, var(--pt-line-strong));
+}
+:root[data-theme="light"] .goal-companion > .gc-speech-bubble[data-reaction="alert"] {
+  border-color: color-mix(in srgb, var(--pt-warn) 50%, var(--pt-line-strong));
+}
+:root[data-theme="light"] .goal-companion > .gc-speech-bubble[data-reaction="alert"]::before {
+  background: color-mix(in srgb, var(--pt-warn) 50%, var(--pt-line-strong));
+}
+
+/* Responsive convergence on narrow sidebars (<=420px and <=320px) */
+@media (max-width: 420px) {
+  .gc-hero-split {
+    gap: 8px 10px;
+  }
+  .gc-hero-main {
+    gap: 6px;
+  }
+  .gc-hero-split[data-fx="whale-chan"] > .gc-avatar-btn,
+  .gc-hero-split > .gc-avatar-btn[data-skin="whale-chan"] {
+    width: 72px;
+    height: 72px;
+    border-radius: 14px;
+  }
+  .gc-hero-split[data-fx="whale-chan"] .gc-svg-whale-chan,
+  .gc-hero-split > .gc-avatar-btn[data-skin="whale-chan"] .gc-svg-whale-chan,
+  .gc-hero-split[data-fx="whale-chan"] .gc-whale-halo-box,
+  .gc-hero-split > .gc-avatar-btn[data-skin="whale-chan"] .gc-whale-halo-box {
+    border-radius: 14px;
+  }
+  .gc-hero-split[data-fx="whale-chan"] .gc-whale-inner,
+  .gc-hero-split > .gc-avatar-btn[data-skin="whale-chan"] .gc-whale-inner {
+    border-radius: 12px;
+  }
+  .gc-hero-split[data-fx="whale-chan"] .gc-whale-alert-badge {
+    width: 18px;
+    height: 18px;
+    font-size: 10px;
+  }
+  .gc-hero-split:not([data-fx="whale-chan"]) > .gc-avatar-btn {
+    width: 52px;
+    height: 52px;
+    border-radius: 12px;
+  }
+  .gc-hero-split:not([data-fx="whale-chan"]) > .gc-avatar-btn .gc-svg {
+    width: 36px;
+    height: 36px;
+  }
+  .goal-companion > .gc-speech-bubble::before,
+  .goal-companion > .gc-speech-bubble::after {
+    left: 22px;
+  }
+  .goal-companion > .gc-speech-bubble[data-skin="whale-chan"] {
+    transform-origin: 36px top;
+  }
+  .goal-companion > .gc-speech-bubble[data-skin="whale-chan"]::before,
+  .goal-companion > .gc-speech-bubble[data-skin="whale-chan"]::after {
+    left: 32px;
+  }
+}
+@media (max-width: 320px) {
+  .gc-hero-split {
+    gap: 6px 8px;
+  }
+  .gc-hero-split[data-fx="whale-chan"] > .gc-avatar-btn,
+  .gc-hero-split > .gc-avatar-btn[data-skin="whale-chan"] {
+    width: 68px;
+    height: 68px;
+  }
+  .goal-companion > .gc-speech-bubble[data-skin="whale-chan"]::before,
+  .goal-companion > .gc-speech-bubble[data-skin="whale-chan"]::after {
+    left: 30px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .gc-whale-inner.is-pose-swapping {
+    animation: none !important;
+  }
+}
+:root.pt-anim-paused .gc-whale-inner.is-pose-swapping {
   animation-play-state: paused !important;
 }

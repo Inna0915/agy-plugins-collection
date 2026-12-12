@@ -1037,7 +1037,7 @@ test('Runtime A-tier & B-tier rendering, left/right chevron placement, aria-expa
   assert.equal(extSec.querySelector('.ext-codex-toggle-chev').innerHTML, EXPECTED_CHEV_HTML);
   assert.ok(extSec.querySelector('.ext-codex-count').classList.contains('pt-count-pill'));
 
-  // 5. #tasks-progress-card & unified .overview-live-hdr use ICONS.chevronRight (not chevronUp) & aria-expanded; running-only stays static without chevron
+  // 5. #tasks-progress-card, standalone #running-overview-card & split .overview-live-hdr use ICONS.chevronRight & aria-expanded
   const tasksHtml = api.renderTasksCard([], [{ threadId: 't1', title: 'Done', bucket: 'idle' }], 0, 1);
   const tasksWrap = doc.createElement('div');
   tasksWrap.innerHTML = tasksHtml;
@@ -1047,11 +1047,11 @@ test('Runtime A-tier & B-tier rendering, left/right chevron placement, aria-expa
 
   const liveRunOnlyWrap = doc.createElement('div');
   liveRunOnlyWrap.innerHTML = api.renderOverviewLiveCard([{ threadId: 't-run', title: 'Run', bucket: 'working' }], [], [], 1);
-  const liveRunHdr = liveRunOnlyWrap.querySelector('.overview-live-hdr');
-  assert.ok(liveRunHdr);
-  assert.equal(liveRunHdr.classList.contains('is-static'), true);
-  assert.equal(liveRunHdr.getAttribute('aria-expanded'), null);
-  assert.equal(liveRunHdr.querySelector('.tasks-chev'), null);
+  const liveRunToggle = liveRunOnlyWrap.querySelector('.running-hdr-toggle[data-action="toggle-running"]');
+  assert.ok(liveRunToggle, 'running-only view renders standalone collapsible running toggle');
+  assert.equal(liveRunToggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(liveRunToggle.querySelector('.running-chev').innerHTML, EXPECTED_CHEV_HTML);
+  assert.equal(liveRunOnlyWrap.querySelector('.overview-live-card'), null);
 
   const liveBothWrap = doc.createElement('div');
   liveBothWrap.innerHTML = api.renderOverviewLiveCard(
@@ -1060,8 +1060,11 @@ test('Runtime A-tier & B-tier rendering, left/right chevron placement, aria-expa
     [{ threadId: 't-done', title: 'Done', bucket: 'idle' }],
     2,
   );
+  const liveBothRunToggle = liveBothWrap.querySelector('.running-hdr-toggle[data-action="toggle-running"]');
   const liveBothHdr = liveBothWrap.querySelector('.overview-live-hdr');
-  assert.ok(liveBothHdr);
+  assert.ok(liveBothRunToggle && liveBothHdr);
+  assert.equal(liveBothRunToggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(liveBothRunToggle.querySelector('.running-chev').innerHTML, EXPECTED_CHEV_HTML);
   assert.equal(liveBothHdr.getAttribute('aria-expanded'), 'true');
   assert.equal(liveBothHdr.querySelector('.tasks-chev').innerHTML, EXPECTED_CHEV_HTML);
 

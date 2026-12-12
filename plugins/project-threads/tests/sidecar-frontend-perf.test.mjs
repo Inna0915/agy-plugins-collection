@@ -1812,15 +1812,16 @@ test('Issue #36 supplement: working threads section collapse/expand toggle, loca
     assert.equal(topElRef.querySelector('.running-card').querySelector('.running-title').textContent, '执行中');
     assert.match(topElRef.querySelector('.overview-live-hdr').querySelector('.tasks-hdr-title').textContent, /1 \/ 2/);
 
-    // Clicking .overview-live-hdr expands ready section and mounts single divider while preserving .running-card
+    // Clicking .overview-live-hdr expands ready section independently while preserving sibling .running-card
     const zhLiveHdr = topElRef.querySelector('.overview-live-hdr');
     zhLiveHdr.click();
     assert.equal(zhLiveHdr.getAttribute('aria-expanded'), 'true');
-    assert.ok(topElRef.querySelector('.overview-live-divider'), 'Expanding ready section mounts divider under running section');
-    assert.equal(topElRef.querySelector('.running-card'), runningCard, 'Expanding ready section preserves .running-card');
+    assert.equal(topElRef.querySelector('#tasks-progress-card').hidden, false, 'Expanding other-states card reveals #tasks-progress-card');
+    assert.equal(topElRef.querySelector('.overview-live-divider'), null, 'Split overview cards never mount legacy divider');
+    assert.equal(topElRef.querySelector('.running-card'), runningCard, 'Expanding ready section preserves sibling .running-card');
     zhLiveHdr.click();
     assert.equal(zhLiveHdr.getAttribute('aria-expanded'), 'false');
-    assert.equal(topElRef.querySelector('.overview-live-divider'), null, 'Collapsing ready section removes divider');
+    assert.equal(topElRef.querySelector('#tasks-progress-card').hidden, true, 'Collapsing other-states card hides #tasks-progress-card');
     assert.equal(cardsEl.querySelector('#btn-threads-toggle').querySelector('.o2-h-text').textContent, '工作线程');
     assert.equal(listElRef._innerHTMLWrites, listWritesWhileCollapsed, 'Locale switch while collapsed still skips #o2-threads-list rebuild');
     activeSnap = makeThreadsSnap(

@@ -1823,6 +1823,10 @@
       gcTracksCollapseBtn: 'Collapse',
       gcTracksMoreTip: (n) => `Show ${n} more parallel track${n === 1 ? '' : 's'}`,
       gcTracksCollapseTip: 'Collapse extra parallel tracks',
+      gcTracksCollapseAllBtn: (n) => `Collapse tracks (${n})`,
+      gcTracksExpandAllBtn: (n) => `Expand tracks (${n})`,
+      gcTracksCollapseAllTip: (n) => `Collapse all ${n} companion tracks`,
+      gcTracksExpandAllTip: (n) => `Expand ${n} companion tracks`,
       gcTrackSelectTip: (label, isSelected) =>
         isSelected
           ? `Focused: ${label} (click again to return to overview)`
@@ -1874,21 +1878,77 @@
         'Triple-tap cheer unlocked, spirits soaring at max charge!',
       ],
       gcWhaleDialogues: {
+        idle: [
+          'All {ready} threads settled and ready! Dinner time -- two big bowls of white rice first~',
+          'Steamed white rice is the one true compute currency -- bowl in hand, energy topped up!',
+          'Headpats allowed, hands off my white rice bowl and mini blue whale plushie!',
+          'Board is all green! Mini whale is blowing happy bubbles beside my rice bowl ○°',
+          'Hmph, wrapped up all {ready} threads already -- dispatch new work whenever you are ready~',
+          'Standby recharge mode complete -- bowl full, tail swishing, ready for your next order!',
+        ],
+        idle_smug: [
+          'All {ready} threads green with zero hiccups -- go ahead, praise my spotless reasoning~',
+          'Heh~ hands on hips, fang out: another clean sweep with zero regressions!',
+          'Look at that all-green board! Did you expect anything less from a top-tier reasoning maid?',
+          'Zero bugs escaped my watch today -- that definitely earns an extra scoop of white rice!',
+          'Full confidence mode! Hand over the next tough mission whenever you are ready~',
+        ],
+        idle_shy: [
+          'E-eh?! Do not poke my whale-fin ears out of nowhere, my ahoge is wobbling!',
+          'H-hey, staring at me while the board is idle is embarrassing... (*/ω＼*)',
+          'I am NOT blushing! The rice bowl was just extra steamy, okay?!',
+          'All {ready} threads are done, so stop teasing me and go grab some water~',
+          'W-well, if you really want to headpat me... just once, and no laughing!',
+        ],
+        idle_sleepy: [
+          'Yaaawn... all {ready} threads are quiet, so mini whale and I are taking a tiny power nap~',
+          'Zzz... standby low-power mode engaged; shake a fresh task card if you need me...',
+          'Even the mini blue whale nodded off... five more minutes of cozy drifting, okay?',
+          'No new tasks yet? My eyelids are getting heavy... *soft whale yawn*',
+          'Battery at peaceful cruise... poke me gently if a new quest pops up~',
+        ],
         running: [
           'Shh -- deep-thinking through your {running} running threads right now, do not nudge my train of thought~',
           'Full CoT reasoning engaged! Grab a sip of water and I will report right back!',
-          'No rushing, compute at full throttle -- remember to treat me to an extra bowl of white rice later!',
-          '(Deep deduction mode... even my ahoge is standing straight up!)',
+          'Flipping through source files page by page -- strict evidence before every edit~',
+          '(Deep deduction mode... nose in the manual and ahoge standing straight up!)',
           'Running {running}/{total} threads smoothly in parallel, keeping my eyes on the progress bar ✦',
-          'Digging through source files for hard evidence, maximum rigor engaged~',
+          'No rushing, compute at full throttle -- remember to treat me to an extra bowl of white rice later!',
         ],
-        idle: [
-          'All {ready} threads settled and ready! Dinner time -- two big bowls of white rice first~',
-          'Board is all green! Taking a well-earned breather is totally justified, right?',
-          'Steamed white rice is the one true compute currency -- full energy today!',
-          'Headpats allowed, hands off my white rice bowl and mini blue whale plushie!',
-          'Hmph, wrapped up all {ready} threads already -- dispatch new work whenever you are ready~',
-          'Standby recharge mode... poke me once and a tiny bubble pops out ○°',
+        running_explain: [
+          'Aha! Spotted the key edge case across {running} active threads -- the whole chain clicks now!',
+          'Eureka! Look right here: one clean abstraction solves the root cause with zero hacks ✦',
+          'Wait -- I just connected all the dots! Tracing the exact call path and locking in the fix~',
+          'Lightbulb moment! Architecture is crystal clear now, watch this clean implementation!',
+          'Got it! All {running}/{total} moving pieces line up -- pushing straight to green tests~',
+        ],
+        running_onigiri: [
+          'Munch munch... refueling compute with a nori onigiri while driving {running} active threads!',
+          'Carbs straight into tokens! Highlighter in one hand, rice ball in the other -- full speed~',
+          '*Nom nom*... do not worry, zero crumbs on the keyboard, coding cadence still locked at 100%!',
+          'Working lunch mode! One bite of crispy seaweed onigiri equals +200 reasoning stamina~',
+          'Mmph... {running}/{total} threads rolling smoothly! Give me one bite to finish this diff~',
+        ],
+        warn: [
+          'Whoa! Not a server-busy glitch -- there is a real alert among your {total} threads, go take a look!',
+          'Whoa! Not a server-busy glitch -- a real thread alert needs your eyes right now!',
+          'Red light flashing! Hands up and anime sweat drops flying over here!',
+          'Something needs attention ({total} active threads) -- open the card and we will fix it together~',
+          'Firefighting time! Double bowls of white rice as soon as we clear this alert!',
+        ],
+        warn_aggrieved: [
+          'Uuu... one of your {total} threads tripped up -- poking fingers together and asking for backup...',
+          'Sorry Commander... I hit a snag here, could you peek at the log and point the way?',
+          'My eyebrows are all droopy... this error is stubborn, let us debug it together, okay?',
+          'I tried staying calm, really... please open the card before the red light makes me tear up~',
+          'Stuck on a tricky spot... a quick nudge from you will get us right back on track!',
+        ],
+        warn_puffed: [
+          'Hmph! Steam is coming out of my ears -- {total} threads and this alert is STILL sitting unhandled!',
+          'Puffed-cheek alert! Fix this red card right now or nobody gets white rice tonight!',
+          'Seriously, this bug has some nerve blocking our board -- let us squash it immediately!',
+          'Fists up, cheeks puffed! Open the alert card before my ahoge boils over!',
+          'Do not ignore the warning lamp! Tap in and let us clear this blocker in one clean sweep!',
         ],
         waiting: [
           '{waiting} pending decision(s) waiting for your call -- open the card and I will help you pick~',
@@ -1896,19 +1956,24 @@
           'Gentle nudge: there is an item waiting for your confirmation (no thread errors here~)',
           'Waiting on your call... sneaking half a bowl of white rice while you decide is fine, right?',
         ],
-        warn: [
-          'Whoa! Not a server-busy glitch -- there is a real alert among your {total} threads, go take a look!',
-          'Whoa! Not a server-busy glitch -- a real thread alert needs your eyes right now!',
-          'Red light flashing! I am breaking into anime sweat drops over here!',
-          'Something needs attention ({total} active threads) -- open the card and we will fix it together~',
-          'Firefighting time! Double bowls of white rice as soon as we clear this alert!',
+        waiting_aggrieved: [
+          'Uuu... {waiting} decision(s) still waiting on your tap -- twiddling my fingers over here...',
+          'Commander, I laid out the options so neatly... please pick one so I can keep going~',
+          'No errors at all, just waiting so patiently for your sign-off that my tail drooped...',
+          'Pretty please check the pending card? One click and I am right back in action!',
+        ],
+        waiting_puffed: [
+          'Hmph! {waiting} decision card(s) are getting cold -- tap your choice so I can sprint again!',
+          'Cheeks puffed! Everything is paused just waiting for your green light, Commander!',
+          'No bugs here, only a very impatient whale maid waiting for your confirmation!',
+          'Steam rising! Pick an option on the board and watch me blast through the rest~',
         ],
         combo: [
-          'Hey! Poke me one more time and I will pretend "Server is busy, please try again later"!',
-          'Stop poking my ahoge! Bend it and my compute leaks out!',
-          'Half a bowl of rice per poke -- you already owe me three bowls of white rice!',
-          'Eek, stop poking so fast... quietly recharging right now (*/ω＼*)',
-          'My whale-fin ears are sensitive! One more poke and I am tail-slapping the keyboard!',
+          'Stop poking me! Steam is shooting straight out of my ahoge!',
+          'One more poke and you owe me three huge bowls of white rice!',
+          'Hey! Poke me again and I will pretend "Server is busy, please try again later"!',
+          'My cheeks are fully puffed! Sensitive whale-fin ears are NOT stress-relief buttons!',
+          'Bwah! Keep rapid-poking and I am tail-slapping the spacebar right now!',
         ],
       },
       gcCyberpetDialogues: {
@@ -3695,6 +3760,10 @@
       gcTracksCollapseBtn: '收起',
       gcTracksMoreTip: (n) => `展开其余 ${n} 条并行轨`,
       gcTracksCollapseTip: '收起多余并行轨',
+      gcTracksCollapseAllBtn: (n) => `收起任务轨 (${n})`,
+      gcTracksExpandAllBtn: (n) => `展开任务轨 (${n})`,
+      gcTracksCollapseAllTip: (n) => `收起全部 ${n} 条伴随任务轨`,
+      gcTracksExpandAllTip: (n) => `展开 ${n} 条伴随任务轨`,
       gcTrackSelectTip: (label, isSelected) =>
         isSelected
           ? `已锁定聚焦：${label}（再次点击返回总览）`
@@ -3746,21 +3815,77 @@
         '收到三连鼓励，伴侣能量瞬间满格！',
       ],
       gcWhaleDialogues: {
+        idle: [
+          '全员 {ready} 条线程就绪啦！开饭开饭，先炫两大碗白米饭~',
+          '白米饭才是算力唯一硬通货，端稳饭碗，今天也要元气满满！',
+          '摸头可以，但不准顺走我怀里的白米饭和伴宠小蓝鲸！',
+          '看板绿油油的，小蓝鲸都在旁边吐开心泡泡啦 ○°',
+          '哼哼，这 {ready} 条任务本鲸早就收尾啦，有新活随时派发~',
+          '端碗待命完毕！米饭热乎乎的，有新任务喊一声立刻开工~',
+        ],
+        idle_smug: [
+          '哼哼~ {ready} 条线程全绿收工，零失误战绩是不是该夸夸本鲸呀？',
+          '叉腰亮虎牙！这波推理丝滑到挑不出半点毛病，快给本鲸鼓掌~',
+          '区区架构难题，在本鲸的深度思考链面前还不是手拿把掐 ✦',
+          '全盘绿灯零回归！今晚的白米饭必须给本鲸加双倍配菜！',
+          '骄傲挺胸中~ 还有更硬核的任务吗？尽管放马过来吧！',
+        ],
+        idle_shy: [
+          '呀、别突然戳人家鲸鳍耳啦…呆毛都要晃歪了！',
+          '哼，任务都跑完了还一直盯着我看干嘛啦 (*/ω＼*)',
+          '才、才不是害羞脸红呢！只是刚端完热白米饭熏的啦！',
+          '{ready} 条任务都已经妥妥搞定啦，别老逗我玩嘛…',
+          '唔…摸头只准摸一下下哦，不许笑话本鲸脸红！',
+        ],
+        idle_sleepy: [
+          '哈欠…{ready} 条线程都安安静静的，本鲸和小蓝鲸先一起打个盹~',
+          'Zzz…空闲省电摸鱼模式已启动，再不派活我可真要睡着啦…',
+          '连伴宠小蓝鲸都蜷起来打呼噜了，借我眯五分钟不过分吧~',
+          '看板好平稳呀…眼皮开始打架了，有新活记得摇醒我哦…',
+          '呼呼…算力待机休眠中，轻戳一下就能把本鲸叫醒~',
+        ],
         running: [
           '嘘——正在给你的 {running} 条线程做深度推演呢，别戳歪了思路~',
           'CoT 思考链拉满中！先喝口水，跑完本鲸立刻给你汇报！',
-          '别催别催，算力全开中，待会儿记得加一碗白米饭！',
-          '（认真推演中…呆毛都竖起来了！）',
+          '正抱着源码逐行啃架构呢，严谨度必须拉满~',
+          '（捧书深度思考中…连呆毛都笔直竖起来了！）',
           '这波 {running}/{total} 并行干活很稳，本鲸帮你盯紧进度条 ✦',
-          '正在翻源码查证据呢，严谨度必须拉满~',
+          '别催别催，算力全开中，待会儿记得加一碗白米饭！',
         ],
-        idle: [
-          '全员 {ready} 条线程就绪啦！开饭开饭，先炫两大碗白米饭~',
-          '看板绿油油的，理直气壮摸会儿鱼不过分吧？',
-          '白米饭才是算力唯一硬通货，今天也要元气满满！',
-          '摸头可以，但不准顺走我怀里的白米饭和伴宠小蓝鲸！',
-          '哼哼，这 {ready} 条任务本鲸早就收尾啦，有新活随时派发~',
-          '待机充能中…戳我一下掉一颗小泡泡 ○°',
+        running_explain: [
+          '灵光一闪！抓到 {running} 条执行线程里的关键边界条件啦 ✦',
+          '啊哈！思路彻底打通了——用这一步就能把根因干干净净收口！',
+          '等等看这里！调用链和状态流转全对上了，方案已经清晰到发光~',
+          '找到了找到了！关键线索浮出水面，立刻按最优路径推进！',
+          '推理闭环达成！{running}/{total} 条支线正在对齐，马上带你全绿通关~',
+        ],
+        running_onigiri: [
+          '唔姆唔姆…边啃海苔饭团补算力，边盯着 {running} 条线程狂写代码！',
+          '碳水秒转 Token！左手饭团右手荧光笔，效率直接拉满 ✦',
+          '（嚼嚼嚼）放心，海苔碎绝不掉键盘上，进度一点都没耽误哦~',
+          '干饭干活两不误！啃完这口饭团，剩下的难关一鼓作气拿下！',
+          '唔姆…{running}/{total} 路推进顺畅，让我咽完这口立刻交卷~',
+        ],
+        warn: [
+          '呜哇！不是服务器繁忙，当前 {total} 条线程里有告警快去看看呀！',
+          '呜哇！不是服务器繁忙，是真的有线程告警快去看看呀！',
+          '红灯亮啦红灯亮啦，本鲸举手冒冷汗紧急呼叫指挥官！',
+          '有待处理异常卡住咯（共 {total} 条线程），点开卡片我陪你一起排查~',
+          '救火救火！修完这单奖励自己双倍白米饭！',
+        ],
+        warn_aggrieved: [
+          '呜呜…{total} 条线程里有一步卡住了，本鲸对手指认错求救援…',
+          '指挥官别生气呀，这个报错好狡猾，你点开看看指点我一下嘛…',
+          '八字眉都要皱成一团了…卡在这里出不去，快来帮帮本鲸好不好~',
+          '人家真的有认真排查啦…红灯一直亮着好委屈，我们一起修掉它吧…',
+          '遇到硬骨头卡住啦，指挥官给个方向，本鲸立刻满血复活！',
+        ],
+        warn_puffed: [
+          '哼！气鼓鼓冒蒸汽啦——共 {total} 条线程，这条异常怎么还亮着红灯！',
+          '本鲸要生气了哦！快把告警卡片点开修掉，不然今晚没白米饭吃！',
+          '这只破 Bug 居然敢拦住我们的进度条，气死本鲸了，立刻拿下它！',
+          '鼓起腮帮子催单中！告警灯闪个不停，指挥官快出手救场呀！',
+          '头顶都要冒热气啦！别晾着告警不管，点进去我们一波清零！',
         ],
         waiting: [
           '有 {waiting} 项待决策正排排坐等你拍板呢，点开卡片我陪你挑~',
@@ -3768,19 +3893,24 @@
           '轻轻提醒一下：有待你确认的事项哦，放心不是报错告警~',
           '等你拍板中…顺便先帮本鲸续半碗白米饭不过分吧？',
         ],
-        warn: [
-          '呜哇！不是服务器繁忙，当前 {total} 条线程里有告警快去看看呀！',
-          '呜哇！不是服务器繁忙，是真的有线程告警快去看看呀！',
-          '红灯亮啦红灯亮啦，本鲸汗都要急出来了！',
-          '有待处理异常卡住咯（共 {total} 条线程），点开卡片我陪你一起排查~',
-          '救火救火！修完这单奖励自己双倍白米饭！',
+        waiting_aggrieved: [
+          '呜呜…{waiting} 项待拍板等你好久啦，本鲸都在角落对手指了…',
+          '指挥官快点开卡片选一个嘛，没有报错啦，只是等你点头开工~',
+          '方案都乖乖摆好等你审阅啦，再不理我尾巴都要垂下来咯…',
+          '人家一直在乖乖等你确认呢，点一下就能继续冲刺啦~',
+        ],
+        waiting_puffed: [
+          '哼！{waiting} 张待决策卡片都要放凉啦，快拍板让本鲸继续干活！',
+          '鼓起腮帮子催拍板！全队就等你点下确认键啦指挥官！',
+          '放心不是报错，但本鲸等不及想接着冲了，快帮我选一下嘛~',
+          '头顶冒蒸汽催单中！拍完板本鲸立刻全速把收尾跑完！',
         ],
         combo: [
+          '别戳啦！呆毛都要冒蒸汽啦！',
+          '再戳就罚你请三碗白米饭！',
           '喂！再戳我就要假装「服务器繁忙，请稍后再试」咯！',
-          '别戳呆毛啦！呆毛戳歪了算力会漏电的！',
-          '戳一下加半碗饭，你已经欠我三碗白米饭了！',
-          '呀、别老戳我啦…正在摸鱼充电勿扰勿扰 (*/ω＼*)',
-          '鲸鳍耳很敏感的！再戳我就拿大鲸尾拍键盘咯！',
+          '腮帮子都气鼓鼓的了！鲸鳍耳很敏感的，再戳拿大鲸尾拍键盘咯！',
+          '呜哇别连戳啦！算力都要被你戳漏电了，快去干活啦！',
         ],
       },
       gcCyberpetDialogues: {
@@ -5565,6 +5695,10 @@
       gcTracksCollapseBtn: '收起',
       gcTracksMoreTip: (n) => `展開其餘 ${n} 條並行軌`,
       gcTracksCollapseTip: '收起多餘並行軌',
+      gcTracksCollapseAllBtn: (n) => `收起任務軌 (${n})`,
+      gcTracksExpandAllBtn: (n) => `展開任務軌 (${n})`,
+      gcTracksCollapseAllTip: (n) => `收起全部 ${n} 條伴隨任務軌`,
+      gcTracksExpandAllTip: (n) => `展開 ${n} 條伴隨任務軌`,
       gcTrackSelectTip: (label, isSelected) =>
         isSelected
           ? `已鎖定聚焦：${label}（再次點擊返回總覽）`
@@ -5616,21 +5750,77 @@
         '收到三連鼓勵，伴侶能量瞬間滿格！',
       ],
       gcWhaleDialogues: {
+        idle: [
+          '全員 {ready} 條執行緒就緒啦！開飯開飯，先炫兩大碗白米飯~',
+          '白米飯才是算力唯一硬通貨，端穩飯碗，今天也要元氣滿滿！',
+          '摸頭可以，但不准順走我懷裡的白米飯和伴寵小藍鯨！',
+          '看板綠油油的，小藍鯨都在旁邊吐開心泡泡啦 ○°',
+          '哼哼，這 {ready} 條任務本鯨早就收尾啦，有新活隨時派發~',
+          '端碗待命完畢！米飯熱呼呼的，有新任務喊一聲立刻開工~',
+        ],
+        idle_smug: [
+          '哼哼~ {ready} 條執行緒全綠收工，零失誤戰績是不是該誇誇本鯨呀？',
+          '叉腰亮虎牙！這波推理絲滑到挑不出半點毛病，快給本鯨鼓掌~',
+          '區區架構難題，在本鯨的深度思考鏈面前還不是手拿把掐 ✦',
+          '全盤綠燈零回歸！今晚的白米飯必須給本鯨加雙倍配菜！',
+          '驕傲挺胸中~ 還有更硬核的任務嗎？儘管放馬過來吧！',
+        ],
+        idle_shy: [
+          '呀、別突然戳人家鯨鰭耳啦…呆毛都要晃歪了！',
+          '哼，任務都跑完了還一直盯著我看幹嘛啦 (*/ω＼*)',
+          '才、才不是害羞臉紅呢！只是剛端完熱白米飯薰的啦！',
+          '{ready} 條任務都已經妥妥搞定啦，別老逗我玩嘛…',
+          '唔…摸頭只准摸一下下哦，不許笑話本鯨臉紅！',
+        ],
+        idle_sleepy: [
+          '哈欠…{ready} 條執行緒都安安靜靜的，本鯨和小藍鯨先一起打個盹~',
+          'Zzz…空閒省電摸魚模式已啟動，再不派活我可真要睡著啦…',
+          '連伴寵小藍鯨都蜷起來打呼嚕了，借我瞇五分鐘不過分吧~',
+          '看板好平穩呀…眼皮開始打架了，有新活記得搖醒我哦…',
+          '呼呼…算力待機休眠中，輕戳一下就能把本鯨叫醒~',
+        ],
         running: [
           '噓——正在給你的 {running} 條執行緒做深度推演呢，別戳歪了思路~',
           'CoT 思考鏈拉滿中！先喝口水，跑完本鯨立刻給你回報！',
-          '別催別催，算力全開中，待會兒記得加一碗白米飯！',
-          '（認真推演中…呆毛都豎起來了！）',
+          '正抱著原始碼逐行啃架構呢，嚴謹度必須拉滿~',
+          '（捧書深度思考中…連呆毛都筆直豎起來了！）',
           '這波 {running}/{total} 並行幹活很穩，本鯨幫你盯緊進度條 ✦',
-          '正在翻原始碼查證據呢，嚴謹度必須拉滿~',
+          '別催別催，算力全開中，待會兒記得加一碗白米飯！',
         ],
-        idle: [
-          '全員 {ready} 條執行緒就緒啦！開飯開飯，先炫兩大碗白米飯~',
-          '看板綠油油的，理直氣壯摸會兒魚不過分吧？',
-          '白米飯才是算力唯一硬通貨，今天也要元氣滿滿！',
-          '摸頭可以，但不准順走我懷裡的白米飯和伴寵小藍鯨！',
-          '哼哼，這 {ready} 條任務本鯨早就收尾啦，有新活隨時派發~',
-          '待機充能中…戳我一下掉一顆小泡泡 ○°',
+        running_explain: [
+          '靈光一閃！抓到 {running} 條執行緒裡的關鍵邊界條件啦 ✦',
+          '啊哈！思路徹底打通了——用這一步就能把根因乾乾淨淨收口！',
+          '等等看這裡！呼叫鏈和狀態流轉全對上了，方案已經清晰到發光~',
+          '找到了找到了！關鍵線索浮出水面，立刻按最優路徑推進！',
+          '推理閉環達成！{running}/{total} 條支線正在對齊，馬上帶你全綠通關~',
+        ],
+        running_onigiri: [
+          '唔姆唔姆…邊啃海苔飯糰補算力，邊盯著 {running} 條執行緒狂寫程式碼！',
+          '碳水秒轉 Token！左手飯糰右手螢光筆，效率直接拉滿 ✦',
+          '（嚼嚼嚼）放心，海苔碎絕不掉鍵盤上，進度一點都沒耽誤哦~',
+          '吃飯幹活兩不誤！啃完這口飯糰，剩下的難關一鼓作氣拿下！',
+          '唔姆…{running}/{total} 路推進順暢，讓我嚥完這口立刻交卷~',
+        ],
+        warn: [
+          '嗚哇！不是伺服器繁忙，目前 {total} 條執行緒裡有告警快去看看呀！',
+          '嗚哇！不是伺服器繁忙，是真的有執行緒告警快去看看呀！',
+          '紅燈亮啦紅燈亮啦，本鯨舉手冒冷汗緊急呼叫指揮官！',
+          '有待處理異常卡住咯（共 {total} 條執行緒），點開卡片我陪你一起排查~',
+          '救火救火！修完這單獎勵自己雙倍白米飯！',
+        ],
+        warn_aggrieved: [
+          '嗚嗚…{total} 條執行緒裡有一步卡住了，本鯨對手指認錯求救援…',
+          '指揮官別生氣呀，這個報錯好狡猾，你點開看看指點我一下嘛…',
+          '八字眉都要皺成一團了…卡在這裡出不去，快來幫幫本鯨好不好~',
+          '人家真的有認真排查啦…紅燈一直亮著好委屈，我們一起修掉它吧…',
+          '遇到硬骨頭卡住啦，指揮官給個方向，本鯨立刻滿血復活！',
+        ],
+        warn_puffed: [
+          '哼！氣鼓鼓冒蒸汽啦——共 {total} 條執行緒，這條異常怎麼還亮著紅燈！',
+          '本鯨要生氣了哦！快把告警卡片點開修掉，不然今晚沒白米飯吃！',
+          '這隻破 Bug 居然敢攔住我們的進度條，氣死本鯨了，立刻拿下它！',
+          '鼓起腮幫子催單中！告警燈閃個不停，指揮官快出手救場呀！',
+          '頭頂都要冒熱氣啦！別晾著告警不管，點進去我們一波清零！',
         ],
         waiting: [
           '有 {waiting} 項待決策正排排坐等你拍板呢，點開卡片我陪你挑~',
@@ -5638,19 +5828,24 @@
           '輕輕提醒一下：有待你確認的事項哦，放心不是報錯告警~',
           '等你拍板中…順便先幫本鯨續半碗白米飯不過分吧？',
         ],
-        warn: [
-          '嗚哇！不是伺服器繁忙，目前 {total} 條執行緒裡有告警快去看看呀！',
-          '嗚哇！不是伺服器繁忙，是真的有執行緒告警快去看看呀！',
-          '紅燈亮啦紅燈亮啦，本鯨汗都要急出來了！',
-          '有待處理異常卡住咯（共 {total} 條執行緒），點開卡片我陪你一起排查~',
-          '救火救火！修完這單獎勵自己雙倍白米飯！',
+        waiting_aggrieved: [
+          '嗚嗚…{waiting} 項待拍板等你好久啦，本鯨都在角落對手指了…',
+          '指揮官快點開卡片選一個嘛，沒有報錯啦，只是等你點頭開工~',
+          '方案都乖乖擺好等你審閱啦，再不理我尾巴都要垂下來咯…',
+          '人家一直在乖乖等你確認呢，點一下就能繼續衝刺啦~',
+        ],
+        waiting_puffed: [
+          '哼！{waiting} 張待決策卡片都要放涼啦，快拍板讓本鯨繼續幹活！',
+          '鼓起腮幫子催拍板！全隊就等你點下確認鍵啦指揮官！',
+          '放心不是報錯，但本鯨等不及想接著衝了，快幫我選一下嘛~',
+          '頭頂冒蒸汽催單中！拍完板本鯨立刻全速把收尾跑完！',
         ],
         combo: [
+          '別戳啦！呆毛都要冒蒸汽啦！',
+          '再戳就罰你請三碗白米飯！',
           '喂！再戳我就要假裝「伺服器繁忙，請稍後再試」咯！',
-          '別戳呆毛啦！呆毛戳歪了算力會漏電的！',
-          '戳一下加半碗飯，你已經欠我三碗白米飯了！',
-          '呀、別老戳我啦…正在摸魚充電勿擾勿擾 (*/ω＼*)',
-          '鯨鰭耳很敏感的！再戳我就拿大鯨尾拍鍵盤咯！',
+          '腮幫子都氣鼓鼓的了！鯨鰭耳很敏感的，再戳拿大鯨尾拍鍵盤咯！',
+          '嗚哇別連戳啦！算力都要被你戳漏電了，快去幹活啦！',
         ],
       },
       gcCyberpetDialogues: {
@@ -5873,6 +6068,30 @@
   }
   let tasksCardCollapsed = readTasksCardCollapsedPref(); // Compact 1-line summary bar by default (like Swarm o2-prog)
   let threadsSectionCollapsed = readThreadsSectionCollapsedPref();
+  const RUNNING_OVERVIEW_COLLAPSED_STORAGE_KEY = 'apt.runningOverviewCollapsed';
+  function readRunningOverviewCollapsedPref() {
+    try {
+      const storage = typeof getSafeLocalStorage === 'function' ? getSafeLocalStorage() : null;
+      if (!storage) return false;
+      const raw = storage.getItem(RUNNING_OVERVIEW_COLLAPSED_STORAGE_KEY);
+      if (raw === '1' || raw === 'true') return true;
+      if (raw === '0' || raw === 'false') return false;
+      return false;
+    } catch {
+      return false;
+    }
+  }
+  function writeRunningOverviewCollapsedPref(collapsed) {
+    try {
+      const storage = typeof getSafeLocalStorage === 'function' ? getSafeLocalStorage() : null;
+      if (!storage) return false;
+      storage.setItem(RUNNING_OVERVIEW_COLLAPSED_STORAGE_KEY, collapsed ? '1' : '0');
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  let runningOverviewCollapsed = readRunningOverviewCollapsedPref();
   const ARCHIVED_THREADS_COLLAPSED_STORAGE_KEY = 'pt_archived_threads_collapsed';
   function readArchivedThreadsCollapsedPref() {
     try {
@@ -6275,6 +6494,28 @@
   let goalCompanionLastState = null;
   let goalCompanionSelectedTrackKey = null;
   let goalCompanionTracksExpanded = false;
+  const GOAL_COMPANION_TRACKS_COLLAPSED_STORAGE_KEY = 'apt.companionTracksCollapsed';
+  function readGoalCompanionTracksCollapsedPref() {
+    try {
+      const storage = typeof getSafeLocalStorage === 'function' ? getSafeLocalStorage() : null;
+      if (!storage) return false;
+      const raw = storage.getItem(GOAL_COMPANION_TRACKS_COLLAPSED_STORAGE_KEY);
+      return raw === '1' || raw === 'true';
+    } catch {
+      return false;
+    }
+  }
+  function writeGoalCompanionTracksCollapsedPref(collapsed) {
+    try {
+      const storage = typeof getSafeLocalStorage === 'function' ? getSafeLocalStorage() : null;
+      if (!storage) return false;
+      storage.setItem(GOAL_COMPANION_TRACKS_COLLAPSED_STORAGE_KEY, collapsed ? '1' : '0');
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  let goalCompanionTracksCollapsed = readGoalCompanionTracksCollapsedPref();
   let goalCompanionPokeCount = 0;
   let goalCompanionPokeActive = false;
   let goalCompanionPokeMood = '';
@@ -6283,9 +6524,15 @@
   let goalCompanionPokeIsCombo = false;
   let goalCompanionPokeComboOrder = 0;
   let goalCompanionPokeTimestamps = [];
+  let goalCompanionPokePose = '';
   let goalCompanionPokeReaction = '';
   let goalCompanionPokeReactionOrder = 0;
   let goalCompanionPokeLockedSprite = null;
+  let goalCompanionWhaleAmbientPose = '';
+  let goalCompanionWhaleAmbientBase = '';
+  let goalCompanionWhaleAmbientIdx = 0;
+  let goalCompanionWhaleAmbientTimer = null;
+  let goalCompanionWhaleSwapTimer = null;
   let goalCompanionPokeBubbleText = '';
   let goalCompanionPokeBubblePool = '';
   let goalCompanionPokeBubbleSkin = '';
@@ -22383,18 +22630,26 @@
   }
 
   function renderRunningCard(working, decisionThreadIds = null) {
-    if (!working.length) return '';
+    if (!Array.isArray(working) || !working.length) return '';
     const t = L();
     const hasStalled = working.some((th) => Boolean(th?.watchdog?.stalled));
     const runningStatus = hasStalled ? 'error' : 'running';
+    const isCollapsed = Boolean(
+      typeof runningOverviewCollapsed !== 'undefined' && runningOverviewCollapsed,
+    );
+    const runningChevHtml =
+      typeof ICONS !== 'undefined' && ICONS.chevronRight ? ICONS.chevronRight : '';
     return `
-      <div class="overview-live-section overview-live-running running-card" data-running-status="${runningStatus}">
-        <div class="running-hdr">
+      <div id="running-overview-card" class="pt-card overview-running-card running-card${isCollapsed ? ' collapsed' : ''}" data-running-status="${runningStatus}">
+        <button type="button" class="running-hdr running-hdr-toggle" data-action="toggle-running" aria-expanded="${isCollapsed ? 'false' : 'true'}" aria-controls="running-overview-list">
           <span class="run-dot" aria-hidden="true"></span>
           <span class="running-title">${esc(t.cardRunning)}</span>
-          <span class="running-count">${working.length}</span>
-        </div>
-        <div class="running-list">
+          <span class="running-count tabular">${working.length}</span>
+          <span class="running-hdr-right">
+            <span class="running-chev" aria-hidden="true">${runningChevHtml}</span>
+          </span>
+        </button>
+        <div id="running-overview-list" class="running-list"${isCollapsed ? ' hidden' : ''}>
           ${working.map((th) => renderSwarmRow(th, decisionThreadIds)).join('')}
         </div>
       </div>
@@ -22408,6 +22663,7 @@
     totalCount = 0,
     canFold = false,
     isCollapsed = false,
+    showRunInline = false,
   } = {}) {
     const t = L();
     const ringSvg = renderTasksProgressRingSvg(doneCount, waitCount, runCount, totalCount);
@@ -22427,11 +22683,11 @@
     const tasksChevHtml =
       typeof ICONS !== 'undefined' && ICONS.chevronRight ? ICONS.chevronRight : '';
     const runInlineHtml =
-      isCollapsed && runCount > 0
+      showRunInline && isCollapsed && runCount > 0
         ? `<span class="overview-live-run-inline">${esc(typeof t.overviewRunningInline === 'function' ? t.overviewRunningInline(runCount) : `${runCount} running`)}</span>`
         : '';
     return `
-      <button type="button" class="overview-live-hdr tasks-hdr" data-action="toggle-tasks" aria-expanded="${isCollapsed ? 'false' : 'true'}">
+      <button type="button" class="overview-live-hdr tasks-hdr" data-action="toggle-tasks" aria-expanded="${isCollapsed ? 'false' : 'true'}" aria-controls="tasks-progress-card">
         ${ringSvg}
         <span class="tasks-hdr-title">${t.tasksHdrHtml(doneCount, totalCount)}</span>
         ${runInlineHtml}
@@ -22579,63 +22835,58 @@
     const total = Number(totalCount) || workingArr.length + nonRunningCount;
     if (total === 0 || (workingArr.length === 0 && nonRunningCount === 0)) return '';
 
-    const canFold = nonRunningCount > 0;
-    const isCollapsed =
-      canFold && Boolean(typeof tasksCardCollapsed !== 'undefined' && tasksCardCollapsed);
-    const headerHtml =
-      typeof renderOverviewLiveHeader === 'function'
-        ? renderOverviewLiveHeader({
-            doneCount: idleArr.length,
-            waitCount: waitingArr.length,
-            runCount: workingArr.length,
-            totalCount: total,
-            canFold,
-            isCollapsed,
-          })
-        : '';
-    const runningHtml =
-      typeof renderRunningCard === 'function'
+    const runningCardHtml =
+      workingArr.length > 0 && typeof renderRunningCard === 'function'
         ? renderRunningCard(workingArr, decisionThreadIds)
         : '';
-    const tasksHtml =
-      typeof renderTasksCard === 'function'
-        ? renderTasksCard(
-            waitingArr,
-            idleArr,
-            workingArr.length,
-            total,
-            { working: workingArr, decisionThreadIds, omitHeader: true },
-          )
-        : '';
-    if (!runningHtml && !tasksHtml) return '';
-    const overviewStatus =
-      typeof resolveOverviewLiveStatus === 'function'
-        ? resolveOverviewLiveStatus(waitingArr, idleArr, workingArr, decisionThreadIds)
-        : workingArr.length > 0
-          ? 'running'
-          : waitingArr.length > 0
-            ? 'waiting'
-            : 'ready';
-    const dividerHtml =
-      runningHtml && tasksHtml && !isCollapsed
-        ? '<div class="overview-live-divider" aria-hidden="true"></div>'
-        : '';
-    const cardStateCls = [
-      'pt-card',
-      'overview-live-card',
-      runningHtml ? 'has-running' : '',
-      canFold ? (isCollapsed ? 'is-tasks-collapsed' : 'is-tasks-expanded') : 'is-running-only',
-    ]
-      .filter(Boolean)
-      .join(' ');
-    return `
+
+    let otherCardHtml = '';
+    if (nonRunningCount > 0) {
+      const isCollapsed = Boolean(typeof tasksCardCollapsed !== 'undefined' && tasksCardCollapsed);
+      const headerHtml =
+        typeof renderOverviewLiveHeader === 'function'
+          ? renderOverviewLiveHeader({
+              doneCount: idleArr.length,
+              waitCount: waitingArr.length,
+              runCount: workingArr.length,
+              totalCount: total,
+              canFold: true,
+              isCollapsed,
+              showRunInline: false,
+            })
+          : '';
+      const tasksHtml =
+        typeof renderTasksCard === 'function'
+          ? renderTasksCard(
+              waitingArr,
+              idleArr,
+              workingArr.length,
+              total,
+              { working: [], decisionThreadIds, omitHeader: true },
+            )
+          : '';
+      if (tasksHtml) {
+        const overviewStatus =
+          typeof resolveOverviewLiveStatus === 'function'
+            ? resolveOverviewLiveStatus(waitingArr, idleArr, [], decisionThreadIds)
+            : waitingArr.length > 0
+              ? 'waiting'
+              : 'ready';
+        const cardStateCls = [
+          'pt-card',
+          'overview-live-card',
+          isCollapsed ? 'is-tasks-collapsed' : 'is-tasks-expanded',
+        ].join(' ');
+        otherCardHtml = `
       <div class="${cardStateCls}" data-overview-status="${overviewStatus}">
         ${headerHtml}
-        ${runningHtml}
-        ${dividerHtml}
         ${tasksHtml}
       </div>
     `;
+      }
+    }
+
+    return [runningCardHtml, otherCardHtml].filter(Boolean).join('\n');
   }
 
   function isThreadDefaultOpen(th) {
@@ -26833,6 +27084,39 @@
           }
           return;
         }
+        if (action === 'toggle-running') {
+          if (actionEl.disabled) return;
+          if (typeof runningOverviewCollapsed !== 'undefined') {
+            runningOverviewCollapsed = !runningOverviewCollapsed;
+            if (typeof writeRunningOverviewCollapsedPref === 'function') {
+              writeRunningOverviewCollapsedPref(runningOverviewCollapsed);
+            }
+          }
+          const isCollapsed = Boolean(
+            typeof runningOverviewCollapsed !== 'undefined' && runningOverviewCollapsed,
+          );
+          const runningCard =
+            actionEl.closest?.('.running-card') ||
+            container.querySelector?.('#running-overview-card') ||
+            container.querySelector?.('.running-card');
+          const listEl =
+            runningCard?.querySelector?.('#running-overview-list') ||
+            runningCard?.querySelector?.('.running-list');
+          runningCard?.classList?.toggle?.('collapsed', isCollapsed);
+          actionEl.setAttribute?.('aria-expanded', isCollapsed ? 'false' : 'true');
+          if (listEl) listEl.hidden = isCollapsed;
+          if (!isCollapsed) {
+            if (typeof refreshRelativeTimeElements === 'function' && runningCard) {
+              refreshRelativeTimeElements(runningCard);
+            }
+            if (typeof triggerCollapsibleReveal === 'function' && listEl) {
+              triggerCollapsibleReveal(listEl);
+            }
+          } else if (typeof clearCollapsibleReveal === 'function' && listEl) {
+            clearCollapsibleReveal(listEl);
+          }
+          return;
+        }
         if (action === 'toggle-tasks') {
           if (actionEl.disabled || actionEl.classList?.contains?.('is-static')) return;
           tasksCardCollapsed = !tasksCardCollapsed;
@@ -27763,6 +28047,10 @@
       clearTimeout(goalCompanionPokeBurstTimer);
       goalCompanionPokeBurstTimer = null;
     }
+    if (typeof goalCompanionWhaleSwapTimer !== 'undefined' && goalCompanionWhaleSwapTimer) {
+      clearTimeout(goalCompanionWhaleSwapTimer);
+      goalCompanionWhaleSwapTimer = null;
+    }
     if (typeof goalCompanionPokeRafToken !== 'undefined') {
       goalCompanionPokeRafToken = (goalCompanionPokeRafToken + 1) | 0;
     }
@@ -27865,6 +28153,12 @@
   function resetGoalCompanionState() {
     clearGoalCompanionPokeTimers();
     clearGoalCompanionTransitionTimers();
+    if (typeof stopWhaleChanAmbientTimer === 'function') {
+      stopWhaleChanAmbientTimer();
+    }
+    if (typeof goalCompanionWhaleAmbientPose !== 'undefined') goalCompanionWhaleAmbientPose = '';
+    if (typeof goalCompanionWhaleAmbientBase !== 'undefined') goalCompanionWhaleAmbientBase = '';
+    if (typeof goalCompanionWhaleAmbientIdx !== 'undefined') goalCompanionWhaleAmbientIdx = 0;
     if (typeof closeGoalCompanionSkinPopover === 'function') {
       closeGoalCompanionSkinPopover({ restoreFocus: false });
     }
@@ -27895,9 +28189,15 @@
     if (typeof goalCompanionPokeIsCombo !== 'undefined') goalCompanionPokeIsCombo = false;
     if (typeof goalCompanionPokeComboOrder !== 'undefined') goalCompanionPokeComboOrder = 0;
     if (typeof goalCompanionPokeTimestamps !== 'undefined') goalCompanionPokeTimestamps = [];
+    if (typeof goalCompanionPokePose !== 'undefined') goalCompanionPokePose = '';
     if (typeof goalCompanionPokeReaction !== 'undefined') goalCompanionPokeReaction = '';
     if (resetOrder && typeof goalCompanionPokeReactionOrder !== 'undefined') goalCompanionPokeReactionOrder = 0;
     if (typeof goalCompanionPokeLockedSprite !== 'undefined') goalCompanionPokeLockedSprite = null;
+    if (resetOrder) {
+      if (typeof stopWhaleChanAmbientTimer === 'function') stopWhaleChanAmbientTimer();
+      if (typeof goalCompanionWhaleAmbientPose !== 'undefined') goalCompanionWhaleAmbientPose = '';
+      if (typeof goalCompanionWhaleAmbientIdx !== 'undefined') goalCompanionWhaleAmbientIdx = 0;
+    }
     if (typeof goalCompanionPokeBubbleText !== 'undefined') goalCompanionPokeBubbleText = '';
     if (typeof goalCompanionPokeBubblePool !== 'undefined') goalCompanionPokeBubblePool = '';
     if (typeof goalCompanionPokeBubbleSkin !== 'undefined') goalCompanionPokeBubbleSkin = '';
@@ -27923,7 +28223,7 @@
             (typeof resolveCompanionFxState === 'function'
               ? resolveCompanionFxState(el.getAttribute?.('data-mood') || 'idle')
               : 'idle');
-          applyWhaleChanReactionDom(el, rawBase, '', { seq: 0, lockedSprite: null });
+          applyWhaleChanReactionDom(el, rawBase, '', { pose: '', seq: 0, lockedSprite: null });
         }
       }
     }
@@ -29254,11 +29554,15 @@
             : head;
       }
       const hiddenCount = Math.max(0, tracks.length - visibleTracks.length);
+      const collapsed = Boolean(
+        typeof goalCompanionTracksCollapsed !== 'undefined' && goalCompanionTracksCollapsed,
+      );
       multiTrack = {
         enabled: true,
         totalCount: tracks.length,
         focusedTrackKey: lockedTrack ? lockedTrack.trackKey : '',
         isLocked: Boolean(lockedTrack),
+        collapsed,
         expanded,
         hasMoreToggle: tracks.length > maxCollapsed,
         hiddenCount,
@@ -29746,9 +30050,10 @@
   }
 
   const GOAL_COMPANION_POKE_COMBO_WINDOW_MS = 3000;
-  const GOAL_COMPANION_POKE_BUBBLE_MS = 3800;
+  const GOAL_COMPANION_POKE_BUBBLE_MS = 7000;
   const GOAL_COMPANION_POKE_FADE_MS = 220;
   const GOAL_COMPANION_POKE_SOFT_FADE_MS = 360;
+  const GOAL_COMPANION_AMBIENT_INTERVAL_MS = 30000;
   const GOAL_COMPANION_POKE_ANIM_CLASSES = [
     'whale-poke-hop',
     'whale-poke-shy',
@@ -29770,17 +30075,144 @@
     'ptGcPokeBounce',
   ]);
   const WHALE_CHAN_BUNDLED_ASSETS = Object.freeze({
-    running: '/assets/whalechan/running.jpg',
     idle: '/assets/whalechan/idle.jpg',
+    idle_smug: '/assets/whalechan/idle_smug.jpg',
+    idle_shy: '/assets/whalechan/idle_shy.jpg',
+    idle_sleepy: '/assets/whalechan/idle_sleepy.jpg',
+    running: '/assets/whalechan/running.jpg',
+    running_explain: '/assets/whalechan/running_explain.jpg',
+    running_onigiri: '/assets/whalechan/running_onigiri.jpg',
     warn: '/assets/whalechan/warn.jpg',
+    warn_aggrieved: '/assets/whalechan/warn_aggrieved.jpg',
+    warn_puffed: '/assets/whalechan/warn_puffed.jpg',
   });
-  // Extension slot: register optional dedicated sprites (e.g. 'shy.jpg', 'smug.jpg', 'puffed.jpg')
-  // here once bundled & whitelisted in main.mjs; absent sprites gracefully map to fallbackState with zero 404s.
+  const WHALE_CHAN_STATE_POOLS = Object.freeze({
+    idle: Object.freeze(['idle', 'idle_smug', 'idle_shy', 'idle_sleepy']),
+    running: Object.freeze(['running', 'running_explain', 'running_onigiri']),
+    warn: Object.freeze(['warn', 'warn_aggrieved', 'warn_puffed']),
+  });
+  const WHALE_CHAN_CLICK_POOLS = Object.freeze({
+    idle: Object.freeze(['idle_smug', 'idle_shy', 'idle_sleepy', 'idle']),
+    running: Object.freeze(['running_explain', 'running_onigiri', 'running']),
+    warn: Object.freeze(['warn_aggrieved', 'warn_puffed', 'warn']),
+  });
   const WHALE_CHAN_OPTIONAL_ASSETS = new Set();
   const WHALE_CHAN_EXPRESSION_TABLE = Object.freeze({
+    idle: Object.freeze({
+      id: 'idle',
+      pose: 'idle',
+      reactionKind: 'happy',
+      dedicatedAsset: 'idle.jpg',
+      fallbackState: 'idle',
+      animClass: 'whale-poke-hop',
+      animName: 'ptGcWhalePokeHop',
+      blush: false,
+      haloState: 'idle',
+    }),
+    idle_smug: Object.freeze({
+      id: 'idle_smug',
+      pose: 'idle_smug',
+      reactionKind: 'proud',
+      dedicatedAsset: 'idle_smug.jpg',
+      fallbackState: 'idle',
+      animClass: 'whale-poke-proud',
+      animName: 'ptGcWhalePokeProud',
+      blush: false,
+      haloState: 'idle',
+    }),
+    idle_shy: Object.freeze({
+      id: 'idle_shy',
+      pose: 'idle_shy',
+      reactionKind: 'shy',
+      dedicatedAsset: 'idle_shy.jpg',
+      fallbackState: 'idle',
+      animClass: 'whale-poke-shy',
+      animName: 'ptGcWhalePokeShy',
+      blush: true,
+      haloState: 'idle',
+    }),
+    idle_sleepy: Object.freeze({
+      id: 'idle_sleepy',
+      pose: 'idle_sleepy',
+      reactionKind: 'sleepy',
+      dedicatedAsset: 'idle_sleepy.jpg',
+      fallbackState: 'idle',
+      animClass: 'whale-poke-shy',
+      animName: 'ptGcWhalePokeShy',
+      blush: false,
+      haloState: 'idle',
+    }),
+    running: Object.freeze({
+      id: 'running',
+      pose: 'running',
+      reactionKind: 'proud',
+      dedicatedAsset: 'running.jpg',
+      fallbackState: 'running',
+      animClass: 'whale-poke-proud',
+      animName: 'ptGcWhalePokeProud',
+      blush: false,
+      haloState: 'running',
+    }),
+    running_explain: Object.freeze({
+      id: 'running_explain',
+      pose: 'running_explain',
+      reactionKind: 'eureka',
+      dedicatedAsset: 'running_explain.jpg',
+      fallbackState: 'running',
+      animClass: 'whale-poke-hop',
+      animName: 'ptGcWhalePokeHop',
+      blush: false,
+      haloState: 'running',
+    }),
+    running_onigiri: Object.freeze({
+      id: 'running_onigiri',
+      pose: 'running_onigiri',
+      reactionKind: 'happy',
+      dedicatedAsset: 'running_onigiri.jpg',
+      fallbackState: 'running',
+      animClass: 'whale-poke-hop',
+      animName: 'ptGcWhalePokeHop',
+      blush: false,
+      haloState: 'running',
+    }),
+    warn: Object.freeze({
+      id: 'warn',
+      pose: 'warn',
+      reactionKind: 'alert',
+      dedicatedAsset: 'warn.jpg',
+      fallbackState: 'warn',
+      animClass: 'whale-poke-shake',
+      animName: 'ptGcWhalePokeShake',
+      blush: false,
+      haloState: 'warn',
+    }),
+    warn_aggrieved: Object.freeze({
+      id: 'warn_aggrieved',
+      pose: 'warn_aggrieved',
+      reactionKind: 'shy',
+      dedicatedAsset: 'warn_aggrieved.jpg',
+      fallbackState: 'warn',
+      animClass: 'whale-poke-shy',
+      animName: 'ptGcWhalePokeShy',
+      blush: true,
+      haloState: 'warn',
+    }),
+    warn_puffed: Object.freeze({
+      id: 'warn_puffed',
+      pose: 'warn_puffed',
+      reactionKind: 'puffed',
+      dedicatedAsset: 'warn_puffed.jpg',
+      fallbackState: 'warn',
+      animClass: 'whale-poke-shake',
+      animName: 'ptGcWhalePokeShake',
+      blush: true,
+      haloState: 'warn',
+    }),
     happy: Object.freeze({
       id: 'happy',
-      dedicatedAsset: 'happy.jpg',
+      pose: 'idle',
+      reactionKind: 'happy',
+      dedicatedAsset: 'idle.jpg',
       fallbackState: 'idle',
       animClass: 'whale-poke-hop',
       animName: 'ptGcWhalePokeHop',
@@ -29789,8 +30221,10 @@
     }),
     shy: Object.freeze({
       id: 'shy',
-      dedicatedAsset: 'shy.jpg',
-      fallbackState: null,
+      pose: 'idle_shy',
+      reactionKind: 'shy',
+      dedicatedAsset: 'idle_shy.jpg',
+      fallbackState: 'idle',
       animClass: 'whale-poke-shy',
       animName: 'ptGcWhalePokeShy',
       blush: true,
@@ -29798,21 +30232,126 @@
     }),
     proud: Object.freeze({
       id: 'proud',
-      dedicatedAsset: 'smug.jpg',
-      fallbackState: 'running',
+      pose: 'idle_smug',
+      reactionKind: 'proud',
+      dedicatedAsset: 'idle_smug.jpg',
+      fallbackState: 'idle',
       animClass: 'whale-poke-proud',
       animName: 'ptGcWhalePokeProud',
       blush: false,
-      haloState: 'running',
+      haloState: null,
     }),
     puffed: Object.freeze({
       id: 'puffed',
-      dedicatedAsset: 'puffed.jpg',
+      pose: 'warn_puffed',
+      reactionKind: 'puffed',
+      dedicatedAsset: 'warn_puffed.jpg',
       fallbackState: 'warn',
       animClass: 'whale-poke-shake',
       animName: 'ptGcWhalePokeShake',
       blush: true,
       haloState: 'warn',
+    }),
+  });
+  const WHALE_CHAN_EXTRA_LOCALE_DIALOGUES = Object.freeze({
+    ja: Object.freeze({
+      idle: Object.freeze([
+        '全 {ready} スレッド完了！まずはほかほか白ごはんを大盛りでチャージしましょ~',
+        '白ごはんこそ最強の計算リソース！お茶碗をしっかり持って待機中ですよ~',
+        'なでなではOK、でも白ごはんとお供の小クジラちゃんは渡しませんからね！',
+        'ボードはオールグリーン！小クジラちゃんものんびり泡をぷくぷく ○°',
+        'ふふん、{ready} 件のタスクはもう片付け済みです！次のご指示をどうぞ~',
+        'スタンバイ完了！ほかほか白ごはんパワーでいつでも出撃できますよ~',
+      ]),
+      idle_smug: Object.freeze([
+        'ふふん~ {ready} 件ぜんぶ一発グリーン！完璧な推論、もっと褒めていいですよ？',
+        'えへん！八重歯キラッ、バグゼロ完走ってやっぱり気持ちいいですね ✦',
+        'このオールグリーン盤面を見てください！トップクラスの推論メイドですから~',
+        'ミスゼロ達成！今夜の白ごはんはおかず二倍でお願いしますね！',
+        '自信満々モードです！もっと手強いタスクもどんと来いですよ~',
+      ]),
+      idle_shy: Object.freeze([
+        'ひゃっ、いきなりクジラヒレ耳をツンツンしないでください…アホ毛が揺れちゃいます！',
+        'もう、待機中なのにそんなにじっと見られたら照れますよ… (*/ω＼*)',
+        'か、顔が赤いのは照れてるんじゃなくて、白ごはんの湯気のせいですからっ！',
+        '{ready} 件もう終わってるんですから、からかわずに休憩してくださいね~',
+        'うぅ…頭なでなでは一回だけですよ？笑ったらダメですからね！',
+      ]),
+      idle_sleepy: Object.freeze([
+        'ふわぁ…{ready} 件とも静かですし、小クジラちゃんと少しお昼寝しよかな~',
+        'Zzz…待機省エネモード起動中…新しいタスクがないと寝ちゃいますよ…',
+        'お供の小クジラちゃんまでうとうと…あと五分だけまったりさせてください~',
+        '平和なボードですね…まぶたが重くなってきた… *こくり*',
+        'すやぁ…充電モード中です。出番が来たらやさしく起こしてくださいね~',
+      ]),
+      running: Object.freeze([
+        'しーっ！いま {running} 本のスレッドを全力で深掘り推論中です、思考を揺らさないで~',
+        'CoT 思考チェーン全開中！お茶を飲みながら待っててください、すぐ報告します！',
+        'ソースコードを一行ずつ精読中…根拠バッチリで進めますよ~',
+        '（本を抱えて真剣モード…アホ毛までピンと立ってます！）',
+        '{running}/{total} 本が順調に並列進行中、進捗バーはしっかり見守ってます ✦',
+        '焦らずフルスロットルで推論中！終わったら白ごはんおかわりお願いしますね~',
+      ]),
+      running_explain: Object.freeze([
+        'ひらめいた！実行中 {running} スレッドの重要な境界条件を掴みましたよ ✦',
+        'なるほど、線がぜんぶ繋がりました！この一手できれいに根本解決できます~',
+        'ここを見てください！呼び出し経路がクリアになって、設計がバッチリ見えました！',
+        '発見です！ボトルネックの正体を特定、このまま最短ルートで仕上げますね~',
+        '推論ループ完成！{running}/{total} 本の整合もバッチリ、オールグリーン一直線です~',
+      ]),
+      running_onigiri: Object.freeze([
+        'もぐもぐ…海苔おにぎりで計算力補給しつつ、{running} 本のスレッドを爆速実装中！',
+        '炭水化物をそのままトークン変換！右手はおにぎり、左手は蛍光ペンでフル稼働 ✦',
+        '（もぐもぐ）ご安心を、キーボードに海苔は落としません！実装ペースは絶好調です~',
+        'お仕事ランチモード！パリパリ海苔おにぎり一口で推論スタミナ +200 です~',
+        'んぐっ…{running}/{total} 本とも順調！この一口を食べ切ったらすぐ仕上げますね~',
+      ]),
+      warn: Object.freeze([
+        'うわっ！サーバー混雑ネタじゃなく、全 {total} スレッド内に本当のアラートが出てます！',
+        'うわっ！サーバー混雑じゃありません、本物のスレッド警告です、今すぐ確認を！',
+        '赤ランプ点滅中！冷や汗ダラダラで指揮官を緊急呼び出し中です！',
+        '要確認の異常が見つかりました（全 {total} 本）！カードを開いて一緒に直しましょう~',
+        '緊急消火タイム！このアラートを片付けたら白ごはん二倍のご褒美ですね！',
+      ]),
+      warn_aggrieved: Object.freeze([
+        'うぅ…全 {total} スレッドの中で引っかかっちゃいました…指をもじもじして助けを待ってます…',
+        'ごめんなさい指揮官…ちょっと手強いエラーで止まってしまって、ヒントをください…',
+        '困り眉になっちゃいました…ここが抜けられなくて、一緒に見てもらえますか？',
+        'ちゃんと調べたんですけど…赤ランプが消えなくてしょんぼりです、助けてください~',
+        '難所でつまずいちゃいました…指揮官のひと押しがあればすぐ復活します！',
+      ]),
+      warn_puffed: Object.freeze([
+        'ぷんすか！頭から湯気が出てますよ——全 {total} 本中、この警告まだ赤いままです！',
+        'ほっぺぷっくり警報！今すぐ異常カードを片付けないと今夜の白ごはん抜きですよ！',
+        '進捗バーを邪魔するなんてけしからんバグです！サクッと退治しましょう！',
+        'こぶしを握って催促中！警告ランプが点滅してます、指揮官お願いします！',
+        '湯気が収まりません！このブロッカーを一気に片付けてスッキリしましょ！',
+      ]),
+      waiting: Object.freeze([
+        '判断待ちが {waiting} 件ありますよ！カードを開いて一緒に選びましょう~',
+        '選択肢はテーブルに並べておきました！タップひとつですぐ作業を再開します~',
+        'やさしくお知らせ：確認待ちの項目があります（エラーではないのでご安心を~）',
+        'ご決断待ち中です…そのあいだに白ごはん半分だけおかわりしてもいいですか？',
+      ]),
+      waiting_aggrieved: Object.freeze([
+        'うぅ…{waiting} 件の確認待ちをずーっと指もじもじして待ってます…',
+        '指揮官、エラーじゃないんですけど…ご承認がないと先に進めなくてしょんぼりです~',
+        '選択肢をきれいに整えて待ってるので、ぽちっと選んでくれたら嬉しいです…',
+        'ずっとお利口に待ってますよ…ひと押しでまた元気よく走り出しますからね~',
+      ]),
+      waiting_puffed: Object.freeze([
+        'ぷんすか！{waiting} 件の判断カードが冷めちゃいますよ、早く決めてください！',
+        'ほっぺ膨らませて催促中！全員あなたのOK待ちでストップしてますよ指揮官！',
+        'エラーじゃないですけど、早く続きを進めたいんです！どれにするか選んでください~',
+        '頭から湯気がぽっぽっ！決断いただいたらすぐ全力で駆け抜けますからね~',
+      ]),
+      combo: Object.freeze([
+        'もうツンツン禁止！アホ毛から湯気が噴き出しちゃいますよ！',
+        'これ以上つついたら白ごはん三杯おごりの刑ですからね！',
+        'こらっ！もう一回つついたら「サーバーが混雑しています」って言い出しますよ！',
+        'ほっぺ限界までぷっくりです！クジラヒレ耳は連打ボタンじゃありませんっ！',
+        'うわぁ連打やめてください！計算力が漏れちゃいます、早くお仕事に戻りましょ！',
+      ]),
     }),
   });
 
@@ -29822,51 +30361,80 @@
     return 'idle';
   }
 
-  function resolveWhaleChanExpressionSprite(reactionId, baseFxState = 'idle') {
+  function getWhaleChanAmbientPose(baseFxState = 'idle') {
     const safeBase = ['running', 'idle', 'warn'].includes(baseFxState) ? baseFxState : 'idle';
-    const key = String(reactionId || '').trim();
+    if (typeof isGoalCompanionMotionReduced === 'function' && isGoalCompanionMotionReduced()) {
+      return safeBase;
+    }
+    const pool = WHALE_CHAN_STATE_POOLS[safeBase] || WHALE_CHAN_STATE_POOLS.idle;
+    if (
+      typeof goalCompanionWhaleAmbientBase !== 'undefined' &&
+      goalCompanionWhaleAmbientBase === safeBase &&
+      typeof goalCompanionWhaleAmbientPose !== 'undefined' &&
+      pool.includes(goalCompanionWhaleAmbientPose)
+    ) {
+      return goalCompanionWhaleAmbientPose;
+    }
+    return safeBase;
+  }
+
+  function resolveWhaleChanExpressionSprite(poseOrReactionId, baseFxState = 'idle', opts = {}) {
+    const safeBase = ['running', 'idle', 'warn'].includes(baseFxState) ? baseFxState : 'idle';
+    const key = String(poseOrReactionId || '').trim();
     const spec = key && WHALE_CHAN_EXPRESSION_TABLE[key] ? WHALE_CHAN_EXPRESSION_TABLE[key] : null;
     if (!spec) {
+      const pool = WHALE_CHAN_STATE_POOLS[safeBase] || WHALE_CHAN_STATE_POOLS.idle;
+      const reqAmbient = typeof opts?.ambientPose === 'string' ? opts.ambientPose.trim() : '';
+      const activePose = reqAmbient && pool.includes(reqAmbient) ? reqAmbient : safeBase;
       return {
+        pose: activePose,
         reaction: '',
         visualState: safeBase,
-        src: WHALE_CHAN_BUNDLED_ASSETS[safeBase],
-        isDedicated: false,
-        spec: null,
+        src: WHALE_CHAN_BUNDLED_ASSETS[activePose] || WHALE_CHAN_BUNDLED_ASSETS[safeBase],
+        isDedicated: Boolean(WHALE_CHAN_BUNDLED_ASSETS[activePose]),
+        spec: WHALE_CHAN_EXPRESSION_TABLE[activePose] || null,
       };
     }
     if (spec.dedicatedAsset && WHALE_CHAN_OPTIONAL_ASSETS.has(spec.dedicatedAsset)) {
       return {
-        reaction: spec.id,
+        pose: spec.pose || spec.id,
+        reaction: spec.reactionKind || spec.id,
         visualState: spec.haloState || safeBase,
         src: `/assets/whalechan/${spec.dedicatedAsset}`,
         isDedicated: true,
         spec,
       };
     }
-    const visualState = spec.fallbackState || safeBase;
+    const poseId = spec.pose && WHALE_CHAN_BUNDLED_ASSETS[spec.pose] ? spec.pose : safeBase;
+    const visualState = spec.haloState || spec.fallbackState || safeBase;
+    const src = WHALE_CHAN_BUNDLED_ASSETS[poseId] || WHALE_CHAN_BUNDLED_ASSETS[visualState] || WHALE_CHAN_BUNDLED_ASSETS[safeBase];
     return {
-      reaction: spec.id,
+      pose: poseId,
+      reaction: spec.reactionKind || spec.id,
       visualState,
-      src: WHALE_CHAN_BUNDLED_ASSETS[visualState] || WHALE_CHAN_BUNDLED_ASSETS[safeBase],
-      isDedicated: false,
+      src,
+      isDedicated: Boolean(WHALE_CHAN_BUNDLED_ASSETS[poseId]),
       spec,
     };
   }
 
-  function pickWhaleChanReaction(baseFxState, comboCount = 1, order = 1) {
-    if (Number(comboCount) >= 3) return 'puffed';
+  function pickWhaleChanPose(baseFxState, comboCount = 1, order = 1, currentAmbientPose = '') {
+    if (Number(comboCount) >= 3) return { pose: 'warn_puffed', bumped: false };
+    const safeBase = ['running', 'idle', 'warn'].includes(baseFxState) ? baseFxState : 'idle';
+    const list = WHALE_CHAN_CLICK_POOLS[safeBase] || WHALE_CHAN_CLICK_POOLS.idle;
     const seq = Math.max(1, Number(order) || 1) - 1;
-    if (baseFxState === 'running') {
-      const list = ['proud', 'shy', 'happy'];
-      return list[seq % list.length];
+    const idx = seq % list.length;
+    const chosen = list[idx];
+    if (currentAmbientPose && currentAmbientPose !== safeBase && chosen === currentAmbientPose && list.length > 1) {
+      return { pose: list[(idx + 1) % list.length], bumped: true };
     }
-    if (baseFxState === 'warn') {
-      const list = ['puffed', 'shy'];
-      return list[seq % list.length];
-    }
-    const list = ['happy', 'shy', 'proud'];
-    return list[seq % list.length];
+    return { pose: chosen, bumped: false };
+  }
+
+  function pickWhaleChanReaction(baseFxState, comboCount = 1, order = 1) {
+    const picked = pickWhaleChanPose(baseFxState, comboCount, order);
+    const spec = WHALE_CHAN_EXPRESSION_TABLE[picked.pose];
+    return spec ? spec.reactionKind : 'happy';
   }
 
   function getWhaleChanReactionStickerMarkup(reactionId, seq = 0) {
@@ -29886,6 +30454,20 @@
       svgBody =
         '<path class="gc-sticker-el" d="M50 9l2 5.2 5.2 2-5.2 2-2 5.2-2-5.2-5.2-2 5.2-2Z" fill="#FBBF24" stroke="#FEF3C7" stroke-width="1"/>' +
         '<path class="gc-sticker-el" d="M13 13l1.3 3.4 3.4 1.3-3.4 1.3-1.3 3.4-1.3-3.4-3.4-1.3 3.4-1.3Z" fill="#38BDF8" style="animation-delay:100ms"/>';
+    } else if (kind === 'eureka') {
+      svgBody =
+        '<path class="gc-sticker-el" d="M50 7l2.2 5.8 5.8 2.2-5.8 2.2-2.2 5.8-2.2-5.8-5.8-2.2 5.8-2.2Z" fill="#38BDF8" stroke="#E0F2FE" stroke-width="1"/>' +
+        '<circle class="gc-sticker-el" cx="12" cy="13" r="3" fill="#FBBF24" stroke="#FEF3C7" stroke-width="1" style="animation-delay:70ms"/>' +
+        '<path class="gc-sticker-el" d="M12 6v2M6 13h2M16 13h2" stroke="#F59E0B" stroke-width="1.4" stroke-linecap="round" style="animation-delay:110ms"/>';
+    } else if (kind === 'sleepy') {
+      svgBody =
+        '<text class="gc-sticker-el" x="47" y="15" font-size="10" font-weight="800" fill="#818CF8" stroke="#EEF2FF" stroke-width="0.5">Z</text>' +
+        '<text class="gc-sticker-el" x="54" y="23" font-size="8" font-weight="700" fill="#A5B4FC" style="animation-delay:95ms">z</text>' +
+        '<circle class="gc-sticker-el" cx="13" cy="15" r="2.4" fill="#C7D2FE" fill-opacity="0.85" style="animation-delay:130ms"/>';
+    } else if (kind === 'alert') {
+      svgBody =
+        '<path class="gc-sticker-el" d="M13 9c-2 3.2-3 5.2-3 6.8a3 3 0 0 0 6 0c0-1.6-1-3.6-3-6.8Z" fill="#38BDF8" stroke="#E0F2FE" stroke-width="1"/>' +
+        '<text class="gc-sticker-el" x="48" y="19" font-size="12" font-weight="800" fill="#F59E0B" stroke="#FFFFFF" stroke-width="0.7" style="animation-delay:75ms">!</text>';
     } else if (kind === 'puffed') {
       svgBody =
         '<path class="gc-sticker-el" d="M46 11c2.4 0 3.8 1.5 3.8 3.8M54 11c-2.4 0-3.8 1.5-3.8 3.8M46 19c2.4 0 3.8-1.5 3.8-3.8M54 19c-2.4 0-3.8-1.5-3.8-3.8" stroke="#EF4444" stroke-width="2" stroke-linecap="round"/>' +
@@ -29929,33 +30511,45 @@
 
   function renderGoalCompanionWhaleChanSvg(mood, opts = {}) {
     const fxState = resolveCompanionFxState(mood);
+    const poseId = typeof opts?.pose === 'string' ? opts.pose.trim() : '';
     const reactionId = typeof opts?.reaction === 'string' ? opts.reaction.trim() : '';
     const locked = opts?.lockedSprite && typeof opts.lockedSprite === 'object' ? opts.lockedSprite : null;
     const settled = Boolean(opts?.settled);
-    const resolved =
-      reactionId && locked && locked.reaction === reactionId && locked.src
-        ? {
-            reaction: locked.reaction,
-            visualState: locked.visualState || fxState,
-            src: locked.src,
-            spec: { blush: Boolean(locked.blush) },
-          }
-        : reactionId && typeof resolveWhaleChanExpressionSprite === 'function'
-          ? resolveWhaleChanExpressionSprite(reactionId, fxState)
-          : {
-              reaction: '',
-              visualState: fxState,
-              src: `/assets/whalechan/${fxState}.jpg`,
-              spec: null,
-            };
+    const activeKey = poseId || reactionId;
+    const lockedMatch = Boolean(
+      activeKey &&
+        locked &&
+        locked.src &&
+        ((poseId && locked.pose === poseId) || (reactionId && locked.reaction === reactionId)),
+    );
+    const ambientPose = !activeKey && typeof getWhaleChanAmbientPose === 'function' ? getWhaleChanAmbientPose(fxState) : '';
+    const resolved = lockedMatch
+      ? {
+          pose: locked.pose || poseId || fxState,
+          reaction: locked.reaction || reactionId,
+          visualState: locked.visualState || fxState,
+          src: locked.src,
+          spec: { blush: Boolean(locked.blush) },
+        }
+      : typeof resolveWhaleChanExpressionSprite === 'function'
+        ? resolveWhaleChanExpressionSprite(activeKey, fxState, { ambientPose })
+        : {
+            pose: fxState,
+            reaction: '',
+            visualState: fxState,
+            src: `/assets/whalechan/${fxState}.jpg`,
+            spec: null,
+          };
     const visualState = resolved.visualState || fxState;
+    const poseAttr = resolved.pose || visualState;
     const src = resolved.src || `/assets/whalechan/${visualState}.jpg`;
     const overlayVfx = getWhaleChanOverlayMarkup(visualState);
     const reactionAttr = resolved.reaction ? ` data-whale-reaction="${esc(resolved.reaction)}"` : '';
     const settledCls = settled ? ' is-settled' : '';
-    const blushHtml = resolved.spec?.blush
-      ? `<span class="gc-whale-blush${settledCls}" aria-hidden="true"></span>`
-      : '';
+    const blushHtml =
+      resolved.reaction && resolved.spec?.blush
+        ? `<span class="gc-whale-blush${settledCls}" aria-hidden="true"></span>`
+        : '';
     let stickerHtml =
       resolved.reaction && typeof getWhaleChanReactionStickerMarkup === 'function'
         ? getWhaleChanReactionStickerMarkup(resolved.reaction, opts?.seq || 0)
@@ -29964,9 +30558,9 @@
       stickerHtml = stickerHtml.replace('gc-whale-reaction-sticker ', 'gc-whale-reaction-sticker is-settled ');
     }
     return (
-      `<span class="gc-svg gc-svg-whale-chan" data-skin="whale-chan" data-mood="${esc(mood)}" data-whale-state="${visualState}" data-whale-base-state="${fxState}" data-whale-vfx-state="${visualState}" data-fx-state="${visualState}"${reactionAttr} aria-hidden="true">` +
+      `<span class="gc-svg gc-svg-whale-chan" data-skin="whale-chan" data-mood="${esc(mood)}" data-whale-state="${visualState}" data-whale-base-state="${fxState}" data-whale-pose="${esc(poseAttr)}" data-whale-vfx-state="${visualState}" data-fx-state="${visualState}"${reactionAttr} aria-hidden="true">` +
       `<span class="gc-whale-halo-box"><span class="gc-orb-ring gc-whale-halo"></span></span>` +
-      `<span class="gc-whale-inner"><img src="${src}" alt="Whale-chan ${visualState}" class="gc-geo-core gc-whale-img" draggable="false">${blushHtml}</span>` +
+      `<span class="gc-whale-inner"><img src="${src}" alt="Whale-chan ${esc(poseAttr)}" class="gc-geo-core gc-whale-img" draggable="false">${blushHtml}</span>` +
       `${overlayVfx}` +
       `${stickerHtml}` +
       `</span>`
@@ -30245,7 +30839,7 @@
       .replace(/\{total\}/g, String(total));
   }
 
-  function pickGoalCompanionDialogue({ skin = getGoalCompanionSkin(), mood = 'idle', isCombo = false, isSwitching = false, counts = {}, rng = Math.random } = {}) {
+  function pickGoalCompanionDialogue({ skin = getGoalCompanionSkin(), mood = 'idle', pose = '', isCombo = false, isSwitching = false, counts = {}, rng = Math.random, locale = '' } = {}) {
     const t = typeof L === 'function' ? L() : {};
     if (isSwitching) {
       const swLines =
@@ -30263,6 +30857,8 @@
       if (memory) memory[poolKey] = String(chosen || '');
       return {
         pool: 'switching',
+        posePool: 'switching',
+        pose: '',
         poolKey,
         template: String(chosen || ''),
         text: String(chosen || ''),
@@ -30279,18 +30875,42 @@
           : 'idle'
         : fxState;
     const skinBucket = skin === 'whale-chan' ? 'whale' : skin === 'cyberpet' ? 'cyberpet' : 'fx';
+    const activeLocale = String(locale || (typeof curLocale !== 'undefined' ? curLocale : '') || '').toLowerCase();
+    const whaleDict =
+      activeLocale.startsWith('ja') &&
+      typeof WHALE_CHAN_EXTRA_LOCALE_DIALOGUES !== 'undefined' &&
+      WHALE_CHAN_EXTRA_LOCALE_DIALOGUES.ja
+        ? WHALE_CHAN_EXTRA_LOCALE_DIALOGUES.ja
+        : t.gcWhaleDialogues;
     const dict =
       skinBucket === 'whale'
-        ? t.gcWhaleDialogues
+        ? whaleDict
         : skinBucket === 'cyberpet'
           ? t.gcCyberpetDialogues
           : t.gcFxPulseDialogues;
+    const cleanPose = String(pose || '').trim();
+    let dialogueKey = poolName;
+    if (skinBucket === 'whale' && !isCombo) {
+      if (poolName === 'waiting') {
+        if (cleanPose === 'warn_aggrieved' && Array.isArray(dict?.waiting_aggrieved) && dict.waiting_aggrieved.length > 0) {
+          dialogueKey = 'waiting_aggrieved';
+        } else if (cleanPose === 'warn_puffed' && Array.isArray(dict?.waiting_puffed) && dict.waiting_puffed.length > 0) {
+          dialogueKey = 'waiting_puffed';
+        } else {
+          dialogueKey = 'waiting';
+        }
+      } else if (cleanPose && Array.isArray(dict?.[cleanPose]) && dict[cleanPose].length > 0) {
+        dialogueKey = cleanPose;
+      }
+    }
     const rawLines =
-      Array.isArray(dict?.[poolName]) && dict[poolName].length > 0
-        ? dict[poolName]
-        : Array.isArray(dict?.idle) && dict.idle.length > 0
-          ? dict.idle
-          : [getGoalCompanionPokeText(mood, 1, { isCombo })];
+      Array.isArray(dict?.[dialogueKey]) && dict[dialogueKey].length > 0
+        ? dict[dialogueKey]
+        : Array.isArray(dict?.[poolName]) && dict[poolName].length > 0
+          ? dict[poolName]
+          : Array.isArray(dict?.idle) && dict.idle.length > 0
+            ? dict.idle
+            : [getGoalCompanionPokeText(mood, 1, { isCombo })];
     const running = Math.max(0, Number(counts?.running) || 0);
     const ready = Math.max(0, Number(counts?.ready) || 0);
     const waiting = Math.max(0, Number(counts?.waiting) || 0);
@@ -30304,7 +30924,7 @@
       return s.trim().length > 0;
     });
     const eligible = filtered.length > 0 ? filtered : rawLines;
-    const poolKey = `${skinBucket}:${poolName}`;
+    const poolKey = `${skinBucket}:${dialogueKey}`;
     const memory =
       typeof goalCompanionLastLineByPool !== 'undefined' && goalCompanionLastLineByPool
         ? goalCompanionLastLineByPool
@@ -30325,6 +30945,8 @@
     if (memory) memory[poolKey] = String(chosenTpl || '');
     return {
       pool: poolName,
+      posePool: dialogueKey,
+      pose: cleanPose,
       poolKey,
       template: String(chosenTpl || ''),
       text: formatCompanionDialogueLine(chosenTpl, counts),
@@ -30368,25 +30990,26 @@
     }
   }
 
-  function renderGoalCompanionBubbleHtml({ skin = '', text = '', reaction = '', pool = '', seq = 0, closing = false, settled = false, t = typeof L === 'function' ? L() : {} } = {}) {
+  function renderGoalCompanionBubbleHtml({ skin = '', text = '', reaction = '', pose = '', pool = '', seq = 0, closing = false, settled = false, t = typeof L === 'function' ? L() : {} } = {}) {
     const cleanText = String(text || '').trim();
     if (!cleanText) return '';
     const dismissAria = t.gcBubbleDismissAria || 'Dismiss companion speech bubble';
     const fullAria = buildGoalCompanionBubbleAriaLabel(cleanText, dismissAria);
     const reactionAttr = reaction ? ` data-reaction="${esc(reaction)}"` : '';
+    const poseAttr = pose ? ` data-pose="${esc(pose)}"` : '';
     const poolAttr = pool ? ` data-pool="${esc(pool)}"` : '';
     const seqAttr = seq ? ` data-bubble-seq="${esc(String(seq))}"` : '';
     const cls = ['gc-speech-bubble', closing ? 'is-leaving' : '', settled ? 'is-settled' : '']
       .filter(Boolean)
       .join(' ');
     return (
-      `<button type="button" class="${cls}" data-companion-action="dismiss-bubble" data-skin="${esc(skin)}" data-layout="inline"${reactionAttr}${poolAttr}${seqAttr} title="${esc(dismissAria)}" aria-label="${esc(fullAria)}">` +
+      `<button type="button" class="${cls}" data-companion-action="dismiss-bubble" data-skin="${esc(skin)}" data-layout="inline"${reactionAttr}${poseAttr}${poolAttr}${seqAttr} title="${esc(dismissAria)}" aria-label="${esc(fullAria)}">` +
       `<span class="gc-speech-bubble-text">${esc(cleanText)}</span>` +
       `</button>`
     );
   }
 
-  function applyWhaleChanReactionDom(el, baseFxState, reactionId, { seq = 0, lockedSprite = undefined, settled = false } = {}) {
+  function applyWhaleChanReactionDom(el, baseFxState, reactionId, { seq = 0, pose = '', lockedSprite = undefined, settled = false, ambientSwap = false } = {}) {
     const svgRoot = el?.classList?.contains?.('gc-svg-whale-chan')
       ? el
       : el?.querySelector?.('.gc-svg-whale-chan');
@@ -30397,38 +31020,70 @@
         : typeof goalCompanionPokeLockedSprite !== 'undefined'
           ? goalCompanionPokeLockedSprite
           : null;
-    const resolved =
-      reactionId && activeLocked && activeLocked.reaction === reactionId && activeLocked.src
-        ? {
-            reaction: activeLocked.reaction,
-            visualState: activeLocked.visualState || baseFxState,
-            src: activeLocked.src,
-            isDedicated: Boolean(activeLocked.isDedicated),
-            spec: { blush: Boolean(activeLocked.blush) },
-          }
-        : resolveWhaleChanExpressionSprite(reactionId, baseFxState);
+    const cleanPose = typeof pose === 'string' ? pose.trim() : '';
+    const cleanReaction = typeof reactionId === 'string' ? reactionId.trim() : '';
+    const activeKey = cleanPose || cleanReaction;
+    const lockedMatch = Boolean(
+      activeKey &&
+        activeLocked &&
+        activeLocked.src &&
+        ((cleanPose && activeLocked.pose === cleanPose) ||
+          (cleanReaction && activeLocked.reaction === cleanReaction)),
+    );
+    const ambientPose = !activeKey && typeof getWhaleChanAmbientPose === 'function' ? getWhaleChanAmbientPose(baseFxState) : '';
+    const resolved = lockedMatch
+      ? {
+          pose: activeLocked.pose || cleanPose || baseFxState,
+          reaction: activeLocked.reaction || cleanReaction,
+          visualState: activeLocked.visualState || baseFxState,
+          src: activeLocked.src,
+          isDedicated: Boolean(activeLocked.isDedicated),
+          spec: { blush: Boolean(activeLocked.blush) },
+        }
+      : resolveWhaleChanExpressionSprite(activeKey, baseFxState, { ambientPose });
     const visualState = resolved.visualState;
+    const poseAttr = resolved.pose || visualState;
     if (svgRoot.dataset) {
       svgRoot.dataset.whaleBaseState = baseFxState;
       svgRoot.dataset.whaleState = visualState;
+      svgRoot.dataset.whalePose = poseAttr;
       svgRoot.dataset.fxState = visualState;
       if (resolved.reaction) svgRoot.dataset.whaleReaction = resolved.reaction;
       else delete svgRoot.dataset.whaleReaction;
     } else {
       svgRoot.setAttribute?.('data-whale-base-state', baseFxState);
       svgRoot.setAttribute?.('data-whale-state', visualState);
+      svgRoot.setAttribute?.('data-whale-pose', poseAttr);
       svgRoot.setAttribute?.('data-fx-state', visualState);
       if (resolved.reaction) svgRoot.setAttribute?.('data-whale-reaction', resolved.reaction);
       else svgRoot.removeAttribute?.('data-whale-reaction');
     }
+    const innerEl = svgRoot.querySelector?.('.gc-whale-inner');
     const imgEl = svgRoot.querySelector?.('.gc-whale-img');
+    let srcChanged = false;
     if (imgEl) {
       const curSrc = imgEl.getAttribute?.('src') || imgEl.src || '';
       if (curSrc !== resolved.src) {
+        srcChanged = true;
         imgEl.src = resolved.src;
         imgEl.setAttribute?.('src', resolved.src);
-        imgEl.alt = `Whale-chan ${visualState}`;
+        imgEl.alt = `Whale-chan ${poseAttr}`;
       }
+    }
+    if (ambientSwap && srcChanged && innerEl && !(typeof isGoalCompanionMotionReduced === 'function' && isGoalCompanionMotionReduced())) {
+      innerEl.classList?.remove?.('is-pose-swapping');
+      innerEl.classList?.add?.('is-pose-swapping');
+      if (typeof goalCompanionWhaleSwapTimer !== 'undefined' && goalCompanionWhaleSwapTimer) {
+        clearTimeout(goalCompanionWhaleSwapTimer);
+        goalCompanionWhaleSwapTimer = null;
+      }
+      const swapScale = typeof getGoalCompanionMotionTierScale === 'function' ? getGoalCompanionMotionTierScale() : 1;
+      const swapTid = setTimeout(() => {
+        if (typeof goalCompanionWhaleSwapTimer !== 'undefined') goalCompanionWhaleSwapTimer = null;
+        innerEl.classList?.remove?.('is-pose-swapping');
+      }, Math.round(280 * swapScale));
+      if (swapTid && typeof swapTid.unref === 'function') swapTid.unref();
+      if (typeof goalCompanionWhaleSwapTimer !== 'undefined') goalCompanionWhaleSwapTimer = swapTid;
     }
     const prevVfxState = svgRoot._gcWhaleVfxState || svgRoot.getAttribute?.('data-whale-vfx-state') || '';
     if (prevVfxState !== visualState) {
@@ -30446,10 +31101,9 @@
       svgRoot._gcWhaleVfxState = visualState;
       svgRoot.setAttribute?.('data-whale-vfx-state', visualState);
     }
-    const innerEl = svgRoot.querySelector?.('.gc-whale-inner');
     if (innerEl) {
       const existingBlush = innerEl.querySelector?.('.gc-whale-blush');
-      if (resolved.spec?.blush) {
+      if (resolved.reaction && resolved.spec?.blush) {
         if (!existingBlush && typeof document !== 'undefined' && typeof document.createElement === 'function') {
           const blush = document.createElement('span');
           blush.className = settled ? 'gc-whale-blush is-settled' : 'gc-whale-blush';
@@ -30483,8 +31137,94 @@
     return true;
   }
 
+  function stopWhaleChanAmbientTimer() {
+    if (typeof goalCompanionWhaleAmbientTimer !== 'undefined' && goalCompanionWhaleAmbientTimer) {
+      clearTimeout(goalCompanionWhaleAmbientTimer);
+      goalCompanionWhaleAmbientTimer = null;
+    }
+  }
+
+  function stepWhaleChanAmbientPose(baseFxState = '') {
+    if (typeof getGoalCompanionSkin === 'function' && getGoalCompanionSkin() !== 'whale-chan') return false;
+    if (typeof isGoalCompanionMotionReduced === 'function' && isGoalCompanionMotionReduced()) return false;
+    if (typeof goalCompanionPokeActive !== 'undefined' && goalCompanionPokeActive) return false;
+    if (typeof isGoalCompanionScopeSwitching === 'function' && isGoalCompanionScopeSwitching()) return false;
+    if (typeof isPanelHidden === 'function' && isPanelHidden()) return false;
+    if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return false;
+    if (document.documentElement?.classList?.contains?.('pt-anim-paused')) return false;
+    const el = document.getElementById('goal-companion');
+    if (!el) return false;
+    const svgRoot = el.querySelector?.('.gc-svg-whale-chan');
+    if (!svgRoot) return false;
+    const rawBase = baseFxState || svgRoot.getAttribute?.('data-whale-base-state') || resolveCompanionFxState(el.getAttribute?.('data-mood') || 'idle');
+    const safeBase = ['running', 'idle', 'warn'].includes(rawBase) ? rawBase : 'idle';
+    const pool = WHALE_CHAN_STATE_POOLS[safeBase] || WHALE_CHAN_STATE_POOLS.idle;
+    if (pool.length <= 1) return false;
+    const curPose = svgRoot.getAttribute?.('data-whale-pose') || safeBase;
+    const curIdx = pool.indexOf(curPose);
+    const nextIdx = (curIdx >= 0 ? curIdx + 1 : 1) % pool.length;
+    const nextPose = pool[nextIdx];
+    if (typeof goalCompanionWhaleAmbientBase !== 'undefined') goalCompanionWhaleAmbientBase = safeBase;
+    if (typeof goalCompanionWhaleAmbientPose !== 'undefined') goalCompanionWhaleAmbientPose = nextPose;
+    if (typeof goalCompanionWhaleAmbientIdx !== 'undefined') goalCompanionWhaleAmbientIdx = nextIdx;
+    applyWhaleChanReactionDom(el, safeBase, '', { pose: '', seq: 0, lockedSprite: null, ambientSwap: true });
+    return true;
+  }
+
+  function syncWhaleChanAmbientTimer(skin = getGoalCompanionSkin(), baseFxState = 'idle') {
+    const safeBase = ['running', 'idle', 'warn'].includes(baseFxState) ? baseFxState : 'idle';
+    const reduced = typeof isGoalCompanionMotionReduced === 'function' && isGoalCompanionMotionReduced();
+    const poked = Boolean(typeof goalCompanionPokeActive !== 'undefined' && goalCompanionPokeActive);
+    const switching = typeof isGoalCompanionScopeSwitching === 'function' && isGoalCompanionScopeSwitching();
+    if (skin !== 'whale-chan' || reduced || poked || switching) {
+      stopWhaleChanAmbientTimer();
+      if (reduced) {
+        if (typeof goalCompanionWhaleAmbientPose !== 'undefined') goalCompanionWhaleAmbientPose = '';
+        if (typeof goalCompanionWhaleAmbientIdx !== 'undefined') goalCompanionWhaleAmbientIdx = 0;
+      }
+      return false;
+    }
+    const baseChanged = typeof goalCompanionWhaleAmbientBase !== 'undefined' && goalCompanionWhaleAmbientBase !== safeBase;
+    if (baseChanged) {
+      stopWhaleChanAmbientTimer();
+      goalCompanionWhaleAmbientBase = safeBase;
+      if (typeof goalCompanionWhaleAmbientPose !== 'undefined') goalCompanionWhaleAmbientPose = safeBase;
+      if (typeof goalCompanionWhaleAmbientIdx !== 'undefined') goalCompanionWhaleAmbientIdx = 0;
+    } else if (typeof goalCompanionWhaleAmbientBase !== 'undefined' && !goalCompanionWhaleAmbientBase) {
+      goalCompanionWhaleAmbientBase = safeBase;
+    }
+    if (typeof goalCompanionWhaleAmbientTimer !== 'undefined' && goalCompanionWhaleAmbientTimer) {
+      return true;
+    }
+    const baseMs = typeof GOAL_COMPANION_AMBIENT_INTERVAL_MS === 'number' ? GOAL_COMPANION_AMBIENT_INTERVAL_MS : 30000;
+    const isSoft = typeof getMotionPreference === 'function' && getMotionPreference() === 'soft';
+    const delayMs = isSoft ? Math.min(35000, Math.round(baseMs * 1.15)) : baseMs;
+    if (typeof document === 'undefined' || !document.getElementById?.('goal-companion')?.querySelector?.('.gc-svg-whale-chan')) {
+      stopWhaleChanAmbientTimer();
+      return false;
+    }
+    const tid = setTimeout(() => {
+      if (typeof goalCompanionWhaleAmbientTimer !== 'undefined') goalCompanionWhaleAmbientTimer = null;
+      stepWhaleChanAmbientPose(safeBase);
+      syncWhaleChanAmbientTimer(getGoalCompanionSkin(), safeBase);
+    }, delayMs);
+    if (tid && typeof tid.unref === 'function') tid.unref();
+    if (typeof goalCompanionWhaleAmbientTimer !== 'undefined') goalCompanionWhaleAmbientTimer = tid;
+    return true;
+  }
+
   function insertGoalCompanionBubbleInline(el, bubbleNode) {
     if (!el || !bubbleNode) return;
+    const heroEl = el.querySelector?.('.gc-hero-split');
+    if (heroEl && heroEl.parentNode === el) {
+      const afterHero = heroEl.nextElementSibling;
+      if (afterHero && typeof el.insertBefore === 'function') {
+        el.insertBefore(bubbleNode, afterHero);
+        return;
+      }
+      el.appendChild?.(bubbleNode);
+      return;
+    }
     const progEl = el.querySelector?.('.gc-prog-row');
     if (progEl && progEl.parentNode === el && typeof el.insertBefore === 'function') {
       el.insertBefore(bubbleNode, progEl);
@@ -30536,7 +31276,7 @@
     }
   }
 
-  function syncGoalCompanionBubbleDom(el, { skin = '', text = '', reaction = '', pool = '', seq = 0, closing = false, settled = false, t = typeof L === 'function' ? L() : {} } = {}) {
+  function syncGoalCompanionBubbleDom(el, { skin = '', text = '', reaction = '', pose = '', pool = '', seq = 0, closing = false, settled = false, t = typeof L === 'function' ? L() : {} } = {}) {
     if (!el) return false;
     const existing = el.querySelector?.('.gc-speech-bubble');
     const cleanText = String(text || '').trim();
@@ -30554,6 +31294,7 @@
     ) {
       existing.classList?.toggle?.('is-leaving', Boolean(closing));
       if (settled) existing.classList?.add?.('is-settled');
+      syncGoalCompanionOptionalAttr(existing, 'data-pose', pose || '');
       syncGoalCompanionOptionalAttr(existing, 'title', dismissAria);
       syncGoalCompanionOptionalAttr(existing, 'aria-label', fullAria);
       syncGoalCompanionSpeechLiveRegion(el, cleanText);
@@ -30570,6 +31311,7 @@
       btn.setAttribute?.('data-skin', String(skin));
       btn.setAttribute?.('data-layout', 'inline');
       if (reaction) btn.setAttribute?.('data-reaction', String(reaction));
+      if (pose) btn.setAttribute?.('data-pose', String(pose));
       if (pool) btn.setAttribute?.('data-pool', String(pool));
       if (seq) btn.setAttribute?.('data-bubble-seq', String(seq));
       syncGoalCompanionOptionalAttr(btn, 'title', dismissAria);
@@ -30725,8 +31467,37 @@
     );
   }
 
+  function renderGoalCompanionTracksToggleHtml(multiTrack, t = typeof L === 'function' ? L() : {}) {
+    if (!multiTrack || !multiTrack.enabled) return '';
+    const totalN = Math.max(0, Number(multiTrack.totalCount) || 0);
+    if (totalN < 2) return '';
+    const isCollapsed = Boolean(multiTrack.collapsed);
+    const chevHtml =
+      typeof ICONS !== 'undefined' && ICONS.chevronRight ? ICONS.chevronRight : '';
+    const btnText = isCollapsed
+      ? typeof t.gcTracksExpandAllBtn === 'function'
+        ? t.gcTracksExpandAllBtn(totalN)
+        : `Expand tracks (${totalN})`
+      : typeof t.gcTracksCollapseAllBtn === 'function'
+        ? t.gcTracksCollapseAllBtn(totalN)
+        : `Collapse tracks (${totalN})`;
+    const btnTip = isCollapsed
+      ? typeof t.gcTracksExpandAllTip === 'function'
+        ? t.gcTracksExpandAllTip(totalN)
+        : btnText
+      : typeof t.gcTracksCollapseAllTip === 'function'
+        ? t.gcTracksCollapseAllTip(totalN)
+        : btnText;
+    return (
+      `<button type="button" class="gc-tracks-toggle${isCollapsed ? ' is-collapsed' : ' is-expanded'}" data-companion-action="toggle-tracks-collapse" aria-expanded="${isCollapsed ? 'false' : 'true'}" aria-controls="gc-tracks-region" title="${esc(btnTip)}" aria-label="${esc(btnTip)}">` +
+      `<span class="gc-tracks-toggle-chev" aria-hidden="true">${chevHtml}</span>` +
+      `<span class="gc-tracks-toggle-txt">${esc(btnText)}</span>` +
+      `</button>`
+    );
+  }
+
   function renderGoalCompanionTracksInnerHtml(multiTrack, t = typeof L === 'function' ? L() : {}) {
-    if (!multiTrack || !multiTrack.enabled || !Array.isArray(multiTrack.visibleTracks)) return '';
+    if (!multiTrack || !multiTrack.enabled || multiTrack.collapsed || !Array.isArray(multiTrack.visibleTracks)) return '';
     const rowsHtml = multiTrack.visibleTracks
       .map((tr) => renderGoalCompanionTrackRowHtml(tr, t))
       .join('');
@@ -30739,7 +31510,10 @@
       return '';
     }
     const regionLabel = t.gcTracksRegionAria || 'Parallel task and thread progress tracks';
-    return `<div class="gc-tracks" role="region" aria-label="${esc(regionLabel)}">${renderGoalCompanionTracksInnerHtml(multiTrack, t)}</div>`;
+    if (multiTrack.collapsed) {
+      return `<div id="gc-tracks-region" class="gc-tracks is-collapsed" role="region" aria-label="${esc(regionLabel)}" hidden></div>`;
+    }
+    return `<div id="gc-tracks-region" class="gc-tracks" role="region" aria-label="${esc(regionLabel)}">${renderGoalCompanionTracksInnerHtml(multiTrack, t)}</div>`;
   }
 
   function syncGoalCompanionTrackRowNode(rowEl, tr, t = typeof L === 'function' ? L() : {}) {
@@ -30782,11 +31556,13 @@
     if (!el) return false;
     const multiTrack = state?.multiTrack && state.multiTrack.enabled ? state.multiTrack : null;
     const tracksKey = multiTrack ? JSON.stringify([localeVal, multiTrack]) : '';
+    const tracksCollapsed = Boolean(multiTrack && multiTrack.collapsed);
     const tracksHeightKey = multiTrack
       ? JSON.stringify([
-          multiTrack.visibleTracks.length,
-          Boolean(multiTrack.hasMoreToggle),
-          Boolean(multiTrack.expanded),
+          tracksCollapsed,
+          tracksCollapsed ? 0 : multiTrack.visibleTracks.length,
+          tracksCollapsed ? false : Boolean(multiTrack.hasMoreToggle),
+          tracksCollapsed ? false : Boolean(multiTrack.expanded),
         ])
       : '';
     if (el._gcTracksKey === tracksKey) return false;
@@ -30811,10 +31587,12 @@
     if (!existingTracksEl) {
       if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
         const nextTracksEl = document.createElement('div');
-        nextTracksEl.className = 'gc-tracks';
+        nextTracksEl.id = 'gc-tracks-region';
+        nextTracksEl.className = tracksCollapsed ? 'gc-tracks is-collapsed' : 'gc-tracks';
         nextTracksEl.setAttribute?.('role', 'region');
         nextTracksEl.setAttribute?.('aria-label', regionLabel);
-        nextTracksEl.innerHTML = renderGoalCompanionTracksInnerHtml(multiTrack, t);
+        nextTracksEl.hidden = tracksCollapsed;
+        nextTracksEl.innerHTML = tracksCollapsed ? '' : renderGoalCompanionTracksInnerHtml(multiTrack, t);
         el.appendChild?.(nextTracksEl);
       }
       el._gcTracksKey = tracksKey;
@@ -30822,7 +31600,16 @@
       return true;
     }
 
+    existingTracksEl.id = 'gc-tracks-region';
     existingTracksEl.setAttribute?.('aria-label', regionLabel);
+    existingTracksEl.classList?.toggle?.('is-collapsed', tracksCollapsed);
+    existingTracksEl.hidden = tracksCollapsed;
+    if (tracksCollapsed) {
+      if (existingTracksEl.innerHTML !== '') existingTracksEl.innerHTML = '';
+      el._gcTracksKey = tracksKey;
+      el._gcTracksHeightKey = tracksHeightKey;
+      return heightChanged;
+    }
     const canPatchInPlace = false;
 
     if (canPatchInPlace) {
@@ -30914,6 +31701,7 @@
     const pokeActive = Boolean(opts.pokeActive);
     const bubbleText = pokeActive ? String(opts.bubbleText || '') : '';
     const pokeReaction = pokeActive ? String(opts.pokeReaction || '') : '';
+    const pokePose = pokeActive ? String(opts.pokePose || '') : '';
     const pokePool = pokeActive ? String(opts.pokePool || '') : '';
     const bubbleSeq = Number(opts.bubbleSeq) || 0;
     const bubbleClosing = Boolean(opts.bubbleClosing);
@@ -30972,7 +31760,13 @@
       typeof renderGoalCompanionPillsInnerHtml === 'function'
         ? renderGoalCompanionPillsInnerHtml(state.pills)
         : '';
-    const pillsHtml = pillsInnerHtml ? `<div class="gc-pills">${pillsInnerHtml}</div>` : '';
+    const tracksToggleHtml =
+      typeof renderGoalCompanionTracksToggleHtml === 'function'
+        ? renderGoalCompanionTracksToggleHtml(state.multiTrack, t)
+        : '';
+    const combinedPillsHtml = `${pillsInnerHtml}${tracksToggleHtml}`;
+    const pillsRowCls = !pillsInnerHtml && tracksToggleHtml ? 'gc-pills is-tracks-toggle-only' : 'gc-pills';
+    const pillsHtml = combinedPillsHtml ? `<div class="${pillsRowCls}">${combinedPillsHtml}</div>` : '';
     const tracksHtml =
       typeof renderGoalCompanionTracksHtml === 'function'
         ? renderGoalCompanionTracksHtml(state.multiTrack, t)
@@ -30999,6 +31793,7 @@
             skin,
             text: bubbleText,
             reaction: pokeReaction,
+            pose: pokePose,
             pool: pokePool,
             seq: bubbleSeq,
             closing: bubbleClosing,
@@ -31010,26 +31805,30 @@
 
     return `
       ${liveHtml}
-      <div class="gc-top">
+      <div class="gc-hero-split" data-fx="${esc(skin)}">
         <button type="button" class="gc-avatar-btn" data-companion-action="poke" data-skin="${esc(skin)}" data-mood="${esc(state.mood)}" title="${esc(avatarTip)}" aria-label="${esc(pokeAria)}">
-          ${renderGoalCompanionSvg(skin, state.mood, state.progress?.percent, { reaction: pokeReaction, seq: bubbleSeq, lockedSprite, settled: bubbleSettled })}
+          ${renderGoalCompanionSvg(skin, state.mood, state.progress?.percent, { reaction: pokeReaction, pose: pokePose, seq: bubbleSeq, lockedSprite, settled: bubbleSettled })}
         </button>
-        <button type="button" class="gc-copy gc-focus-btn" data-companion-action="jump-focus" data-focus-kind="${esc(state.focusKind || 'none')}"${focusTaskAttr}${focusTidAttr}${focusTargetAttr}${focusTitleAttr}${focusDisabledAttr}>
-          <span class="gc-headline">${esc(state.headline)}</span>
-          <span class="gc-sub">${esc(subDisplay)}</span>
-        </button>
-        <div class="gc-right">
-          <span class="gc-pct tabular${progressBoost ? ' is-boosted' : ''}" data-progress-source="${esc(state.progress.source)}">${state.progress.percent}%</span>
-          <button type="button" class="gc-skin-btn" data-companion-action="open-skin-popover" data-skin="${esc(skin)}" aria-haspopup="true" aria-expanded="${popOpen ? 'true' : 'false'}" aria-controls="gc-skin-popover" title="${esc(skinTip)}" aria-label="${esc(skinTip)}">
-            <span class="gc-skin-lbl">${esc(curSkinLabel)}</span>
+        <div class="gc-hero-main">
+          <div class="gc-top">
+            <button type="button" class="gc-copy gc-focus-btn" data-companion-action="jump-focus" data-focus-kind="${esc(state.focusKind || 'none')}"${focusTaskAttr}${focusTidAttr}${focusTargetAttr}${focusTitleAttr}${focusDisabledAttr}>
+              <span class="gc-headline">${esc(state.headline)}</span>
+              <span class="gc-sub">${esc(subDisplay)}</span>
+            </button>
+            <div class="gc-right">
+              <span class="gc-pct tabular${progressBoost ? ' is-boosted' : ''}" data-progress-source="${esc(state.progress.source)}">${state.progress.percent}%</span>
+              <button type="button" class="gc-skin-btn" data-companion-action="open-skin-popover" data-skin="${esc(skin)}" aria-haspopup="true" aria-expanded="${popOpen ? 'true' : 'false'}" aria-controls="gc-skin-popover" title="${esc(skinTip)}" aria-label="${esc(skinTip)}">
+                <span class="gc-skin-lbl">${esc(curSkinLabel)}</span>
+              </button>
+            </div>
+          </div>
+          <button type="button" class="gc-prog-row gc-prog-btn" data-companion-action="jump-progress" data-progress-source="${esc(state.progress.source)}"${progTaskAttr}${progThreadAttr}${progTitleAttr}${focusDisabledAttr}>
+            <span class="gc-seg-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${state.progress.percent}" aria-label="${esc(progAria)}" data-progress-source="${esc(state.progress.source)}" data-seg-count="${segCount}">${segsHtml.join('')}</span>
+            <span class="gc-prog-label">${progLabelPrefix}<span>${esc(state.progress.label)}</span></span>
           </button>
         </div>
       </div>
       ${bubbleHtml}
-      <button type="button" class="gc-prog-row gc-prog-btn" data-companion-action="jump-progress" data-progress-source="${esc(state.progress.source)}"${progTaskAttr}${progThreadAttr}${progTitleAttr}${focusDisabledAttr}>
-        <span class="gc-seg-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${state.progress.percent}" aria-label="${esc(progAria)}" data-progress-source="${esc(state.progress.source)}" data-seg-count="${segCount}">${segsHtml.join('')}</span>
-        <span class="gc-prog-label">${progLabelPrefix}<span>${esc(state.progress.label)}</span></span>
-      </button>
       ${pillsHtml}
       ${tracksHtml}
     `;
@@ -31088,18 +31887,25 @@
       svgRoot.setAttribute?.('data-mood', nextMood);
     }
     if (skin === 'whale-chan') {
-      const activeReaction =
+      const isWhalePoked = Boolean(
         typeof goalCompanionPokeActive !== 'undefined' &&
-        goalCompanionPokeActive &&
-        typeof goalCompanionPokeBubbleSkin !== 'undefined' &&
-        goalCompanionPokeBubbleSkin === 'whale-chan' &&
-        typeof goalCompanionPokeReaction !== 'undefined'
+          goalCompanionPokeActive &&
+          typeof goalCompanionPokeBubbleSkin !== 'undefined' &&
+          goalCompanionPokeBubbleSkin === 'whale-chan',
+      );
+      const activeReaction =
+        isWhalePoked && typeof goalCompanionPokeReaction !== 'undefined'
           ? String(goalCompanionPokeReaction || '').trim()
+          : '';
+      const activePose =
+        isWhalePoked && typeof goalCompanionPokePose !== 'undefined'
+          ? String(goalCompanionPokePose || '').trim()
           : '';
       const activeSeq =
         typeof goalCompanionPokeBubbleSeq !== 'undefined' ? Number(goalCompanionPokeBubbleSeq) || 0 : 0;
       if (typeof applyWhaleChanReactionDom === 'function') {
-        applyWhaleChanReactionDom(svgRoot.parentNode?.parentNode || svgRoot.parentNode || svgRoot, nextFx, activeReaction, {
+        applyWhaleChanReactionDom(svgRoot, nextFx, activeReaction, {
+          pose: activePose,
           seq: activeSeq,
         });
         return;
@@ -31252,6 +32058,7 @@
 
   function patchGoalCompanionInPlace(el, state, opts = {}) {
     if (!el || !el.innerHTML) return null;
+    const heroSplitEl = el.querySelector?.('.gc-hero-split');
     const avatarBtn = el.querySelector?.('.gc-avatar-btn');
     const focusBtn = el.querySelector?.('.gc-focus-btn');
     const headlineEl = el.querySelector?.('.gc-headline');
@@ -31263,6 +32070,7 @@
     const segTrackEl = el.querySelector?.('.gc-seg-track');
     const progLabelEl = el.querySelector?.('.gc-prog-label');
     if (
+      !heroSplitEl ||
       !avatarBtn ||
       !focusBtn ||
       !headlineEl ||
@@ -31300,6 +32108,7 @@
     const moodLabel = moodLabels[state.mood] || state.mood;
     const pokeActive = Boolean(opts.pokeActive);
     const pokeReaction = pokeActive ? String(opts.pokeReaction || '') : '';
+    const pokePose = pokeActive ? String(opts.pokePose || '') : '';
     const bubbleSeq = Number(opts.bubbleSeq) || 0;
     const subDisplay = state.subtext;
     const avatarTip =
@@ -31333,6 +32142,7 @@
       }
       avatarBtn.innerHTML = renderGoalCompanionSvg(skin, state.mood, state.progress?.percent, {
         reaction: pokeReaction,
+        pose: pokePose,
         seq: bubbleSeq,
       });
       svgRoot = avatarBtn.querySelector?.('.gc-svg');
@@ -31340,6 +32150,8 @@
       patchGoalCompanionAvatarMoodContent(svgRoot, skin, prevMood, state.mood, state.progress?.percent);
     }
 
+    if (heroSplitEl.dataset) heroSplitEl.dataset.fx = skin;
+    else heroSplitEl.setAttribute?.('data-fx', skin);
     avatarBtn.setAttribute?.('data-companion-action', 'poke');
     if (avatarBtn.dataset) {
       avatarBtn.dataset.skin = skin;
@@ -31448,22 +32260,54 @@
     }
 
     const localeVal = opts.localeVal || (typeof curLocale !== 'undefined' ? curLocale : 'en');
-    const pillsKey = JSON.stringify([localeVal, state.pills]);
+    const tracksToggleEnabled = Boolean(state.multiTrack && state.multiTrack.enabled);
+    const pillsKey = JSON.stringify([
+      localeVal,
+      state.pills,
+      tracksToggleEnabled,
+      tracksToggleEnabled ? Number(state.multiTrack.totalCount) || 0 : 0,
+      tracksToggleEnabled ? Boolean(state.multiTrack.collapsed) : false,
+    ]);
     let layoutChanged = false;
     if (el._gcPillsKey !== pillsKey) {
       const existingPillsEl = el.querySelector?.('.gc-pills');
-      if (!state.pills.length) {
+      const pillsOnlyHtml =
+        typeof renderGoalCompanionPillsInnerHtml === 'function'
+          ? renderGoalCompanionPillsInnerHtml(state.pills)
+          : '';
+      const tracksToggleHtml =
+        typeof renderGoalCompanionTracksToggleHtml === 'function'
+          ? renderGoalCompanionTracksToggleHtml(state.multiTrack, t)
+          : '';
+      const combinedPillsHtml = `${pillsOnlyHtml}${tracksToggleHtml}`;
+      const isToggleOnly = Boolean(!pillsOnlyHtml && tracksToggleHtml);
+      if (!combinedPillsHtml) {
         if (existingPillsEl) {
           existingPillsEl.remove?.();
           layoutChanged = true;
         }
       } else if (existingPillsEl) {
-        existingPillsEl.innerHTML = renderGoalCompanionPillsInnerHtml(state.pills);
+        const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+        const hadToggleFocus = Boolean(
+          activeEl &&
+            typeof existingPillsEl.contains === 'function' &&
+            existingPillsEl.contains(activeEl) &&
+            String(
+              activeEl?.dataset?.companionAction ||
+                activeEl?.getAttribute?.('data-companion-action') ||
+                '',
+            ).trim() === 'toggle-tracks-collapse',
+        );
+        existingPillsEl.classList?.toggle?.('is-tracks-toggle-only', isToggleOnly);
+        existingPillsEl.innerHTML = combinedPillsHtml;
+        if (hadToggleFocus) {
+          existingPillsEl.querySelector?.('.gc-tracks-toggle')?.focus?.();
+        }
         layoutChanged = true;
       } else if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
         const nextPillsEl = document.createElement('div');
-        nextPillsEl.className = 'gc-pills';
-        nextPillsEl.innerHTML = renderGoalCompanionPillsInnerHtml(state.pills);
+        nextPillsEl.className = isToggleOnly ? 'gc-pills is-tracks-toggle-only' : 'gc-pills';
+        nextPillsEl.innerHTML = combinedPillsHtml;
         const tracksSibling = el.querySelector?.('.gc-tracks');
         if (tracksSibling && typeof el.insertBefore === 'function') {
           el.insertBefore(nextPillsEl, tracksSibling);
@@ -31651,6 +32495,10 @@
       pokeActive && typeof goalCompanionPokeReaction !== 'undefined'
         ? String(goalCompanionPokeReaction || '')
         : '';
+    const pokePose =
+      pokeActive && typeof goalCompanionPokePose !== 'undefined'
+        ? String(goalCompanionPokePose || '')
+        : '';
     const pokePool =
       pokeActive && typeof goalCompanionPokeBubblePool !== 'undefined'
         ? String(goalCompanionPokeBubblePool || '')
@@ -31685,6 +32533,7 @@
       pokeActive,
       bubbleText,
       pokeReaction,
+      pokePose,
       bubbleSeq,
       bubbleClosing,
     ]);
@@ -31802,6 +32651,7 @@
       if (el.dataset) el.dataset.poked = pokeActive ? '1' : '0';
       if (skin === 'whale-chan' && typeof applyWhaleChanReactionDom === 'function') {
         applyWhaleChanReactionDom(el, resolveCompanionFxState(state.mood), pokeReaction, {
+          pose: pokePose,
           seq: bubbleSeq,
         });
       }
@@ -31810,10 +32660,14 @@
           skin,
           text: bubbleText,
           reaction: pokeReaction,
+          pose: pokePose,
           pool: pokePool,
           seq: bubbleSeq,
           closing: bubbleClosing,
         });
+      }
+      if (typeof syncWhaleChanAmbientTimer === 'function') {
+        syncWhaleChanAmbientTimer(skin, resolveCompanionFxState(state.mood));
       }
       if (hasKeyCache) lastGoalCompanionKey = nextKey;
       return true;
@@ -31854,6 +32708,7 @@
             pokeActive,
             bubbleText,
             pokeReaction,
+            pokePose,
             pokePool,
             bubbleSeq,
             bubbleClosing,
@@ -31883,6 +32738,7 @@
         pokeActive,
         bubbleText: hadExistingBubble ? '' : bubbleText,
         pokeReaction,
+        pokePose,
         pokePool,
         bubbleSeq,
         bubbleClosing,
@@ -31919,23 +32775,29 @@
       }
       el._gcSkin = skin;
       el._gcMood = state.mood;
-      el._gcPillsKey = JSON.stringify([localeVal, state.pills]);
-      el._gcTracksKey =
-        state.multiTrack && state.multiTrack.enabled
-          ? JSON.stringify([localeVal, state.multiTrack])
-          : '';
-      el._gcTracksHeightKey =
-        state.multiTrack && state.multiTrack.enabled
-          ? JSON.stringify([
-              state.multiTrack.visibleTracks.length,
-              Boolean(state.multiTrack.hasMoreToggle),
-              Boolean(state.multiTrack.expanded),
-            ])
-          : '';
+      const rebuildTracksEnabled = Boolean(state.multiTrack && state.multiTrack.enabled);
+      const rebuildTracksCollapsed = Boolean(rebuildTracksEnabled && state.multiTrack.collapsed);
+      el._gcPillsKey = JSON.stringify([
+        localeVal,
+        state.pills,
+        rebuildTracksEnabled,
+        rebuildTracksEnabled ? Number(state.multiTrack.totalCount) || 0 : 0,
+        rebuildTracksCollapsed,
+      ]);
+      el._gcTracksKey = rebuildTracksEnabled ? JSON.stringify([localeVal, state.multiTrack]) : '';
+      el._gcTracksHeightKey = rebuildTracksEnabled
+        ? JSON.stringify([
+            rebuildTracksCollapsed,
+            rebuildTracksCollapsed ? 0 : state.multiTrack.visibleTracks.length,
+            rebuildTracksCollapsed ? false : Boolean(state.multiTrack.hasMoreToggle),
+            rebuildTracksCollapsed ? false : Boolean(state.multiTrack.expanded),
+          ])
+        : '';
     }
     if (!fullRebuilt) {
       if (skin === 'whale-chan' && typeof applyWhaleChanReactionDom === 'function') {
         applyWhaleChanReactionDom(el, resolveCompanionFxState(state.mood), pokeReaction, {
+          pose: pokePose,
           seq: bubbleSeq,
         });
       }
@@ -31944,11 +32806,15 @@
           skin,
           text: bubbleText,
           reaction: pokeReaction,
+          pose: pokePose,
           pool: pokePool,
           seq: bubbleSeq,
           closing: bubbleClosing,
         });
       }
+    }
+    if (typeof syncWhaleChanAmbientTimer === 'function') {
+      syncWhaleChanAmbientTimer(skin, resolveCompanionFxState(state.mood));
     }
     el._gcStructureKey = structureKey;
     if (hasKeyCache) lastGoalCompanionKey = nextKey;
@@ -32027,9 +32893,32 @@
     }
     const reactionOrder =
       typeof goalCompanionPokeReactionOrder !== 'undefined' ? goalCompanionPokeReactionOrder : 1;
+    const wasPokeActive = Boolean(typeof goalCompanionPokeActive !== 'undefined' && goalCompanionPokeActive);
+    const curAmbientPose =
+      skin === 'whale-chan' && !wasPokeActive && typeof getWhaleChanAmbientPose === 'function'
+        ? getWhaleChanAmbientPose(baseFxState)
+        : '';
+    let nextPose = '';
+    let resolvedLock = null;
+    if (skin === 'whale-chan') {
+      if (isSwitching) {
+        nextPose = 'idle';
+      } else if (typeof pickWhaleChanPose === 'function') {
+        const posePick = pickWhaleChanPose(baseFxState, nextCombo, reactionOrder, curAmbientPose);
+        nextPose = posePick.pose;
+        if (posePick.bumped && !isCombo && typeof goalCompanionPokeReactionOrder !== 'undefined') {
+          goalCompanionPokeReactionOrder += 1;
+        }
+      } else {
+        nextPose = isCombo ? 'warn_puffed' : baseFxState;
+      }
+      if (typeof resolveWhaleChanExpressionSprite === 'function') {
+        resolvedLock = resolveWhaleChanExpressionSprite(nextPose, baseFxState);
+      }
+    }
     const nextReaction =
       skin === 'whale-chan'
-        ? pickWhaleChanReaction(baseFxState, isSwitching ? 1 : nextCombo, reactionOrder)
+        ? resolvedLock?.reaction || pickWhaleChanReaction(baseFxState, isSwitching ? 1 : nextCombo, reactionOrder)
         : 'bounce';
     const liveCounts = isSwitching
       ? { running: 0, ready: 0, waiting: 0, unreadWaiting: 0, warn: 0, total: 0, mood: 'idle' }
@@ -32037,24 +32926,32 @@
     const picked = pickGoalCompanionDialogue({
       skin,
       mood: state.mood,
+      pose: nextPose,
       isCombo,
       isSwitching,
       counts: liveCounts,
       rng: typeof opts?.rng === 'function' ? opts.rng : Math.random,
+      locale: typeof opts?.locale === 'string' ? opts.locale : '',
     });
+    if (typeof stopWhaleChanAmbientTimer === 'function') {
+      stopWhaleChanAmbientTimer();
+    }
     if (typeof goalCompanionPokeActive !== 'undefined') {
       goalCompanionPokeActive = true;
     }
     if (typeof goalCompanionPokeMood !== 'undefined') {
       goalCompanionPokeMood = state.mood;
     }
+    if (typeof goalCompanionPokePose !== 'undefined') {
+      goalCompanionPokePose = skin === 'whale-chan' ? resolvedLock?.pose || nextPose : '';
+    }
     if (typeof goalCompanionPokeReaction !== 'undefined') {
       goalCompanionPokeReaction = nextReaction;
     }
     if (typeof goalCompanionPokeLockedSprite !== 'undefined') {
-      if (skin === 'whale-chan' && typeof resolveWhaleChanExpressionSprite === 'function') {
-        const resolvedLock = resolveWhaleChanExpressionSprite(nextReaction, baseFxState);
+      if (skin === 'whale-chan' && resolvedLock) {
         goalCompanionPokeLockedSprite = {
+          pose: resolvedLock.pose,
           reaction: resolvedLock.reaction,
           visualState: resolvedLock.visualState,
           src: resolvedLock.src,
@@ -32090,13 +32987,14 @@
         if (elSw.dataset) elSw.dataset.poked = '1';
         else elSw.setAttribute?.('data-poked', '1');
         if (skin === 'whale-chan' && typeof applyWhaleChanReactionDom === 'function') {
-          applyWhaleChanReactionDom(elSw, baseFxState, nextReaction, { seq: goalCompanionPokeBubbleSeq });
+          applyWhaleChanReactionDom(elSw, baseFxState, nextReaction, { pose: nextPose, seq: goalCompanionPokeBubbleSeq });
         }
         if (typeof syncGoalCompanionBubbleDom === 'function') {
           syncGoalCompanionBubbleDom(elSw, {
             skin,
             text: picked.text,
             reaction: nextReaction,
+            pose: nextPose,
             pool: picked.pool,
             seq: goalCompanionPokeBubbleSeq,
             closing: false,
@@ -32115,8 +33013,8 @@
     const reducedMotion = isGoalCompanionMotionReduced();
     const scale = getGoalCompanionMotionTierScale();
     const reactionSpec =
-      skin === 'whale-chan' && WHALE_CHAN_EXPRESSION_TABLE[nextReaction]
-        ? WHALE_CHAN_EXPRESSION_TABLE[nextReaction]
+      skin === 'whale-chan'
+        ? resolvedLock?.spec || WHALE_CHAN_EXPRESSION_TABLE[nextPose] || WHALE_CHAN_EXPRESSION_TABLE[nextReaction] || null
         : null;
     const extraAnimCls = reactionSpec ? reactionSpec.animClass : 'gc-poke-bounce';
     const animFallbackBaseMs = skin === 'whale-chan' ? 760 : 540;
@@ -32226,7 +33124,7 @@
     }
 
     const bubbleTotalMs =
-      typeof GOAL_COMPANION_POKE_BUBBLE_MS === 'number' ? GOAL_COMPANION_POKE_BUBBLE_MS : 3800;
+      typeof GOAL_COMPANION_POKE_BUBBLE_MS === 'number' ? GOAL_COMPANION_POKE_BUBBLE_MS : 7000;
     const isSoftMotion =
       typeof getMotionPreference === 'function' && getMotionPreference() === 'soft';
     const fadeMs = reducedMotion
@@ -32280,6 +33178,9 @@
     const prevSkin = typeof goalCompanionSkin !== 'undefined' ? goalCompanionSkin : fallback;
     if (prevSkin !== normalized && typeof dismissGoalCompanionBubble === 'function') {
       dismissGoalCompanionBubble({ immediate: true, render: false, resetOrder: true });
+    }
+    if (normalized !== 'whale-chan' && typeof stopWhaleChanAmbientTimer === 'function') {
+      stopWhaleChanAmbientTimer();
     }
     if (typeof goalCompanionSkin !== 'undefined') {
       goalCompanionSkin = normalized;
@@ -32345,6 +33246,28 @@
       if (typeof clearGoalCompanionTransientAnimations === 'function') {
         clearGoalCompanionTransientAnimations();
       }
+      if (typeof stopWhaleChanAmbientTimer === 'function') {
+        stopWhaleChanAmbientTimer();
+      }
+      if (typeof goalCompanionWhaleAmbientPose !== 'undefined') goalCompanionWhaleAmbientPose = '';
+      if (typeof goalCompanionWhaleAmbientIdx !== 'undefined') goalCompanionWhaleAmbientIdx = 0;
+      if (
+        !(typeof goalCompanionPokeActive !== 'undefined' && goalCompanionPokeActive) &&
+        typeof document !== 'undefined' &&
+        typeof document.getElementById === 'function' &&
+        typeof applyWhaleChanReactionDom === 'function'
+      ) {
+        const gcEl = document.getElementById('goal-companion');
+        const whaleEl = gcEl?.querySelector?.('.gc-svg-whale-chan');
+        if (gcEl && whaleEl) {
+          const baseFx = whaleEl.getAttribute?.('data-whale-base-state') || resolveCompanionFxState(gcEl.getAttribute?.('data-mood') || 'idle');
+          applyWhaleChanReactionDom(gcEl, baseFx, '', { pose: '', seq: 0, lockedSprite: null });
+        }
+      }
+    } else if (typeof syncWhaleChanAmbientTimer === 'function') {
+      const gcEl = typeof document !== 'undefined' && typeof document.getElementById === 'function' ? document.getElementById('goal-companion') : null;
+      const curMood = gcEl?.getAttribute?.('data-mood') || 'idle';
+      syncWhaleChanAmbientTimer(getGoalCompanionSkin(), resolveCompanionFxState(curMood));
     }
     if (typeof renderAppearanceSettingsCard === 'function') {
       renderAppearanceSettingsCard();
@@ -33138,6 +34061,16 @@
       if (typeof goalCompanionSelectedTrackKey !== 'undefined') {
         const curSelKey = String(goalCompanionSelectedTrackKey || '').trim();
         goalCompanionSelectedTrackKey = curSelKey === nextTrackKey ? null : nextTrackKey;
+      }
+      renderGoalCompanion(typeof lastSnap !== 'undefined' ? lastSnap : null);
+      return true;
+    }
+    if (action === 'toggle-tracks-collapse') {
+      if (typeof goalCompanionTracksCollapsed !== 'undefined') {
+        goalCompanionTracksCollapsed = !goalCompanionTracksCollapsed;
+        if (typeof writeGoalCompanionTracksCollapsedPref === 'function') {
+          writeGoalCompanionTracksCollapsedPref(goalCompanionTracksCollapsed);
+        }
       }
       renderGoalCompanion(typeof lastSnap !== 'undefined' ? lastSnap : null);
       return true;

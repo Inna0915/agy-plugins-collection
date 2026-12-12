@@ -404,7 +404,18 @@ app.page('/app.js', () =>
 );
 
 const WHALECHAN_ASSET_DIR = resolve(HERE, 'assets', 'whalechan');
-const WHALECHAN_ASSET_WHITELIST = new Set(['running.jpg', 'idle.jpg', 'warn.jpg']);
+const WHALECHAN_ASSET_WHITELIST = new Set([
+  'idle.jpg',
+  'idle_smug.jpg',
+  'idle_shy.jpg',
+  'idle_sleepy.jpg',
+  'running.jpg',
+  'running_explain.jpg',
+  'running_onigiri.jpg',
+  'warn.jpg',
+  'warn_aggrieved.jpg',
+  'warn_puffed.jpg',
+]);
 const whalechanAssetCache = new Map();
 
 export function serveWhalechanAsset(rawName) {

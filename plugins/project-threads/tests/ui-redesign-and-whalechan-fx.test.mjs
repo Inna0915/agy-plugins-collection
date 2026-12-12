@@ -157,8 +157,22 @@ function httpGetRaw(urlStr) {
   });
 }
 
-test('Whale-chan bundled assets: plaintext 256x256 JPEGs with valid FF D8 FF header and compact size', () => {
-  for (const name of ['running.jpg', 'idle.jpg', 'warn.jpg']) {
+const ALL_WHALECHAN_V3_ASSETS = [
+  'idle.jpg',
+  'idle_smug.jpg',
+  'idle_shy.jpg',
+  'idle_sleepy.jpg',
+  'running.jpg',
+  'running_explain.jpg',
+  'running_onigiri.jpg',
+  'warn.jpg',
+  'warn_aggrieved.jpg',
+  'warn_puffed.jpg',
+];
+
+test('Whale-chan bundled assets: all 10 plaintext 256x256 JPEGs with valid FF D8 FF header and compact size', () => {
+  assert.equal(ALL_WHALECHAN_V3_ASSETS.length, 10);
+  for (const name of ALL_WHALECHAN_V3_ASSETS) {
     const buf = readFileSync(join(WHALE_ASSETS_DIR, name));
     assert.ok(buf.length >= 10_000 && buf.length <= 40_000, `${name} size ${buf.length} should be 10KB-40KB`);
     assert.equal(buf[0], 0xff, `${name} must start with 0xFF (no encryption header)`);
@@ -319,7 +333,7 @@ process.on('SIGTERM', () => {
   });
 
   const base = `http://127.0.0.1:${port}`;
-  for (const name of ['running.jpg', 'idle.jpg', 'warn.jpg']) {
+  for (const name of ALL_WHALECHAN_V3_ASSETS) {
     const res = await httpGetRaw(`${base}/assets/whalechan/${name}`);
     assert.equal(res.status, 200, `GET /assets/whalechan/${name} must return 200`);
     assert.equal(res.headers['content-type'], 'image/jpeg');
@@ -870,6 +884,7 @@ function createWhalePokeDomHarness() {
       this._textContent = '';
       this.style = {};
       this.disabled = false;
+      this.hidden = false;
       this.title = '';
       this.src = '';
       this.alt = '';
@@ -923,6 +938,28 @@ function createWhalePokeDomHarness() {
     get parentElement() {
       return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null;
     }
+    get firstElementChild() {
+      return this.children[0] || null;
+    }
+    get nextElementSibling() {
+      if (!this.parentNode || !Array.isArray(this.parentNode.children)) return null;
+      const idx = this.parentNode.children.indexOf(this);
+      return idx >= 0 ? this.parentNode.children[idx + 1] || null : null;
+    }
+    get attributes() {
+      return [...this._attrs.entries()].map(([name, value]) => ({ name, value }));
+    }
+    replaceChildren(...nodes) {
+      this.children = [];
+      this._textContent = '';
+      for (const n of nodes) {
+        if (n && n.nodeType === 11 && Array.isArray(n.children)) {
+          for (const ch of [...n.children]) this.appendChild(ch);
+        } else if (n) {
+          this.appendChild(n);
+        }
+      }
+    }
     get textContent() {
       if (this.children.length === 0) return this._textContent;
       return this._textContent + this.children.map((c) => c.textContent).join('');
@@ -949,12 +986,20 @@ function createWhalePokeDomHarness() {
       for (const n of nodes) this.appendChild(n);
     }
     appendChild(child) {
+      if (child && child.nodeType === 11 && Array.isArray(child.children)) {
+        for (const ch of [...child.children]) this.appendChild(ch);
+        return child;
+      }
       if (child.parentNode) child.remove();
       child.parentNode = this;
       this.children.push(child);
       return child;
     }
     insertBefore(child, ref) {
+      if (child && child.nodeType === 11 && Array.isArray(child.children)) {
+        for (const ch of [...child.children]) this.insertBefore(ch, ref);
+        return child;
+      }
       if (child.parentNode) child.remove();
       child.parentNode = this;
       const idx = this.children.indexOf(ref);
@@ -990,6 +1035,7 @@ function createWhalePokeDomHarness() {
       else if (k === 'src') this.src = s;
       else if (k === 'alt') this.alt = s;
       else if (k === 'disabled') this.disabled = true;
+      else if (k === 'hidden') this.hidden = true;
     }
     getAttribute(k) {
       return this._attrs.has(k) ? this._attrs.get(k) : null;
@@ -998,6 +1044,7 @@ function createWhalePokeDomHarness() {
       this._attrs.delete(k);
       if (k === 'title') this.title = '';
       if (k === 'disabled') this.disabled = false;
+      if (k === 'hidden') this.hidden = false;
     }
     closest(sel) {
       let cur = this;
@@ -1143,6 +1190,11 @@ function createWhalePokeDomHarness() {
     createElement(tag) {
       return new MiniElement(tag, doc);
     },
+    createDocumentFragment() {
+      const frag = new MiniElement('#fragment', doc);
+      frag.nodeType = 11;
+      return frag;
+    },
     getElementById(id) {
       return byId.get(id) || null;
     },
@@ -1285,10 +1337,43 @@ test('Whale-chan v2 static hygiene: exact CSS rule blocks, 3-locale dialogue poo
   const pausedPokeBlock = cssNoComments.slice(pausedPokeIdx, cssNoComments.indexOf('}', pausedPokeIdx) + 1);
   assert.ok(pausedPokeBlock.includes(':root.pt-anim-paused .gc-poke-burst'), '.gc-poke-burst must be paused under :root.pt-anim-paused');
 
-  // 3-locale I18N symmetry & pool capacities (including waiting pool & zero-count-free fx running templates)
-  const i18nCtx = vm.createContext({ Math, Number, String, Boolean, Array, Object });
-  vm.runInContext(`${extractI18nLiteral(appJs)}\nglobalThis.__I18N = I18N;`, i18nCtx);
+  // Whale-chan v3 two-column hero CSS contracts (86x86 enlarged whale portrait, 72x72 <=420px, 58x58 non-whale, pointer alignment)
+  const heroSplitBlock = extractCssRuleBlock(cssNoComments, '.gc-hero-split {');
+  assert.match(heroSplitBlock, /display\s*:\s*grid\s*;/, '.gc-hero-split must use CSS grid');
+  assert.match(heroSplitBlock, /grid-template-columns\s*:\s*auto\s+minmax\(0,\s*1fr\)\s*;/, '.gc-hero-split must define auto + minmax(0, 1fr) two-column layout');
+  const heroWhaleAvatarBlock = extractCssRuleBlock(cssNoComments, '.gc-hero-split[data-fx="whale-chan"] > .gc-avatar-btn,');
+  assert.match(heroWhaleAvatarBlock, /width\s*:\s*86px\s*;/, 'Whale-chan portrait must enlarge to 86px');
+  assert.match(heroWhaleAvatarBlock, /height\s*:\s*86px\s*;/, 'Whale-chan portrait height must be 86px');
+  assert.match(heroWhaleAvatarBlock, /border-radius\s*:\s*16px\s*;/, 'Whale-chan portrait must have 16px border radius');
+  const heroOtherAvatarBlock = extractCssRuleBlock(cssNoComments, '.gc-hero-split:not([data-fx="whale-chan"]) > .gc-avatar-btn {');
+  assert.match(heroOtherAvatarBlock, /width\s*:\s*58px\s*;/, 'Non-whale FX presets stay balanced at 58px');
+  assert.match(heroOtherAvatarBlock, /height\s*:\s*58px\s*;/, 'Non-whale FX presets stay balanced at 58px');
+  assert.match(cssNoComments, /@media\s*\(max-width:\s*420px\)[\s\S]*?\.gc-hero-split\[data-fx="whale-chan"\]\s*>\s*\.gc-avatar-btn[\s\S]*?width\s*:\s*72px\s*;[\s\S]*?height\s*:\s*72px\s*;/, 'Narrow sidebar <=420px must converge Whale-chan portrait to 72x72');
+  const whalePointerBlock = extractCssRuleBlock(cssNoComments, '.goal-companion > .gc-speech-bubble[data-skin="whale-chan"]::before,');
+  assert.match(whalePointerBlock, /left\s*:\s*39px\s*;/, 'Whale-chan bubble pointer must align with 86px portrait center');
+
+  // 3-locale I18N symmetry + ja 10-expression dialogue pools (all 10 poses >= 4 lines = >= 40 pose lines + waiting + combo)
+  const whaleConstStart = appJs.indexOf('const GOAL_COMPANION_POKE_COMBO_WINDOW_MS = 3000;');
+  const whaleConstEnd = appJs.indexOf('function resolveCompanionFxState(', whaleConstStart);
+  assert.ok(whaleConstStart > 0 && whaleConstEnd > whaleConstStart, 'Missing Whale-chan constants block');
+  const i18nCtx = vm.createContext({ Math, Number, String, Boolean, Array, Object, Set });
+  vm.runInContext(
+    `${extractI18nLiteral(appJs)}\n${appJs.slice(whaleConstStart, whaleConstEnd)}\nglobalThis.__I18N = I18N;\nglobalThis.__JA = WHALE_CHAN_EXTRA_LOCALE_DIALOGUES.ja;`,
+    i18nCtx,
+  );
   const i18n = i18nCtx.__I18N;
+  const all10PoseKeys = [
+    'idle',
+    'idle_smug',
+    'idle_shy',
+    'idle_sleepy',
+    'running',
+    'running_explain',
+    'running_onigiri',
+    'warn',
+    'warn_aggrieved',
+    'warn_puffed',
+  ];
   for (const loc of ['en', 'zh-CN', 'zh-TW']) {
     const d = i18n[loc];
     assert.ok(d, `Missing locale ${loc}`);
@@ -1296,9 +1381,22 @@ test('Whale-chan v2 static hygiene: exact CSS rule blocks, 3-locale dialogue poo
     assert.ok(String(d.gcFxPokeTip || '').trim().length > 0, `${loc}.gcFxPokeTip required`);
     assert.ok(String(d.gcBubbleDismissAria || '').trim().length > 0, `${loc}.gcBubbleDismissAria required`);
     assert.ok(Array.isArray(d.gcSwitchingBubbleLines) && d.gcSwitchingBubbleLines.length >= 2, `${loc}.gcSwitchingBubbleLines >= 2 required`);
+    let poseLineTotal = 0;
+    for (const poseKey of all10PoseKeys) {
+      const lines = d.gcWhaleDialogues[poseKey];
+      assert.ok(Array.isArray(lines) && lines.length >= 4, `${loc}.gcWhaleDialogues.${poseKey} must have >= 4 lines`);
+      assert.ok(
+        lines.some((s) => !/\{(running|ready|waiting|total)\}/.test(String(s))),
+        `${loc}.gcWhaleDialogues.${poseKey} must include zero-count-free fallback`,
+      );
+      poseLineTotal += lines.length;
+    }
+    assert.ok(poseLineTotal >= 40, `${loc} total 10-pose Whale-chan lines must be >= 40, got ${poseLineTotal}`);
     assert.ok(d.gcWhaleDialogues.running.length >= 6, `${loc}.gcWhaleDialogues.running must have >= 6 lines`);
     assert.ok(d.gcWhaleDialogues.idle.length >= 6, `${loc}.gcWhaleDialogues.idle must have >= 6 lines`);
     assert.ok(d.gcWhaleDialogues.waiting.length >= 4, `${loc}.gcWhaleDialogues.waiting must have >= 4 lines`);
+    assert.ok(d.gcWhaleDialogues.waiting_aggrieved.length >= 4, `${loc}.gcWhaleDialogues.waiting_aggrieved must have >= 4 lines`);
+    assert.ok(d.gcWhaleDialogues.waiting_puffed.length >= 4, `${loc}.gcWhaleDialogues.waiting_puffed must have >= 4 lines`);
     assert.ok(d.gcWhaleDialogues.warn.length >= 4, `${loc}.gcWhaleDialogues.warn must have >= 4 lines`);
     assert.ok(d.gcWhaleDialogues.combo.length >= 5, `${loc}.gcWhaleDialogues.combo must have >= 5 lines`);
     for (const poolName of ['running', 'idle', 'waiting', 'warn', 'combo']) {
@@ -1310,6 +1408,17 @@ test('Whale-chan v2 static hygiene: exact CSS rule blocks, 3-locale dialogue poo
       `${loc}.gcFxPulseDialogues.running must include zero-count-free coordinator-only fallback`,
     );
   }
+  const jaDict = i18nCtx.__JA;
+  assert.ok(jaDict, 'Missing ja Whale-chan extra dialogue pack');
+  let jaPoseLineTotal = 0;
+  for (const poseKey of all10PoseKeys) {
+    const lines = jaDict[poseKey];
+    assert.ok(Array.isArray(lines) && lines.length >= 4, `ja.${poseKey} must have >= 4 lines`);
+    jaPoseLineTotal += lines.length;
+  }
+  assert.ok(jaPoseLineTotal >= 40, `ja total 10-pose Whale-chan lines must be >= 40, got ${jaPoseLineTotal}`);
+  assert.ok(jaDict.waiting.length >= 4 && jaDict.waiting_aggrieved.length >= 4 && jaDict.waiting_puffed.length >= 4);
+  assert.ok(jaDict.combo.length >= 5, 'ja.combo must have >= 5 lines');
 });
 
 test('Whale-chan v2 interactive VM: inline flow bubble slot, Settings click not hijacked, reaction order preserved across auto/manual close, stale scopeEpoch guard, full-rebuild sticker preservation, real refreshBoard poll, coordinatorLive.isRunning, unread vs decision, soft sync & a11y', async () => {
@@ -1410,7 +1519,9 @@ test('Whale-chan v2 interactive VM: inline flow bubble slot, Settings click not 
     'renderGoalCompanionPulseSvg',
     'renderGoalCompanionBotSvg',
     'resolveCompanionFxState',
+    'getWhaleChanAmbientPose',
     'resolveWhaleChanExpressionSprite',
+    'pickWhaleChanPose',
     'pickWhaleChanReaction',
     'getWhaleChanReactionStickerMarkup',
     'getWhaleChanOverlayMarkup',
@@ -1438,6 +1549,9 @@ test('Whale-chan v2 interactive VM: inline flow bubble slot, Settings click not 
     'removeGoalCompanionBubbleWithScrollComp',
     'renderGoalCompanionBubbleHtml',
     'applyWhaleChanReactionDom',
+    'stopWhaleChanAmbientTimer',
+    'stepWhaleChanAmbientPose',
+    'syncWhaleChanAmbientTimer',
     'syncGoalCompanionBubbleDom',
     'dismissGoalCompanionBubble',
     'getGoalCompanionPokeText',
@@ -1561,9 +1675,15 @@ test('Whale-chan v2 interactive VM: inline flow bubble slot, Settings click not 
     'let goalCompanionPokeIsCombo = false;',
     'let goalCompanionPokeComboOrder = 0;',
     'let goalCompanionPokeTimestamps = [];',
+    'let goalCompanionPokePose = "";',
     'let goalCompanionPokeReaction = "";',
     'let goalCompanionPokeReactionOrder = 0;',
     'let goalCompanionPokeLockedSprite = null;',
+    'let goalCompanionWhaleAmbientPose = "";',
+    'let goalCompanionWhaleAmbientBase = "";',
+    'let goalCompanionWhaleAmbientIdx = 0;',
+    'let goalCompanionWhaleAmbientTimer = null;',
+    'let goalCompanionWhaleSwapTimer = null;',
     'let lightPalette = "slate";',
     'const LIGHT_PALETTE_STORAGE_KEY = "apt.lightPalette";',
     'const LIGHT_PALETTES = ["slate", "warm"];',
@@ -1604,7 +1724,7 @@ test('Whale-chan v2 interactive VM: inline flow bubble slot, Settings click not 
     whaleConstsBlock,
     ...fnNames.map((fn) => extractBalancedFn(appJs, fn)),
     'const elDrawer = null; const elNewBtn = null; const elBoardBody = null; const elBoardScreen = { hidden: false }; const elThreadScreen = { hidden: true }; const loadProjectReports = () => {}; const loadMemory = () => {}; const renderBoard = (s) => renderGoalCompanion(s); const syncPanelMotionState = () => {}; const syncLiveDurationTimer = () => {}; const scheduleNextBoardPoll = () => {};',
-    'globalThis.__API = { I18N, WHALE_CHAN_EXPRESSION_TABLE, WHALE_CHAN_OPTIONAL_ASSETS, resolveWhaleChanExpressionSprite, computeGoalCompanionState, renderGoalCompanion, triggerGoalCompanionPoke, dismissGoalCompanionBubble, resetGoalCompanionInteraction, resetGoalCompanionState, setGoalCompanionSkin, setMotionPreference, setLightPalette, openGoalCompanionSkinPopover, renderAppearanceSettingsCard, bindAppearanceSettingsEvents, handleGoalCompanionAction, switchBoardTab, refreshBoard, setPollStateData, setScopeEpochs: (cur, snapEp) => { scopeEpoch = cur; lastSnapScopeEpoch = snapEp; }, setSnap: (s) => { lastSnap = s; lastSnapScopeEpoch = scopeEpoch; }, setMotion: (m) => { motionPreference = m; }, getState: () => ({ skin: goalCompanionSkin, motion: motionPreference, palette: lightPalette, pokeActive: goalCompanionPokeActive, reaction: goalCompanionPokeReaction, reactionOrder: goalCompanionPokeReactionOrder, comboCount: goalCompanionPokeComboCount, bubbleText: goalCompanionPokeBubbleText, bubblePool: goalCompanionPokeBubblePool, popOpen: goalCompanionSkinPopoverOpen }) };',
+    'globalThis.__API = { I18N, WHALE_CHAN_BUNDLED_ASSETS, WHALE_CHAN_STATE_POOLS, WHALE_CHAN_CLICK_POOLS, WHALE_CHAN_EXPRESSION_TABLE, WHALE_CHAN_OPTIONAL_ASSETS, WHALE_CHAN_EXTRA_LOCALE_DIALOGUES, resolveWhaleChanExpressionSprite, pickGoalCompanionDialogue, stepWhaleChanAmbientPose, computeGoalCompanionState, renderGoalCompanion, triggerGoalCompanionPoke, dismissGoalCompanionBubble, resetGoalCompanionInteraction, resetGoalCompanionState, setGoalCompanionSkin, setMotionPreference, setLightPalette, openGoalCompanionSkinPopover, renderAppearanceSettingsCard, bindAppearanceSettingsEvents, handleGoalCompanionAction, switchBoardTab, refreshBoard, setPollStateData, setScopeEpochs: (cur, snapEp) => { scopeEpoch = cur; lastSnapScopeEpoch = snapEp; }, setSnap: (s) => { lastSnap = s; lastSnapScopeEpoch = scopeEpoch; }, setMotion: (m) => { motionPreference = m; }, getState: () => ({ skin: goalCompanionSkin, motion: motionPreference, palette: lightPalette, pokeActive: goalCompanionPokeActive, pose: goalCompanionPokePose, ambientPose: goalCompanionWhaleAmbientPose, reaction: goalCompanionPokeReaction, reactionOrder: goalCompanionPokeReactionOrder, comboCount: goalCompanionPokeComboCount, bubbleText: goalCompanionPokeBubbleText, bubblePool: goalCompanionPokeBubblePool, popOpen: goalCompanionSkinPopoverOpen }) };',
   ].join('\n\n');
 
   const FakeDate = Object.assign(function FakeDate(...a) { return new Date(...a); }, {
@@ -1673,18 +1793,19 @@ test('Whale-chan v2 interactive VM: inline flow bubble slot, Settings click not 
     tasks: [],
   });
 
-  // 1. Expression extension slot: zero 404 fallback + seamless optional asset activation
+  // 1. Complete 10-sprite resolution: all 10 bundled poses resolve to distinct dedicated assets + legacy aliases
+  for (const pose of ['idle', 'idle_smug', 'idle_shy', 'idle_sleepy', 'running', 'running_explain', 'running_onigiri', 'warn', 'warn_aggrieved', 'warn_puffed']) {
+    const res = api.resolveWhaleChanExpressionSprite(pose, 'idle');
+    assert.equal(res.pose, pose);
+    assert.equal(res.src, `/assets/whalechan/${pose}.jpg`);
+    assert.equal(res.isDedicated, true);
+  }
   assert.equal(api.resolveWhaleChanExpressionSprite('happy', 'running').src, '/assets/whalechan/idle.jpg');
-  assert.equal(api.resolveWhaleChanExpressionSprite('shy', 'running').src, '/assets/whalechan/running.jpg');
-  assert.equal(api.resolveWhaleChanExpressionSprite('proud', 'idle').src, '/assets/whalechan/running.jpg');
-  assert.equal(api.resolveWhaleChanExpressionSprite('puffed', 'running').src, '/assets/whalechan/warn.jpg');
-  api.WHALE_CHAN_OPTIONAL_ASSETS.add('shy.jpg');
-  const dedicatedShy = api.resolveWhaleChanExpressionSprite('shy', 'running');
-  assert.equal(dedicatedShy.src, '/assets/whalechan/shy.jpg');
-  assert.equal(dedicatedShy.isDedicated, true);
-  api.WHALE_CHAN_OPTIONAL_ASSETS.delete('shy.jpg');
+  assert.equal(api.resolveWhaleChanExpressionSprite('shy', 'running').src, '/assets/whalechan/idle_shy.jpg');
+  assert.equal(api.resolveWhaleChanExpressionSprite('proud', 'idle').src, '/assets/whalechan/idle_smug.jpg');
+  assert.equal(api.resolveWhaleChanExpressionSprite('puffed', 'running').src, '/assets/whalechan/warn_puffed.jpg');
 
-  // 2. Render running state on whale-chan; avatar click & Shift+click NEVER switch skin
+  // 2. Render running state on whale-chan (two-column hero); avatar click & Shift+click NEVER switch skin and cycle all 3 distinct running sprites
   const runSnap1 = makeRunningSnap(3, 'Editing app.js');
   api.setSnap(runSnap1);
   api.renderGoalCompanion(runSnap1);
@@ -1692,47 +1813,58 @@ test('Whale-chan v2 interactive VM: inline flow bubble slot, Settings click not 
   const skinBtn = () => goalCompanion.querySelector('.gc-skin-btn');
   assert.equal(avatarBtn().getAttribute('data-companion-action'), 'poke');
   assert.equal(avatarBtn().getAttribute('title'), api.I18N['zh-CN'].gcWhalePokeTip);
+  assert.equal(goalCompanion.querySelector('.gc-whale-img').getAttribute('src'), '/assets/whalechan/running.jpg');
 
+  // Click 1 in running -> running_explain.jpg (eureka + running_explain dialogue)
   avatarBtn().click();
   assert.equal(api.getState().skin, 'whale-chan', 'Click on Whale-chan avatar must NEVER switch skin');
   const runBubble1 = goalCompanion.querySelector('.gc-speech-bubble');
   assert.ok(runBubble1, 'Clicking Whale-chan must show speech bubble');
   assert.equal(runBubble1.getAttribute('data-pool'), 'running');
+  assert.equal(runBubble1.getAttribute('data-pose'), 'running_explain');
   assert.ok(runBubble1.textContent.includes('2'), `Running bubble must interpolate live running count (got: ${runBubble1.textContent})`);
-  assert.equal(api.getState().reaction, 'proud');
-  assert.equal(avatarBtn().classList.contains('whale-poke-proud'), true);
-  assert.ok(goalCompanion.querySelector('.gc-whale-reaction-sticker.is-reaction-proud'));
+  assert.equal(api.getState().pose, 'running_explain');
+  assert.equal(api.getState().reaction, 'eureka');
+  assert.equal(goalCompanion.querySelector('.gc-whale-img').getAttribute('src'), '/assets/whalechan/running_explain.jpg');
+  assert.equal(avatarBtn().classList.contains('whale-poke-hop'), true);
+  assert.ok(goalCompanion.querySelector('.gc-whale-reaction-sticker.is-reaction-eureka'));
 
-  // Shift+click on avatar also NEVER switches skin, and triggers next distinct line + shy blush
-  advanceTimers(3200); // expire combo window (>3s) before next click
+  // Click 2 (>3s) with Shift+click -> running_onigiri.jpg (happy + running_onigiri dialogue, NEVER switches skin)
+  advanceTimers(3200);
   avatarBtn().click({ shiftKey: true });
   assert.equal(api.getState().skin, 'whale-chan', 'Shift+click on avatar must NEVER switch skin');
   const runBubble2 = goalCompanion.querySelector('.gc-speech-bubble');
   assert.ok(runBubble2);
-  assert.notEqual(runBubble2.textContent, runBubble1.textContent, 'Adjacent clicks in same pool must never repeat identical line');
-  assert.equal(api.getState().reaction, 'shy');
-  assert.ok(goalCompanion.querySelector('.gc-whale-blush'), 'Shy reaction must show anime pink blush overlay');
-  assert.ok(goalCompanion.querySelector('.gc-whale-reaction-sticker.is-reaction-shy'));
-
-  // 3rd non-combo poke in running -> happy reaction briefly shows idle.jpg + hop + hearts/sparkle sticker
-  advanceTimers(3200);
-  avatarBtn().click();
+  assert.notEqual(runBubble2.textContent, runBubble1.textContent, 'Adjacent clicks must never repeat identical line');
+  assert.equal(api.getState().pose, 'running_onigiri');
   assert.equal(api.getState().reaction, 'happy');
-  assert.equal(goalCompanion.querySelector('.gc-whale-img').getAttribute('src'), '/assets/whalechan/idle.jpg');
+  assert.equal(goalCompanion.querySelector('.gc-whale-img').getAttribute('src'), '/assets/whalechan/running_onigiri.jpg');
   assert.ok(goalCompanion.querySelector('.gc-whale-reaction-sticker.is-reaction-happy'));
 
-  // Verify strict zero-adjacent-repeat across 12 consecutive pokes in running pool
+  // Click 3 (>3s) -> running.jpg (proud + running dialogue)
+  advanceTimers(3200);
+  avatarBtn().click();
+  assert.equal(api.getState().pose, 'running');
+  assert.equal(api.getState().reaction, 'proud');
+  assert.equal(goalCompanion.querySelector('.gc-whale-img').getAttribute('src'), '/assets/whalechan/running.jpg');
+  assert.ok(goalCompanion.querySelector('.gc-whale-reaction-sticker.is-reaction-proud'));
+
+  // Verify strict zero-adjacent-repeat across 12 consecutive pokes & distinct real image swaps in running pool
   let prevRunLine = goalCompanion.querySelector('.gc-speech-bubble').textContent;
+  let prevRunSrc = goalCompanion.querySelector('.gc-whale-img').getAttribute('src');
   for (let i = 0; i < 12; i += 1) {
     advanceTimers(3200);
     avatarBtn().click();
     const curLine = goalCompanion.querySelector('.gc-speech-bubble').textContent;
+    const curSrc = goalCompanion.querySelector('.gc-whale-img').getAttribute('src');
     assert.notEqual(curLine, prevRunLine, `Running pool repeated line on iteration ${i}: ${curLine}`);
+    assert.notEqual(curSrc, prevRunSrc, `Adjacent clicks must always switch to a distinct real sprite on iteration ${i}`);
     prevRunLine = curLine;
+    prevRunSrc = curSrc;
   }
 
-  // 3. 3-second combo (>= 3 clicks) Easter egg -> warn.jpg + whale-poke-shake + steam/! sticker + combo pool
-  advanceTimers(4000); // clean slate
+  // 3. 3-second combo (>= 3 clicks) Easter egg -> warn_puffed.jpg + whale-poke-shake + steam/! sticker + combo pool
+  advanceTimers(7200); // full 7s dwell expiry -> clean slate
   assert.equal(goalCompanion.querySelector('.gc-speech-bubble'), null);
   assert.equal(goalCompanion.querySelector('.gc-whale-img').getAttribute('src'), '/assets/whalechan/running.jpg');
   avatarBtn().click();
@@ -1741,41 +1873,47 @@ test('Whale-chan v2 interactive VM: inline flow bubble slot, Settings click not 
   advanceTimers(400);
   avatarBtn().click(); // 3rd click within 800ms <= 3000ms
   assert.equal(api.getState().comboCount, 3);
+  assert.equal(api.getState().pose, 'warn_puffed');
   assert.equal(api.getState().reaction, 'puffed');
   const whaleRoot = goalCompanion.querySelector('.gc-svg-whale-chan');
+  assert.equal(whaleRoot.getAttribute('data-whale-pose'), 'warn_puffed');
   assert.equal(whaleRoot.getAttribute('data-whale-reaction'), 'puffed');
   assert.equal(whaleRoot.getAttribute('data-whale-state'), 'warn');
-  assert.equal(goalCompanion.querySelector('.gc-whale-img').getAttribute('src'), '/assets/whalechan/warn.jpg');
+  assert.equal(goalCompanion.querySelector('.gc-whale-img').getAttribute('src'), '/assets/whalechan/warn_puffed.jpg');
+  assert.ok(goalCompanion.querySelector('.gc-whale-blush'), 'Puffed combo reaction shows blush overlay');
   assert.ok(goalCompanion.querySelector('.gc-whale-reaction-sticker.is-reaction-puffed'));
   assert.ok(goalCompanion.querySelector('.gc-poke-burst'));
   const comboBubble3 = goalCompanion.querySelector('.gc-speech-bubble');
   assert.equal(comboBubble3.getAttribute('data-pool'), 'combo');
+  assert.equal(comboBubble3.getAttribute('data-pose'), 'warn_puffed');
   assert.ok(api.I18N['zh-CN'].gcWhaleDialogues.combo.includes(comboBubble3.textContent));
 
   // 4th click within 3s stays in combo Easter egg and picks a DIFFERENT combo line
   advanceTimers(300);
   avatarBtn().click();
   assert.equal(api.getState().comboCount, 4);
+  assert.equal(api.getState().pose, 'warn_puffed');
   assert.equal(api.getState().reaction, 'puffed');
   const comboBubble4 = goalCompanion.querySelector('.gc-speech-bubble');
   assert.equal(comboBubble4.getAttribute('data-pool'), 'combo');
   assert.notEqual(comboBubble4.textContent, comboBubble3.textContent, 'Adjacent combo pokes must not repeat');
 
-  // 4. Real refreshBoard(false, { fromPoll: true }) 3.5s poll during active bubble must NOT wipe, recreate, or flicker the bubble!
+  // 4. Full 7000ms pose dwell + real refreshBoard(fromPoll:true) at 3500ms must preserve exact bubble DOM node AND clicked sprite!
   const bubbleNodeBeforePoll = goalCompanion.querySelector('.gc-speech-bubble');
   const updatedRunningSnap = makeRunningSnap(7, 'Running tests');
   api.setPollStateData(updatedRunningSnap);
   advanceTimers(3500);
   await api.refreshBoard(false, { fromPoll: true });
   assert.ok(goalCompanion.querySelector('.gc-speech-bubble') === bubbleNodeBeforePoll, 'Real refreshBoard(fromPoll:true) at 3500ms must preserve exact active bubble DOM node without flicker');
-  assert.equal(goalCompanion.querySelector('.gc-whale-img').getAttribute('src'), '/assets/whalechan/warn.jpg', 'Active reaction sprite must survive poll');
+  assert.equal(goalCompanion.querySelector('.gc-whale-img').getAttribute('src'), '/assets/whalechan/warn_puffed.jpg', 'Active reaction sprite must stay locked throughout 7s bubble dwell');
   assert.equal(goalCompanion.querySelector('.gc-pct').textContent, '56%', 'Real progress telemetry still updates in place during poll (14/25 = 56%)');
 
-  // Auto fade-out at 3580ms (.is-leaving) and full cleanup & smooth restore at 3800ms
-  advanceTimers(100); // 3600ms since poke #4
+  // Auto fade-out at 6780ms (.is-leaving) and full cleanup & smooth restore at 7000ms
+  advanceTimers(3300); // 6800ms since poke #4 (6780..7000ms leaving window)
   assert.equal(goalCompanion.querySelector('.gc-speech-bubble')?.classList.contains('is-leaving'), true);
-  advanceTimers(260); // 3860ms > 3800ms
-  assert.equal(goalCompanion.querySelector('.gc-speech-bubble'), null, 'Bubble must auto-dismiss after 3.8s');
+  assert.equal(goalCompanion.querySelector('.gc-whale-img').getAttribute('src'), '/assets/whalechan/warn_puffed.jpg', 'Sprite stays locked until bubble closes');
+  advanceTimers(260); // 7060ms > 7000ms
+  assert.equal(goalCompanion.querySelector('.gc-speech-bubble'), null, 'Bubble must auto-dismiss after 7s');
   assert.equal(api.getState().pokeActive, false);
   assert.equal(goalCompanion.querySelector('.gc-whale-img').getAttribute('src'), '/assets/whalechan/running.jpg', 'Whale-chan must smoothly restore to live state sprite');
   assert.equal(goalCompanion.querySelector('.gc-whale-reaction-sticker'), null);
@@ -1789,24 +1927,54 @@ test('Whale-chan v2 interactive VM: inline flow bubble slot, Settings click not 
   assert.equal(goalCompanion.querySelector('.gc-speech-bubble'), null, 'Clicking bubble must dismiss immediately');
   assert.equal(api.getState().pokeActive, false);
 
-  // 6. Idle & Warn states trigger respective pools with live {ready} and {total} interpolation
+  // 6. Idle (all 4 real sprites) & Warn (all 3 real sprites) full pool cycling + pose-matched dialogues
   const idleSnap = makeIdleSnap();
+  api.resetGoalCompanionInteraction({ restoreDom: true, resetOrder: true });
   api.setSnap(idleSnap);
   api.renderGoalCompanion(idleSnap);
-  avatarBtn().click();
-  const idleBubble = goalCompanion.querySelector('.gc-speech-bubble');
-  assert.equal(idleBubble.getAttribute('data-pool'), 'idle');
-  assert.ok(idleBubble.textContent.includes('3'), `Idle bubble must interpolate live ready count (got: ${idleBubble.textContent})`);
-  idleBubble.click();
+  assert.equal(goalCompanion.querySelector('.gc-whale-img').getAttribute('src'), '/assets/whalechan/idle.jpg');
+  const idleVisitedPoses = [];
+  const idleVisitedSrcs = [];
+  for (let i = 0; i < 4; i += 1) {
+    if (i > 0) advanceTimers(3200);
+    avatarBtn().click();
+    const b = goalCompanion.querySelector('.gc-speech-bubble');
+    assert.equal(b.getAttribute('data-pool'), 'idle');
+    idleVisitedPoses.push(api.getState().pose);
+    idleVisitedSrcs.push(goalCompanion.querySelector('.gc-whale-img').getAttribute('src'));
+    if (i === 0) assert.ok(b.textContent.includes('3'), `Idle bubble 1 must interpolate live ready count (got: ${b.textContent})`);
+    if (i === 1) assert.ok(goalCompanion.querySelector('.gc-whale-blush'), 'idle_shy must render blush overlay');
+  }
+  assert.deepEqual(idleVisitedPoses, ['idle_smug', 'idle_shy', 'idle_sleepy', 'idle'], 'Idle clicks must cycle all 4 distinct poses');
+  assert.deepEqual(
+    idleVisitedSrcs,
+    ['/assets/whalechan/idle_smug.jpg', '/assets/whalechan/idle_shy.jpg', '/assets/whalechan/idle_sleepy.jpg', '/assets/whalechan/idle.jpg'],
+    'Idle clicks must swap all 4 real sprite files',
+  );
+  goalCompanion.querySelector('.gc-speech-bubble').click();
 
   const warnSnap = makeWarnSnap();
+  api.resetGoalCompanionInteraction({ restoreDom: true, resetOrder: true });
   api.setSnap(warnSnap);
   api.renderGoalCompanion(warnSnap);
-  avatarBtn().click();
-  const warnBubble = goalCompanion.querySelector('.gc-speech-bubble');
-  assert.equal(warnBubble.getAttribute('data-pool'), 'warn');
-  assert.ok(warnBubble.textContent.includes('2'), `Warn bubble must interpolate live total count (got: ${warnBubble.textContent})`);
   assert.equal(goalCompanion.querySelector('.gc-whale-img').getAttribute('src'), '/assets/whalechan/warn.jpg');
+  const warnVisitedPoses = [];
+  const warnVisitedSrcs = [];
+  for (let i = 0; i < 3; i += 1) {
+    if (i > 0) advanceTimers(3200);
+    avatarBtn().click();
+    const b = goalCompanion.querySelector('.gc-speech-bubble');
+    assert.equal(b.getAttribute('data-pool'), 'warn');
+    warnVisitedPoses.push(api.getState().pose);
+    warnVisitedSrcs.push(goalCompanion.querySelector('.gc-whale-img').getAttribute('src'));
+    if (i === 0) assert.ok(b.textContent.includes('2'), `Warn bubble 1 must interpolate live total count (got: ${b.textContent})`);
+  }
+  assert.deepEqual(warnVisitedPoses, ['warn_aggrieved', 'warn_puffed', 'warn'], 'Warn clicks must cycle all 3 distinct poses');
+  assert.deepEqual(
+    warnVisitedSrcs,
+    ['/assets/whalechan/warn_aggrieved.jpg', '/assets/whalechan/warn_puffed.jpg', '/assets/whalechan/warn.jpg'],
+    'Warn clicks must swap all 3 real sprite files',
+  );
 
   // 7. Skin pill popover & Settings skin switch still work and clear previous bubble; other skins never switch on avatar click
   skinBtn().click();
@@ -1862,56 +2030,60 @@ test('Whale-chan v2 interactive VM: inline flow bubble slot, Settings click not 
   warmPalBtn.click();
   assert.equal(api.getState().palette, 'warm', 'Clicking Settings Warm Paper palette button still works');
 
-  // 9. P2-1: Soft mode fade-out timing sync (360ms leaving window: 3440ms -> 3800ms)
+  // 9. P2-1: Soft mode fade-out timing sync (360ms leaving window: 6640ms -> 7000ms)
   api.setGoalCompanionSkin('whale-chan');
   avatarBtn().click();
-  advanceTimers(3460);
-  assert.equal(goalCompanion.querySelector('.gc-speech-bubble')?.classList.contains('is-leaving'), true, 'Soft mode enters .is-leaving at 3440ms (3800 - 360)');
-  advanceTimers(240); // 3700ms < 3800ms -> still visible during 360ms fade
+  advanceTimers(6660);
+  assert.equal(goalCompanion.querySelector('.gc-speech-bubble')?.classList.contains('is-leaving'), true, 'Soft mode enters .is-leaving at 6640ms (7000 - 360)');
+  advanceTimers(240); // 6900ms < 7000ms -> still visible during 360ms fade
   assert.ok(goalCompanion.querySelector('.gc-speech-bubble'), 'Soft mode must not cut off 360ms fade prematurely at 220ms');
-  advanceTimers(150); // 3850ms > 3800ms
+  advanceTimers(150); // 7050ms > 7000ms
   assert.equal(goalCompanion.querySelector('.gc-speech-bubble'), null);
   api.setMotionPreference('normal');
 
-  // 10. P0-2: Inline flow speech bubble slot sits directly between .gc-top and .gc-prog-row (zero overlap with .gc-focus-btn / #goal-coord-usage / #goal-title, zero top-clip at 360/420/540px)
+  // 10. Two-column Hero Split DOM + docked full-width speech bubble immediately below .gc-hero-split (zero occlusion)
   api.setSnap(runSnap1);
   api.renderGoalCompanion(runSnap1);
   assert.equal(goalCompanion.querySelector('.gc-speech-bubble'), null, 'Closed inline bubble occupies zero DOM nodes');
+  const heroSplitNode = goalCompanion.querySelector('.gc-hero-split');
+  assert.ok(heroSplitNode, 'Two-column .gc-hero-split container must render');
+  assert.equal(heroSplitNode.getAttribute('data-fx'), 'whale-chan');
+  const heroMainNode = heroSplitNode.querySelector('.gc-hero-main');
+  assert.ok(heroMainNode, 'Right column .gc-hero-main must stack .gc-top + .gc-prog-row');
+  assert.ok(heroSplitNode.children[0] === avatarBtn(), 'Left column of .gc-hero-split must be .gc-avatar-btn');
+  assert.ok(heroMainNode.querySelector('.gc-top') && heroMainNode.querySelector('.gc-prog-row'), 'Right column must hold both title/controls (.gc-top) and segmented progress (.gc-prog-row)');
   avatarBtn().click();
   const inlineBubble = goalCompanion.querySelector('.gc-speech-bubble');
   assert.ok(inlineBubble, 'Inline flow bubble must mount inside #goal-companion');
   assert.equal(inlineBubble.getAttribute('data-layout'), 'inline');
-  assert.equal(inlineBubble.parentNode, goalCompanion, 'Bubble must be a direct flow child of #goal-companion (never floating inside .gc-top over .gc-focus-btn)');
-  const topNode = goalCompanion.querySelector('.gc-top');
-  const progNode = goalCompanion.querySelector('.gc-prog-row');
-  const topIdx = goalCompanion.children.indexOf(topNode);
+  assert.equal(inlineBubble.parentNode, goalCompanion, 'Bubble must be a direct flow child of #goal-companion');
+  const heroIdx = goalCompanion.children.indexOf(heroSplitNode);
   const bubbleIdx = goalCompanion.children.indexOf(inlineBubble);
-  const progIdx = goalCompanion.children.indexOf(progNode);
-  assert.ok(topIdx >= 0 && bubbleIdx === topIdx + 1 && progIdx === bubbleIdx + 1, `Inline bubble must sit strictly between .gc-top and .gc-prog-row (got top=${topIdx}, bubble=${bubbleIdx}, prog=${progIdx})`);
-  assert.equal(topNode.querySelector('.gc-speech-bubble'), null, 'Bubble must NOT live inside .gc-top overlay');
+  assert.ok(heroIdx >= 0 && bubbleIdx === heroIdx + 1, `Inline bubble must sit strictly right after .gc-hero-split (got hero=${heroIdx}, bubble=${bubbleIdx})`);
+  assert.equal(heroSplitNode.querySelector('.gc-speech-bubble'), null, 'Bubble must NOT live inside .gc-hero-split overlay');
   inlineBubble.click();
   assert.equal(goalCompanion.querySelector('.gc-speech-bubble'), null);
 
-  // 10b. Reaction order rotation MUST persist across BOTH 3.8s auto-dismiss AND manual click dismiss (proud -> shy -> happy)
+  // 10b. Pose rotation order MUST persist across BOTH 7s auto-dismiss AND manual click dismiss (running_explain -> running_onigiri -> running)
   api.resetGoalCompanionInteraction({ restoreDom: true, resetOrder: true });
   api.renderGoalCompanion(runSnap1);
-  const autoReactions = [];
+  const autoPoses = [];
   for (let i = 0; i < 3; i += 1) {
     avatarBtn().click();
-    autoReactions.push(api.getState().reaction);
-    advanceTimers(3900); // auto-expire!
+    autoPoses.push(api.getState().pose);
+    advanceTimers(7100); // auto-expire!
     assert.equal(goalCompanion.querySelector('.gc-speech-bubble'), null);
   }
-  assert.deepEqual(autoReactions, ['proud', 'shy', 'happy'], '3.8s auto-dismiss must preserve reaction rotation order (proud -> shy -> happy)');
+  assert.deepEqual(autoPoses, ['running_explain', 'running_onigiri', 'running'], '7s auto-dismiss must preserve pose rotation order');
 
-  const manualReactions = [];
+  const manualPoses = [];
   for (let i = 0; i < 3; i += 1) {
     avatarBtn().click();
-    manualReactions.push(api.getState().reaction);
+    manualPoses.push(api.getState().pose);
     goalCompanion.querySelector('.gc-speech-bubble').click(); // manual close!
     assert.equal(goalCompanion.querySelector('.gc-speech-bubble'), null);
   }
-  assert.deepEqual(manualReactions, ['proud', 'shy', 'happy'], 'Manual bubble dismiss must preserve reaction rotation order (proud -> shy -> happy)');
+  assert.deepEqual(manualPoses, ['running_explain', 'running_onigiri', 'running'], 'Manual bubble dismiss must preserve pose rotation order');
 
   // 11. P1-1: Lifecycle resets on Coordinator switch, Tab switch (Reports), and Cross-Project delayed-snapshot reset
   api.setSnap(runSnap1);
@@ -1945,7 +2117,7 @@ test('Whale-chan v2 interactive VM: inline flow bubble slot, Settings click not 
   avatarBtn().click();
   advanceTimers(200);
   avatarBtn().click();
-  assert.equal(goalCompanion.querySelector('.gc-whale-img').getAttribute('src'), '/assets/whalechan/warn.jpg');
+  assert.equal(goalCompanion.querySelector('.gc-whale-img').getAttribute('src'), '/assets/whalechan/warn_puffed.jpg');
   assert.equal(goalCompanion.getAttribute('data-poked'), '1');
   api.resetGoalCompanionState();
   assert.equal(goalCompanion.querySelector('.gc-speech-bubble'), null, 'Project reset must immediately remove bubble');
@@ -1971,46 +2143,47 @@ test('Whale-chan v2 interactive VM: inline flow bubble slot, Settings click not 
   assert.ok(switchingBubble, 'Clicking during workspace switch shows neutral switching bubble');
   assert.equal(switchingBubble.getAttribute('data-pool'), 'switching', 'Stale scopeEpoch must route to neutral switching pool');
   assert.equal(switchingBubble.textContent.includes('3'), false, `Must NEVER leak old project 3 running threads (got: ${switchingBubble.textContent})`);
-  advanceTimers(3900); // even if /api/state still hasn't returned, bubble auto-cleans at 3.8s!
+  advanceTimers(7100); // even if /api/state still hasn't returned, bubble auto-cleans after 7s!
   assert.equal(goalCompanion.querySelector('.gc-speech-bubble'), null);
   api.setScopeEpochs(2, 2);
 
-  // 12. P1-2: shy reaction locks sprite across mid-bubble state change + full DOM rebuild at 200ms preserves bubble AND still-visible sticker/blush (incl. data-motion="off")
+  // 12. P1-2: idle_shy pose locks sprite across mid-bubble state change + full DOM rebuild at 200ms preserves bubble AND still-visible sticker/blush
   api.resetGoalCompanionInteraction({ restoreDom: true, resetOrder: true });
-  api.setSnap(runSnap1);
-  api.renderGoalCompanion(runSnap1);
-  avatarBtn().click(); // proud
+  api.setSnap(idleSnap);
+  api.renderGoalCompanion(idleSnap);
+  avatarBtn().click(); // idle_smug
   advanceTimers(3200);
-  avatarBtn().click(); // shy (locked to running.jpg!)
+  avatarBtn().click(); // idle_shy (locked to idle_shy.jpg + blush!)
+  assert.equal(api.getState().pose, 'idle_shy');
   assert.equal(api.getState().reaction, 'shy');
-  assert.equal(goalCompanion.querySelector('.gc-whale-img').getAttribute('src'), '/assets/whalechan/running.jpg');
-  const bubbleBeforeIdleChange = goalCompanion.querySelector('.gc-speech-bubble');
+  assert.equal(goalCompanion.querySelector('.gc-whale-img').getAttribute('src'), '/assets/whalechan/idle_shy.jpg');
+  const bubbleBeforeRunChange = goalCompanion.querySelector('.gc-speech-bubble');
   const stickerBeforeRebuild = goalCompanion.querySelector('.gc-whale-reaction-sticker');
   const blushBeforeRebuild = goalCompanion.querySelector('.gc-whale-blush');
   assert.ok(stickerBeforeRebuild && blushBeforeRebuild);
-  advanceTimers(200); // 200ms into active shy reaction!
-  // Snapshot transitions to idle mid-shy -> portrait MUST stay locked to running.jpg!
-  api.setSnap(idleSnap);
-  api.renderGoalCompanion(idleSnap);
-  assert.equal(goalCompanion.querySelector('.gc-whale-img').getAttribute('src'), '/assets/whalechan/running.jpg', 'shy locked sprite must not switch mid-bubble on snapshot change');
-  assert.equal(goalCompanion.querySelector('.gc-svg-whale-chan').getAttribute('data-whale-base-state'), 'idle');
+  advanceTimers(200); // 200ms into active idle_shy reaction!
+  // Snapshot transitions to running mid-shy -> portrait MUST stay locked to idle_shy.jpg!
+  api.setSnap(runSnap1);
+  api.renderGoalCompanion(runSnap1);
+  assert.equal(goalCompanion.querySelector('.gc-whale-img').getAttribute('src'), '/assets/whalechan/idle_shy.jpg', 'idle_shy locked sprite must not switch mid-bubble on snapshot change');
+  assert.equal(goalCompanion.querySelector('.gc-svg-whale-chan').getAttribute('data-whale-base-state'), 'running');
   // Force full DOM rebuild at 200ms (remove .gc-prog-label so patchGoalCompanionInPlace returns null)
   goalCompanion.querySelector('.gc-prog-label').remove();
-  const idleSnap2 = { ...idleSnap, currentBranch: 'main' };
-  api.setSnap(idleSnap2);
-  api.renderGoalCompanion(idleSnap2);
+  const runSnap2 = { ...runSnap1, currentBranch: 'main' };
+  api.setSnap(runSnap2);
+  api.renderGoalCompanion(runSnap2);
   const bubbleAfterRebuild = goalCompanion.querySelector('.gc-speech-bubble');
-  assert.ok(bubbleAfterRebuild === bubbleBeforeIdleChange, 'Full rebuild must preserve existing bubble node');
+  assert.ok(bubbleAfterRebuild === bubbleBeforeRunChange, 'Full rebuild must preserve existing bubble node');
   assert.equal(bubbleAfterRebuild.classList.contains('is-settled'), true, 'Rebuilt bubble must carry .is-settled to prevent entrance replay');
   const stickerAfterRebuild = goalCompanion.querySelector('.gc-whale-reaction-sticker');
   assert.ok(stickerAfterRebuild === stickerBeforeRebuild, 'Full rebuild at 200ms must preserve active sticker node without hiding it');
   assert.equal(stickerAfterRebuild.classList.contains('is-settled'), true, 'Re-attached sticker must carry .is-settled to prevent entrance animation replay');
   assert.ok(goalCompanion.querySelector('.gc-whale-blush') === blushBeforeRebuild, 'Full rebuild at 200ms must preserve blush node');
-  assert.equal(goalCompanion.querySelector('.gc-whale-img').getAttribute('src'), '/assets/whalechan/running.jpg', 'Full rebuild preserves shy locked sprite');
-  // After 3.8s expiry, restores smoothly to latest real idle.jpg!
-  advanceTimers(3900);
+  assert.equal(goalCompanion.querySelector('.gc-whale-img').getAttribute('src'), '/assets/whalechan/idle_shy.jpg', 'Full rebuild preserves idle_shy locked sprite');
+  // After 7s expiry, restores smoothly to latest real running.jpg!
+  advanceTimers(7100);
   assert.equal(goalCompanion.querySelector('.gc-speech-bubble'), null);
-  assert.equal(goalCompanion.querySelector('.gc-whale-img').getAttribute('src'), '/assets/whalechan/idle.jpg', 'Post-expiry restores to latest live idle.jpg');
+  assert.equal(goalCompanion.querySelector('.gc-whale-img').getAttribute('src'), '/assets/whalechan/running.jpg', 'Post-expiry restores to latest live running.jpg');
 
   // 13. Mid-fade-out re-poke renewal & Escape keyboard dismissal & A11y native button + sr-only live region (P2-3)
   api.setSnap(runSnap1);
@@ -2023,13 +2196,13 @@ test('Whale-chan v2 interactive VM: inline flow bubble slot, Settings click not 
   const liveRegion = goalCompanion.querySelector('.gc-speech-live.sr-only');
   assert.ok(liveRegion && liveRegion.getAttribute('role') === 'status' && liveRegion.getAttribute('aria-live') === 'polite');
   assert.equal(liveRegion.textContent, a11yBubble.textContent);
-  // Mid-fade re-poke renewal at 3620ms
-  advanceTimers(3620);
+  // Mid-fade re-poke renewal at 6820ms (7000ms - 220ms leaving window)
+  advanceTimers(6820);
   assert.equal(goalCompanion.querySelector('.gc-speech-bubble').classList.contains('is-leaving'), true);
   avatarBtn().click(); // re-poke mid-fade!
   const renewedBubble = goalCompanion.querySelector('.gc-speech-bubble');
   assert.ok(renewedBubble && !renewedBubble.classList.contains('is-leaving'), 'Re-poke mid-fade clears .is-leaving');
-  advanceTimers(400); // past original 3800ms expiry -> renewed bubble must remain open!
+  advanceTimers(400); // past original 7000ms expiry -> renewed bubble must remain open!
   assert.ok(goalCompanion.querySelector('.gc-speech-bubble'), 'Renewed bubble must survive past original expiry');
   // Escape key dismisses active bubble and clears live region
   goalCompanion.dispatchEvent({ type: 'keydown', key: 'Escape', bubbles: true });
@@ -2110,7 +2283,7 @@ test('Whale-chan v2 interactive VM: inline flow bubble slot, Settings click not 
   boardBody.scrollTop = 240;
   boardBody._rect = { left: 0, top: 48, right: 420, bottom: 720, width: 420, height: 672 };
   offscreenBubble._rect = { left: 34, top: -60, right: 386, bottom: -14, width: 352, height: 46 }; // bottom <= boardTop(48)
-  advanceTimers(3900); // auto-dismiss while scrolled below!
+  advanceTimers(7100); // auto-dismiss while scrolled below!
   assert.equal(goalCompanion.querySelector('.gc-speech-bubble'), null);
   assert.equal(boardBody.scrollTop, 240 - (46 + 9), 'Removing off-screen bubble above viewport must compensate boardBody.scrollTop to avoid list jump');
   boardBody.scrollTop = 0;
@@ -2156,6 +2329,666 @@ test('Whale-chan v2 interactive VM: inline flow bubble slot, Settings click not 
   goalCompanion.querySelector('.gc-prog-label').remove();
   api.renderGoalCompanion({ ...runSnap1, currentBranch: 'dev-off' });
   assert.ok(goalCompanion.querySelector('.gc-whale-reaction-sticker') === offSticker, 'Full rebuild at 200ms under data-motion=off preserves sticker');
-  advanceTimers(3900);
+  advanceTimers(7100);
   assert.equal(goalCompanion.querySelector('.gc-speech-bubble'), null);
+
+  // 16. Whale-chan v3 gentle ambient pose variation (motion-safe: rotates in-place at ~30s, never rebuilds card; motion=off stays fixed on default sprite)
+  api.setMotionPreference('normal');
+  api.resetGoalCompanionInteraction({ restoreDom: true, resetOrder: true });
+  api.setSnap(idleSnap);
+  api.renderGoalCompanion(idleSnap);
+  const heroNodeBeforeAmbient = goalCompanion.querySelector('.gc-hero-split');
+  assert.equal(goalCompanion.querySelector('.gc-whale-img').getAttribute('src'), '/assets/whalechan/idle.jpg');
+  assert.equal(goalCompanion.querySelector('.gc-svg-whale-chan').getAttribute('data-whale-pose'), 'idle');
+  advanceTimers(30500);
+  assert.ok(goalCompanion.querySelector('.gc-hero-split') === heroNodeBeforeAmbient, 'Ambient pose rotation must update img.src in-place without rebuilding hero card');
+  assert.equal(goalCompanion.querySelector('.gc-speech-bubble'), null, 'Ambient pose switch must not open speech bubble');
+  assert.equal(goalCompanion.querySelector('.gc-svg-whale-chan').getAttribute('data-whale-pose'), 'idle_smug');
+  assert.equal(goalCompanion.querySelector('.gc-whale-img').getAttribute('src'), '/assets/whalechan/idle_smug.jpg');
+  // Clicking while ambient pose is idle_smug must skip duplicate and immediately show a DIFFERENT sprite (idle_shy.jpg)
+  avatarBtn().click();
+  assert.equal(api.getState().pose, 'idle_shy', 'Click during ambient idle_smug must skip duplicate and jump to idle_shy');
+  assert.equal(goalCompanion.querySelector('.gc-whale-img').getAttribute('src'), '/assets/whalechan/idle_shy.jpg');
+  goalCompanion.querySelector('.gc-speech-bubble').click();
+  // Switching motion to off immediately stops ambient timer and restores default main sprite (idle.jpg)
+  api.setMotionPreference('off');
+  assert.equal(goalCompanion.querySelector('.gc-svg-whale-chan').getAttribute('data-whale-pose'), 'idle', 'motion=off must pin Whale-chan to default main sprite');
+  assert.equal(goalCompanion.querySelector('.gc-whale-img').getAttribute('src'), '/assets/whalechan/idle.jpg');
+  advanceTimers(65000);
+  assert.equal(goalCompanion.querySelector('.gc-svg-whale-chan').getAttribute('data-whale-pose'), 'idle', 'motion=off must never run ambient pose switches');
+  assert.equal(goalCompanion.querySelector('.gc-whale-img').getAttribute('src'), '/assets/whalechan/idle.jpg');
+  api.setMotionPreference('normal');
+
+  // 17. Waiting decision pool cycles all 3 warn sprites with gentle waiting-specific lines + ja extra locale dialogue verification
+  api.resetGoalCompanionInteraction({ restoreDom: true, resetOrder: true });
+  api.setSnap(decisionOnlySnap);
+  api.renderGoalCompanion(decisionOnlySnap);
+  const waitPoses = [];
+  for (let i = 0; i < 3; i += 1) {
+    if (i > 0) advanceTimers(3200);
+    avatarBtn().click();
+    const wb = goalCompanion.querySelector('.gc-speech-bubble');
+    assert.equal(wb.getAttribute('data-pool'), 'waiting');
+    assert.equal(wb.textContent.includes('服务器繁忙'), false, 'Waiting poses must never claim server error');
+    waitPoses.push(api.getState().pose);
+  }
+  assert.deepEqual(waitPoses, ['warn_aggrieved', 'warn_puffed', 'warn'], 'Waiting state clicks must cycle all 3 sprites');
+  goalCompanion.querySelector('.gc-speech-bubble').click();
+
+  const jaPick = api.pickGoalCompanionDialogue({ skin: 'whale-chan', mood: 'working', pose: 'running_onigiri', counts: { running: 2, total: 3 }, locale: 'ja' });
+  assert.equal(jaPick.posePool, 'running_onigiri');
+  assert.ok(
+    api.WHALE_CHAN_EXTRA_LOCALE_DIALOGUES.ja.running_onigiri.includes(jaPick.template),
+    `ja locale must resolve authentic Japanese onigiri template (got: ${jaPick.template})`,
+  );
+  assert.match(jaPick.text, /[\u3040-\u30FF]/, `ja locale output must be Japanese (got: ${jaPick.text})`);
+  const jaCombo = api.pickGoalCompanionDialogue({ skin: 'whale-chan', mood: 'idle', pose: 'warn_puffed', isCombo: true, counts: { ready: 2, total: 2 }, locale: 'ja' });
+  assert.equal(jaCombo.pool, 'combo');
+  assert.ok(api.WHALE_CHAN_EXTRA_LOCALE_DIALOGUES.ja.combo.includes(jaCombo.text));
+});
+
+test('Full-width fluid sidebar, companion tracks full-collapse, and independent split running overview static CSS & 3-locale hygiene', () => {
+  const html = readLf(HTML_PATH);
+  const css = readLf(CSS_PATH);
+  const appJs = readLf(APP_JS_PATH);
+  const cssNoComments = css.replace(/\/\*[\s\S]*?\*\//g, '');
+
+  // Hygiene invariants preserved
+  assert.equal(html.includes('\u00B7'), false, 'index.html must contain zero U+00B7');
+  assert.equal(css.includes('\u00B7'), false, 'theme.css must contain zero U+00B7');
+  assert.equal(appJs.includes('\u00B7'), false, 'app.js must contain zero U+00B7');
+  assert.equal(/[\u25B8\u25BE\u25B6\u25BC\u25B2\u25B3]/.test(html + css + appJs), false, 'Zero Unicode triangles allowed');
+  assert.equal(/transition\s*:\s*[^;]*\ball\b/i.test(cssNoComments), false, 'Zero transition: all allowed');
+  assert.equal(/--pt-surface\b(?!-)/.test(cssNoComments), false, 'Zero bare --pt-surface allowed');
+  const infCount = (cssNoComments.match(/\binfinite\b/g) || []).length;
+  assert.equal(infCount, 19, `Strictly 19 infinite CSS rules expected, got ${infCount}`);
+
+  // 1. Full-width fluid layout: centered 760px side gutters removed, lightweight padding kept
+  const rootBlk = extractCssRuleBlock(cssNoComments, ':root {');
+  assert.match(rootBlk, /--pt-pad-x:\s*(?:12|13|14|15|16)px;/, ':root must keep lightweight 12-16px side padding');
+  assert.match(rootBlk, /--pt-col:\s*100%;/, ':root --pt-col must be 100% fluid');
+  assert.match(rootBlk, /--pt-inline:\s*var\(--pt-pad-x\);/, ':root --pt-inline must equal var(--pt-pad-x)');
+  assert.equal(cssNoComments.includes('calc((100% - var(--pt-col)) / 2)'), false, 'Centered column side-gutter formula must be removed');
+
+  for (const fluidSel of [
+    '.screen {',
+    '.pt-header,\n.header {',
+    '.top-nav {',
+    '.board-body,\n.main {',
+    '.settings-body {',
+    '.chat-hdr {',
+    '.chat-stream,\n#thread-screen .chat-stream {',
+    '.composer-wrap,\n#thread-screen .composer-wrap {',
+    '.pt-dossier-tabs {',
+    '.pt-dossier-body {',
+    '#threads-pane,\n#library-pane,\n#reports-pane,\n#archived-pane {',
+  ]) {
+    const blk = extractCssRuleBlock(cssNoComments, fluidSel);
+    assert.match(blk, /width:\s*100%;/, `${fluidSel} must set width: 100%`);
+    assert.match(blk, /max-width:\s*none;/, `${fluidSel} must set max-width: none`);
+  }
+  for (const scrollSel of ['.board-body,\n.main {', '.settings-body {', '.chat-stream,\n#thread-screen .chat-stream {', '.pt-dossier-body {']) {
+    const blk = extractCssRuleBlock(cssNoComments, scrollSel);
+    assert.match(blk, /overflow-x:\s*hidden;/, `${scrollSel} must prevent horizontal scrollbars`);
+  }
+
+  // Modals & popovers retain reasonable width caps
+  assert.match(extractCssRuleBlock(cssNoComments, '.pt-modal {'), /width:\s*min\(100%,\s*400px\);/);
+  assert.match(extractCssRuleBlock(cssNoComments, '.pt-modal.is-media-preview {'), /width:\s*min\(100%,\s*560px\);/);
+  assert.match(extractCssRuleBlock(cssNoComments, '.pt-brief-modal {'), /width:\s*min\(640px,\s*100%\);/);
+  assert.match(extractCssRuleBlock(cssNoComments, '.gc-skin-popover {'), /width:\s*min\(288px,\s*calc\(100vw - 16px\)\);/);
+  assert.match(extractCssRuleBlock(cssNoComments, '.pt-ctx-popover {'), /width:\s*min\(316px,\s*calc\(100vw - 20px\)\);/);
+  assert.match(extractCssRuleBlock(cssNoComments, '.pt-slash-menu {'), /max-width:\s*440px;/);
+  assert.match(extractCssRuleBlock(cssNoComments, '.pt-attach-menu {'), /max-width:\s*380px;/);
+  assert.match(extractCssRuleBlock(cssNoComments, '.pt-overflow-menu {'), /max-width:\s*220px;/);
+  assert.match(extractCssRuleBlock(cssNoComments, '.pt-composer-quote-preview {'), /max-width:\s*520px;/);
+
+  // 2. Companion tracks toggle & independent running overview card CSS contracts
+  const toggleBlk = extractCssRuleBlock(cssNoComments, '.gc-tracks-toggle {');
+  assert.match(toggleBlk, /margin-left:\s*auto;/);
+  assert.match(toggleBlk, /background:\s*transparent;/);
+  assert.equal(/border-left/i.test(toggleBlk), false);
+  assert.match(extractCssRuleBlock(cssNoComments, '.gc-tracks-toggle-chev {'), /transform:\s*rotate\(90deg\);/);
+  assert.match(extractCssRuleBlock(cssNoComments, '.gc-tracks-toggle.is-collapsed .gc-tracks-toggle-chev,\n.gc-tracks-toggle[aria-expanded="false"] .gc-tracks-toggle-chev {'), /transform:\s*rotate\(0deg\);/);
+  assert.match(extractCssRuleBlock(cssNoComments, '.gc-tracks.is-collapsed,\n.gc-tracks[hidden] {'), /display:\s*none;/);
+
+  const runCardBlk = extractCssRuleBlock(cssNoComments, '.pt-card.overview-running-card {');
+  assert.match(runCardBlk, /border-radius:\s*var\(--pt-r-lg\);/);
+  assert.equal(/\boverflow\s*:\s*hidden\b/i.test(runCardBlk), false, '.overview-running-card must not clip focus ring');
+  assert.equal(/border-left/i.test(runCardBlk), false);
+  assert.match(extractCssRuleBlock(cssNoComments, '.running-chev {'), /transform:\s*rotate\(90deg\);/);
+  assert.match(extractCssRuleBlock(cssNoComments, '.overview-running-card.collapsed .running-chev,\n.running-hdr-toggle[aria-expanded="false"] .running-chev {'), /transform:\s*rotate\(0deg\);/);
+  assert.match(extractCssRuleBlock(cssNoComments, '.overview-running-card.collapsed > .running-list,\n.overview-running-card > .running-list[hidden] {'), /display:\s*none;/);
+  assert.ok(cssNoComments.includes(':root[data-status-tint="off"] .pt-card.overview-running-card'));
+  assert.ok(cssNoComments.includes(':root[data-theme="light"][data-status-tint="off"] .pt-card.overview-running-card'));
+
+  // 3. 3-locale I18N parity for companion tracks full-collapse controls
+  const i18nCtx = vm.createContext({ Math, Number, String, Boolean, Array, Object });
+  vm.runInContext(`${extractI18nLiteral(appJs)}\nglobalThis.__I18N = I18N;`, i18nCtx);
+  for (const loc of ['en', 'zh-CN', 'zh-TW']) {
+    const d = i18nCtx.__I18N[loc];
+    assert.equal(typeof d.gcTracksCollapseAllBtn, 'function', `${loc}.gcTracksCollapseAllBtn required`);
+    assert.equal(typeof d.gcTracksExpandAllBtn, 'function', `${loc}.gcTracksExpandAllBtn required`);
+    assert.equal(typeof d.gcTracksCollapseAllTip, 'function', `${loc}.gcTracksCollapseAllTip required`);
+    assert.equal(typeof d.gcTracksExpandAllTip, 'function', `${loc}.gcTracksExpandAllTip required`);
+    assert.ok(d.gcTracksCollapseAllBtn(5).includes('5'));
+    assert.ok(d.gcTracksExpandAllBtn(5).includes('5'));
+  }
+});
+
+test('Companion tracks full-collapse VM: collapse to 0 rows, localStorage persistence, 3.5s poll & Whale-chan poke stability, reload restore, and +N more expand', async () => {
+  const appJs = readLf(APP_JS_PATH);
+  const storeMap = new Map();
+  const mockStorage = {
+    getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+    setItem: (k, v) => storeMap.set(k, String(v)),
+  };
+
+  const bootCompanionVm = () => {
+    const { doc, goalCompanion } = createWhalePokeDomHarness();
+    let nowMs = 1_700_000_000_000;
+    let nextTimerId = 1;
+    const timers = new Map();
+    const fakeSetTimeout = (fn, delay = 0) => {
+      const id = nextTimerId;
+      nextTimerId += 1;
+      timers.set(id, { id, fn, dueAt: nowMs + Math.max(0, Number(delay) || 0) });
+      return id;
+    };
+    const fakeClearTimeout = (id) => timers.delete(id);
+    const constStart = appJs.indexOf('const GOAL_COMPANION_POKE_COMBO_WINDOW_MS = 3000;');
+    const constEnd = appJs.indexOf('function resolveCompanionFxState(', constStart);
+    const whaleConstsBlock = appJs.slice(constStart, constEnd);
+
+    const fnNames = [
+      'readGoalCompanionSkinPref',
+      'writeGoalCompanionSkinPref',
+      'readMotionPreference',
+      'writeMotionPreference',
+      'readGoalCompanionTracksCollapsedPref',
+      'writeGoalCompanionTracksCollapsedPref',
+      'resolveGoalCompanionSegCount',
+      'getGoalCompanionStateSegCount',
+      'getGoalCompanionSkin',
+      'getNextGoalCompanionSkin',
+      'getMotionPreference',
+      'isGoalCompanionMotionReduced',
+      'getGoalCompanionMotionTierScale',
+      'detachGoalCompanionAnimListener',
+      'clearGoalCompanionPokeAnimBinding',
+      'clearGoalCompanionPokeBurstBinding',
+      'clearGoalCompanionEnterAnimBinding',
+      'clearGoalCompanionPokeTimers',
+      'clearGoalCompanionTransitionTimers',
+      'clearGoalCompanionTransientDom',
+      'clearGoalCompanionTransientAnimations',
+      'syncGoalCardMood',
+      'resetGoalCompanionInteraction',
+      'resetGoalCompanionState',
+      'isGoalCompanionThreadWorking',
+      'isGoalCompanionThreadMergeable',
+      'isGoalCompanionThreadErrorOrStalled',
+      'resolveGoalCompanionThreadLabel',
+      'resolveGoalCompanionWorkingActivity',
+      'extractGoalCompanionThreadSteps',
+      'stripGoalCompanionInlineMd',
+      'resolveGoalCompanionProgressJumpTarget',
+      'resolveGoalCompanionProgressTip',
+      'doesGoalCompanionDecisionBelongToTrack',
+      'buildGoalCompanionContextPills',
+      'parseGoalCompanionTrackSortSeq',
+      'sortGoalCompanionParallelTracks',
+      'buildGoalCompanionParallelTracks',
+      'buildGoalCompanionCoordLiveSig',
+      'resolveGoalCompanionCoordLiveActivity',
+      'buildGoalCompanionRatioProgress',
+      'computeGoalCompanionProgress',
+      'computeGoalCompanionState',
+      'renderGoalCompanionCuteFaceSvg',
+      'getGoalCompanionOrbSymbolMarkup',
+      'renderGoalCompanionOrbSvg',
+      'renderGoalCompanionPixelSvg',
+      'renderGoalCompanionGeoSvg',
+      'renderGoalCompanionFluidSvg',
+      'renderGoalCompanionPulseSvg',
+      'renderGoalCompanionBotSvg',
+      'resolveCompanionFxState',
+      'resolveWhaleChanExpressionSprite',
+      'pickWhaleChanReaction',
+      'getWhaleChanReactionStickerMarkup',
+      'getWhaleChanOverlayMarkup',
+      'renderGoalCompanionWhaleChanSvg',
+      'renderGoalCompanionAuroraSvg',
+      'renderGoalCompanionWaveSvg',
+      'renderGoalCompanionGyroSvg',
+      'renderGoalCompanionNeuralSvg',
+      'renderGoalCompanionMatrixSvg',
+      'renderGoalCompanionRadarSvg',
+      'renderGoalCompanionDnaSvg',
+      'renderGoalCompanionSparkSvg',
+      'renderGoalCompanionRingSvg',
+      'renderGoalCompanionCyberpetSvg',
+      'renderGoalCompanionSvg',
+      'getValidGoalCompanionSnap',
+      'isGoalCompanionScopeSwitching',
+      'computeGoalCompanionLiveCounts',
+      'formatCompanionDialogueLine',
+      'pickGoalCompanionDialogue',
+      'getGoalCompanionAvatarTip',
+      'buildGoalCompanionBubbleAriaLabel',
+      'syncGoalCompanionSpeechLiveRegion',
+      'insertGoalCompanionBubbleInline',
+      'removeGoalCompanionBubbleWithScrollComp',
+      'renderGoalCompanionBubbleHtml',
+      'applyWhaleChanReactionDom',
+      'syncGoalCompanionBubbleDom',
+      'dismissGoalCompanionBubble',
+      'getGoalCompanionPokeText',
+      'renderGoalCompanionPillsInnerHtml',
+      'renderGoalCompanionTrackRowHtml',
+      'renderGoalCompanionTracksMoreHtml',
+      'renderGoalCompanionTracksToggleHtml',
+      'renderGoalCompanionTracksInnerHtml',
+      'renderGoalCompanionTracksHtml',
+      'syncGoalCompanionTrackRowNode',
+      'syncGoalCompanionTracksSlot',
+      'renderGoalCompanionHtml',
+      'scheduleGoalCompanionNextFramePair',
+      'syncGoalCompanionOptionalAttr',
+      'syncGoalCompanionDisabled',
+      'extractGoalCompanionSvgInner',
+      'patchGoalCompanionAvatarMoodContent',
+      'syncGoalCompanionSegTrackNodes',
+      'patchGoalCompanionInPlace',
+      'hadDotChanged',
+      'applyGoalCompanionOneShotFeedback',
+      'renderGoalCompanion',
+      'triggerGoalCompanionPoke',
+      'handleGoalCompanionAction',
+      'bindGoalCompanionEvents',
+    ];
+
+    let domMutatedCount = 0;
+    const snippet = [
+      extractI18nLiteral(appJs),
+      'let curLocale = "zh-CN";',
+      'const L = () => I18N[curLocale] || I18N.en;',
+      'const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");',
+      'const ICONS = { chevronRight: "<svg class=\\"ico ico-sm\\" viewBox=\\"0 0 24 24\\"><polyline points=\\"9 18 15 12 9 6\\"/></svg>", check: "<svg></svg>", branch: "<svg></svg>" };',
+      'const GOAL_COMPANION_SKIN_STORAGE_KEY = "apt.companionSkin";',
+      'const GOAL_COMPANION_DEFAULT_SKIN = "whale-chan";',
+      'const GOAL_COMPANION_PRIMARY_FX = ["whale-chan", "aurora", "wave", "gyro", "neural", "matrix", "radar", "dna", "spark", "ring", "cyberpet"];',
+      'const GOAL_COMPANION_SKINS = [...GOAL_COMPANION_PRIMARY_FX, "orb", "pixel", "geo", "fluid", "pulse", "bot"];',
+      'const GOAL_COMPANION_MOTION_PREFS = ["normal", "soft", "off"];',
+      'const GOAL_COMPANION_MAX_EXACT_SEGS = 16;',
+      'const GOAL_COMPANION_SEG_COUNT = 16;',
+      'const GOAL_COMPANION_MAX_COLLAPSED_TRACKS = 3;',
+      'const GOAL_COMPANION_TRACKS_COLLAPSED_STORAGE_KEY = "apt.companionTracksCollapsed";',
+      'let goalCompanionSkin = "whale-chan";',
+      'let motionPreference = "normal";',
+      'let activeScopeKey = "/demo";',
+      'let scopeEpoch = 1;',
+      'let lastSnapScopeEpoch = 1;',
+      'let lastSnap = null;',
+      'let lastGoalCompanionKey = "";',
+      'let goalCompanionLastState = null;',
+      'let goalCompanionSelectedTrackKey = null;',
+      'let goalCompanionTracksExpanded = false;',
+      'let goalCompanionPokeCount = 0;',
+      'let goalCompanionPokeActive = false;',
+      'let goalCompanionPokeMood = "";',
+      'let goalCompanionPokeComboCount = 0;',
+      'let goalCompanionLastPokeAt = 0;',
+      'let goalCompanionPokeIsCombo = false;',
+      'let goalCompanionPokeComboOrder = 0;',
+      'let goalCompanionPokeTimestamps = [];',
+      'let goalCompanionPokeReaction = "";',
+      'let goalCompanionPokeReactionOrder = 0;',
+      'let goalCompanionPokeLockedSprite = null;',
+      'let goalCompanionPokeBubbleText = "";',
+      'let goalCompanionPokeBubblePool = "";',
+      'let goalCompanionPokeBubbleSkin = "";',
+      'let goalCompanionPokeBubbleSeq = 0;',
+      'let goalCompanionPokeBubbleClosing = false;',
+      'let goalCompanionPokeBubbleFadeTimer = null;',
+      'const goalCompanionLastLineByPool = Object.create(null);',
+      'let goalCompanionPokeResetTimer = null;',
+      'let goalCompanionPokeAnimTimer = null;',
+      'let goalCompanionPokeBurstTimer = null;',
+      'let goalCompanionPokeRafId = 0;',
+      'let goalCompanionPokeRafToken = 0;',
+      'let goalCompanionPokeAnimHandler = null;',
+      'let goalCompanionPokeAnimTarget = null;',
+      'let goalCompanionPokeBurstAnimHandler = null;',
+      'let goalCompanionPokeBurstAnimTarget = null;',
+      'let goalCompanionEnterTimer = null;',
+      'let goalCompanionEnterRafId = 0;',
+      'let goalCompanionEnterRafToken = 0;',
+      'let goalCompanionEnterAnimHandler = null;',
+      'let goalCompanionEnterAnimTarget = null;',
+      'let goalCompanionEnterActiveCls = "";',
+      'let goalCompanionProgBoostTimer = null;',
+      'let goalCompanionSkinPopoverOpen = false;',
+      'const closeGoalCompanionSkinPopover = () => {};',
+      whaleConstsBlock,
+      ...fnNames.map((fn) => extractBalancedFn(appJs, fn)),
+      'let goalCompanionTracksCollapsed = readGoalCompanionTracksCollapsedPref();',
+      'globalThis.__API = { renderGoalCompanion, setSnap: (s) => { lastSnap = s; lastSnapScopeEpoch = scopeEpoch; }, getState: () => ({ collapsed: goalCompanionTracksCollapsed, expanded: goalCompanionTracksExpanded }) };',
+    ].join('\n\n');
+
+    const FakeDate = Object.assign(function FakeDate(...a) { return new Date(...a); }, { now: () => nowMs });
+    const ctx = vm.createContext({
+      document: doc,
+      window: { innerWidth: 860, innerHeight: 720, addEventListener() {}, removeEventListener() {} },
+      getSafeLocalStorage: () => mockStorage,
+      markBoardDomMutated: () => { domMutatedCount += 1; },
+      setTimeout: fakeSetTimeout,
+      clearTimeout: fakeClearTimeout,
+      requestAnimationFrame: (fn) => fakeSetTimeout(fn, 16),
+      cancelAnimationFrame: fakeClearTimeout,
+      Date: FakeDate,
+      Math,
+      Number,
+      String,
+      Boolean,
+      Array,
+      Object,
+      Set,
+      Map,
+      JSON,
+    });
+    vm.runInContext(snippet, ctx);
+    return { doc, goalCompanion, api: ctx.__API, getDomMutatedCount: () => domMutatedCount, resetDomMutatedCount: () => { domMutatedCount = 0; } };
+  };
+
+  const makeFiveTrackSnap = (stepDone = 1, { withPills = true } = {}) => ({
+    ok: true,
+    scopeKey: '/demo',
+    currentBranch: withPills ? 'feat/apt-layout-fold-split' : '',
+    coordinator: { conversationId: 'conv-coord-1', title: '[Coordinator] Demo' },
+    threads: withPills
+      ? Array.from({ length: 4 }, (_, i) => ({
+          threadId: `th-run-${i + 1}`,
+          localId: `thr-00${i + 1}`,
+          title: `Worker ${i + 1}`,
+          bucket: 'working',
+          archived: false,
+          taskId: `tsk-00${i + 1}`,
+          stepsProgress: { done: stepDone, total: 5 },
+        }))
+      : [],
+    tasks: Array.from({ length: 5 }, (_, i) => ({
+      taskKey: `tsk-00${i + 1}`,
+      localId: `tsk-00${i + 1}`,
+      title: `Task Track ${i + 1}`,
+      status: 'active',
+      roadmapSummary: { done: stepDone, total: 5 },
+    })),
+    decisions: [],
+  });
+
+  // 1. Fresh boot defaults to expanded (3 visible tracks + +2 more + collapse-all toggle button)
+  const vm1 = bootCompanionVm();
+  const snap1 = makeFiveTrackSnap(1);
+  vm1.api.setSnap(snap1);
+  vm1.api.renderGoalCompanion(snap1);
+  assert.equal(vm1.api.getState().collapsed, false);
+  assert.equal(vm1.goalCompanion.querySelectorAll('.gc-track-row').length, 3, 'Default expanded view renders 3 compact tracks');
+  assert.ok(vm1.goalCompanion.querySelector('.gc-tracks-more'), 'Default expanded view shows +N more button');
+  const toggleBtn1 = vm1.goalCompanion.querySelector('.gc-tracks-toggle[data-companion-action="toggle-tracks-collapse"]');
+  assert.ok(toggleBtn1, 'Must render full-collapse toggle button beside status pills');
+  assert.equal(toggleBtn1.getAttribute('aria-expanded'), 'true');
+  assert.match(toggleBtn1.textContent, /收起任务轨 \(5\)/);
+
+  // 2. Click full-collapse -> .gc-tracks hides to 0 rows, +N more disappears, localStorage persists
+  vm1.resetDomMutatedCount();
+  toggleBtn1.click();
+  assert.equal(vm1.api.getState().collapsed, true);
+  assert.equal(storeMap.get('apt.companionTracksCollapsed'), '1');
+  assert.ok(vm1.getDomMutatedCount() > 0, 'Collapsing tracks changes card height and notifies markBoardDomMutated');
+  const tracksElCollapsed = vm1.goalCompanion.querySelector('.gc-tracks');
+  assert.ok(tracksElCollapsed && tracksElCollapsed.hidden === true && tracksElCollapsed.classList.contains('is-collapsed'));
+  assert.equal(vm1.goalCompanion.querySelectorAll('.gc-track-row').length, 0, 'Full collapse hides all track rows (0 rows)');
+  assert.equal(vm1.goalCompanion.querySelector('.gc-tracks-more'), null, 'Full collapse hides +N more button');
+  const expandBtn1 = vm1.goalCompanion.querySelector('.gc-tracks-toggle');
+  assert.equal(expandBtn1.getAttribute('aria-expanded'), 'false');
+  assert.match(expandBtn1.textContent, /展开任务轨 \(5\)/);
+  assert.ok(vm1.goalCompanion.querySelector('.gc-top') && vm1.goalCompanion.querySelector('.gc-prog-row'), 'Header and overall progress bar remain visible');
+
+  // 3. 3.5s poll (patchGoalCompanionInPlace) keeps tracks collapsed without bouncing back
+  const snapPoll = makeFiveTrackSnap(2);
+  vm1.api.setSnap(snapPoll);
+  vm1.api.renderGoalCompanion(snapPoll);
+  assert.equal(vm1.goalCompanion.querySelector('.gc-tracks').hidden, true);
+  assert.equal(vm1.goalCompanion.querySelectorAll('.gc-track-row').length, 0, 'Poll update must preserve 0-row collapsed state');
+
+  // 4. Clicking Whale-chan opens inline bubble while keeping tracks collapsed
+  vm1.goalCompanion.querySelector('.gc-avatar-btn').click();
+  assert.ok(vm1.goalCompanion.querySelector('.gc-speech-bubble'), 'Whale-chan dialogue bubble renders inline while tracks collapsed');
+  assert.equal(vm1.goalCompanion.querySelector('.gc-tracks').hidden, true);
+  assert.equal(vm1.goalCompanion.querySelectorAll('.gc-track-row').length, 0);
+
+  // 5. Full DOM rebuild while collapsed preserves 0-row collapsed state
+  vm1.goalCompanion.querySelector('.gc-prog-label').remove();
+  const snapRebuild = makeFiveTrackSnap(3);
+  vm1.api.setSnap(snapRebuild);
+  vm1.api.renderGoalCompanion(snapRebuild);
+  assert.equal(vm1.goalCompanion.querySelector('.gc-tracks').hidden, true);
+  assert.equal(vm1.goalCompanion.querySelectorAll('.gc-track-row').length, 0);
+
+  // 6. Simulated page reload reads apt.companionTracksCollapsed = "1" and starts collapsed
+  const vm2 = bootCompanionVm();
+  vm2.api.setSnap(snapRebuild);
+  vm2.api.renderGoalCompanion(snapRebuild);
+  assert.equal(vm2.api.getState().collapsed, true);
+  assert.equal(vm2.goalCompanion.querySelector('.gc-tracks').hidden, true);
+  assert.equal(vm2.goalCompanion.querySelectorAll('.gc-track-row').length, 0);
+
+  // 7. Clicking toggle again restores default 3 rows + working +2 more expansion
+  vm2.goalCompanion.querySelector('.gc-tracks-toggle').click();
+  assert.equal(vm2.api.getState().collapsed, false);
+  assert.equal(storeMap.get('apt.companionTracksCollapsed'), '0');
+  assert.equal(vm2.goalCompanion.querySelector('.gc-tracks').hidden, false);
+  assert.equal(vm2.goalCompanion.querySelectorAll('.gc-track-row').length, 3, 'Restores default 3 rows');
+  const moreBtn2 = vm2.goalCompanion.querySelector('.gc-tracks-more');
+  assert.ok(moreBtn2, 'Restores +N more toggle');
+  moreBtn2.click();
+  assert.equal(vm2.goalCompanion.querySelectorAll('.gc-track-row').length, 5, '+N more expands all 5 tracks cleanly');
+
+  // 8. Even with 0 status pills and >=2 tracks, toggle-only row keeps collapse/expand accessible
+  const noPillSnap = makeFiveTrackSnap(2, { withPills: false });
+  vm2.api.setSnap(noPillSnap);
+  vm2.api.renderGoalCompanion(noPillSnap);
+  const pillsRowNoPill = vm2.goalCompanion.querySelector('.gc-pills');
+  assert.ok(pillsRowNoPill && pillsRowNoPill.classList.contains('is-tracks-toggle-only'));
+  assert.ok(pillsRowNoPill.querySelector('.gc-tracks-toggle'));
+});
+
+test('Split overview cards VM: 4 running + 7 waiting + 19 ready cleanly separated, independent collapse/expand & persistence, zero overlap, and 0-running zero-placeholder', async () => {
+  const appJs = readLf(APP_JS_PATH);
+  const storeMap = new Map();
+  const mockStorage = {
+    getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+    setItem: (k, v) => storeMap.set(k, String(v)),
+  };
+
+  const bootOverviewVm = () => {
+    const { doc } = createWhalePokeDomHarness();
+    const container = doc.createElement('div');
+    container.id = 'threads-cards';
+    const topEl = doc.createElement('div');
+    topEl.id = 'o2-overview-top';
+    topEl.className = 'o2-overview-top';
+    container.appendChild(topEl);
+    doc.body.appendChild(container);
+
+    const openedTids = [];
+    const fnNames = [
+      'readTasksCardCollapsedPref',
+      'writeTasksCardCollapsedPref',
+      'readRunningOverviewCollapsedPref',
+      'writeRunningOverviewCollapsedPref',
+      'resolveOverviewLiveStatus',
+      'renderRunningCard',
+      'renderOverviewLiveHeader',
+      'renderTasksCard',
+      'renderOverviewLiveCard',
+      'bindOverviewEvents',
+      'canReconcileDom',
+      'syncElementAttributes',
+      'patchElementInPlace',
+      'reconcileKeyedChildren',
+      'patchRunningSectionInPlace',
+      'patchTasksSectionInPlace',
+      'updateOverviewTopDom',
+    ];
+
+    const snippet = [
+      extractI18nLiteral(appJs),
+      'let curLocale = "zh-CN";',
+      'const L = () => I18N[curLocale] || I18N.en;',
+      'const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");',
+      'const ICONS = { chevronRight: "<svg class=\\"ico ico-sm\\" viewBox=\\"0 0 24 24\\"><polyline points=\\"9 18 15 12 9 6\\"/></svg>" };',
+      'const TASKS_CARD_COLLAPSED_STORAGE_KEY = "apt.tasksCollapsed";',
+      'const RUNNING_OVERVIEW_COLLAPSED_STORAGE_KEY = "apt.runningOverviewCollapsed";',
+      'let sortMode = "status";',
+      'const renderTasksProgressRingSvg = () => "<svg class=\\"tasks-ring\\"></svg>";',
+      'const renderSwarmRow = (th) => `<div class=\\"qrow\\" data-tid=\\"${esc(th.threadId)}\\" data-bucket=\\"${esc(th.bucket)}\\"><svg class=\\"row-spinner\\"></svg><span class=\\"qrow-title\\">${esc(th.title)}</span></div>`;',
+      'const openThreadDrawer = (tid) => { __OPENED.push(tid); };',
+      'const openThreadSmart = (tid) => { __OPENED.push(tid); };',
+      'const popoutThreadToMain = (tid) => { __OPENED.push(tid); return Promise.resolve(true); };',
+      'const triggerCollapsibleReveal = (el) => { el?.classList?.add?.("pt-reveal-in"); };',
+      'const clearCollapsibleReveal = (el) => { el?.classList?.remove?.("pt-reveal-in"); };',
+      'const refreshRelativeTimeElements = () => {};',
+      'const markBoardDomMutated = () => {};',
+      ...fnNames.map((fn) => extractBalancedFn(appJs, fn)),
+      'let tasksCardCollapsed = readTasksCardCollapsedPref();',
+      'let runningOverviewCollapsed = readRunningOverviewCollapsedPref();',
+      'globalThis.__API = { renderOverviewLiveCard, updateOverviewTopDom, bindOverviewEvents, getState: () => ({ runningCollapsed: runningOverviewCollapsed, tasksCollapsed: tasksCardCollapsed }) };',
+    ].join('\n\n');
+
+    const ctx = vm.createContext({
+      document: doc,
+      getSafeLocalStorage: () => mockStorage,
+      __OPENED: openedTids,
+      Math,
+      Number,
+      String,
+      Boolean,
+      Array,
+      Object,
+      Set,
+      Map,
+      JSON,
+    });
+    vm.runInContext(snippet, ctx);
+    ctx.__API.bindOverviewEvents(container);
+    return { container, topEl, openedTids, api: ctx.__API };
+  };
+
+  const working4 = Array.from({ length: 4 }, (_, i) => ({
+    threadId: `run-${i + 1}`,
+    title: `Running ${i + 1}`,
+    bucket: 'working',
+    archived: false,
+  }));
+  const waiting7 = Array.from({ length: 7 }, (_, i) => ({
+    threadId: `wait-${i + 1}`,
+    title: `Waiting ${i + 1}`,
+    bucket: 'waiting',
+    archived: false,
+  }));
+  const ready19 = Array.from({ length: 19 }, (_, i) => ({
+    threadId: `ready-${i + 1}`,
+    title: `Ready ${i + 1}`,
+    bucket: 'idle',
+    archived: false,
+  }));
+
+  // 1. Initial render: 4 running (expanded by default) + 7 waiting & 19 ready (collapsed by default)
+  const vm1 = bootOverviewVm();
+  vm1.topEl.innerHTML = vm1.api.renderOverviewLiveCard(working4, waiting7, ready19, 30);
+  const runCard = vm1.topEl.querySelector('#running-overview-card');
+  const otherCard = vm1.topEl.querySelector('.overview-live-card');
+  assert.ok(runCard && otherCard, 'Both independent overview cards must mount as siblings');
+  assert.equal(otherCard.querySelector('#running-overview-card'), null, 'Running card must NOT be nested inside other-states card');
+  assert.equal(vm1.topEl.querySelector('.overview-live-divider'), null, 'Split cards must not mount legacy divider');
+
+  const runToggle = runCard.querySelector('.running-hdr-toggle[data-action="toggle-running"]');
+  const runList = runCard.querySelector('#running-overview-list');
+  assert.equal(vm1.api.getState().runningCollapsed, false, 'Running card defaults to expanded');
+  assert.equal(runToggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(runCard.classList.contains('collapsed'), false);
+  assert.equal(runList.hidden, false);
+  assert.equal(runCard.querySelector('.running-count').textContent.trim(), '4');
+  const runTids = runList.querySelectorAll('.qrow').map((n) => n.getAttribute('data-tid'));
+  assert.deepEqual(runTids, ['run-1', 'run-2', 'run-3', 'run-4'], 'Running block must strictly list ONLY the 4 working threads');
+  runList.querySelector('.qrow[data-tid="run-1"]').click();
+  await Promise.resolve();
+  assert.deepEqual(vm1.openedTids, ['run-1'], 'Clicking running row opens thread via existing handler');
+
+  const otherToggle = otherCard.querySelector('.overview-live-hdr[data-action="toggle-tasks"]');
+  const tasksCard = otherCard.querySelector('#tasks-progress-card');
+  assert.equal(vm1.api.getState().tasksCollapsed, true, 'Other-states block defaults to collapsed');
+  assert.equal(otherToggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(otherCard.classList.contains('is-tasks-collapsed'), true);
+  assert.equal(tasksCard.hidden, true);
+  assert.match(otherToggle.textContent, /19 \/ 30/);
+  assert.match(otherToggle.textContent, /7 待确认/);
+  assert.equal(otherToggle.querySelector('.overview-live-run-inline'), null, 'Other-states header must not duplicate inline running count');
+
+  // 2. Expand other-states card -> contains strictly 26 non-running threads (zero running overlap) and does NOT alter running card
+  otherToggle.click();
+  assert.equal(vm1.api.getState().tasksCollapsed, false);
+  assert.equal(storeMap.get('apt.tasksCollapsed'), '0');
+  assert.equal(tasksCard.hidden, false);
+  assert.equal(otherToggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(runToggle.getAttribute('aria-expanded'), 'true', 'Expanding other-states card must not collapse running card');
+  assert.equal(runList.hidden, false);
+  const otherTids = tasksCard.querySelectorAll('.qrow').map((n) => n.getAttribute('data-tid'));
+  assert.equal(otherTids.length, 26, 'Other-states card lists 7 waiting + 19 ready = 26 threads');
+  for (const tid of otherTids) {
+    assert.equal(tid.startsWith('run-'), false, `Other-states block must exclude running thread ${tid}`);
+  }
+
+  // 3. Collapse running card independently -> persists apt.runningOverviewCollapsed without affecting other-states card
+  runToggle.click();
+  assert.equal(vm1.api.getState().runningCollapsed, true);
+  assert.equal(storeMap.get('apt.runningOverviewCollapsed'), '1');
+  assert.equal(runCard.classList.contains('collapsed'), true);
+  assert.equal(runList.hidden, true);
+  assert.equal(runToggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(vm1.api.getState().tasksCollapsed, false, 'Collapsing running card must NOT affect other-states card');
+  assert.equal(tasksCard.hidden, false);
+  assert.equal(otherToggle.getAttribute('aria-expanded'), 'true');
+
+  // 4. Reload restores independent saved preferences (running=collapsed, other=expanded)
+  const vm2 = bootOverviewVm();
+  assert.equal(vm2.api.getState().runningCollapsed, true);
+  assert.equal(vm2.api.getState().tasksCollapsed, false);
+  vm2.topEl.innerHTML = vm2.api.renderOverviewLiveCard(working4, waiting7, ready19, 30);
+  assert.equal(vm2.topEl.querySelector('#running-overview-list').hidden, true);
+  assert.equal(vm2.topEl.querySelector('#tasks-progress-card').hidden, false);
+
+  // 5. Running drops 4 -> 0 -> running card completely unmounts (zero placeholder) while other-states card remains intact
+  vm2.api.updateOverviewTopDom(vm2.topEl, vm2.api.renderOverviewLiveCard([], waiting7, ready19, 26));
+  assert.equal(vm2.topEl.querySelector('#running-overview-card'), null, '0 running threads must completely remove running block');
+  assert.equal(vm2.topEl.querySelector('.running-card'), null);
+  assert.ok(vm2.topEl.querySelector('.overview-live-card'), 'Other-states block remains mounted when running is 0');
+
+  // 6. Running rises 0 -> 2: respects previously saved collapsed preference, and clicking expands cleanly
+  vm2.api.updateOverviewTopDom(vm2.topEl, vm2.api.renderOverviewLiveCard(working4.slice(0, 2), waiting7, ready19, 28));
+  const remountedRunCard = vm2.topEl.querySelector('#running-overview-card');
+  assert.ok(remountedRunCard, 'Running block remounts when working count rises above 0');
+  assert.equal(remountedRunCard.querySelector('#running-overview-list').hidden, true, 'Remount respects user saved collapsed preference');
+  remountedRunCard.querySelector('[data-action="toggle-running"]').click();
+  assert.equal(remountedRunCard.querySelector('#running-overview-list').hidden, false);
+  assert.equal(storeMap.get('apt.runningOverviewCollapsed'), '0');
+  assert.equal(remountedRunCard.querySelectorAll('.qrow').length, 2);
+
+  // 7. When not manually collapsed (apt.runningOverviewCollapsed = "0"), 0 -> 2 mounts expanded by default
+  vm2.api.updateOverviewTopDom(vm2.topEl, vm2.api.renderOverviewLiveCard([], waiting7, ready19, 26));
+  assert.equal(vm2.topEl.querySelector('#running-overview-card'), null);
+  vm2.api.updateOverviewTopDom(vm2.topEl, vm2.api.renderOverviewLiveCard(working4.slice(0, 2), waiting7, ready19, 28));
+  assert.equal(vm2.topEl.querySelector('#running-overview-list').hidden, false, 'Uncollapsed running preference mounts expanded on 0 -> >0');
 });

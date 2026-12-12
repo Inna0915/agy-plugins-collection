@@ -2045,19 +2045,18 @@ test('Issue #63 P0-2 / P1-3: in-place reconciliation preserves svg.row-spinner, 
 
     assert.equal(topEl.querySelector('.qrow[data-tid="thr-spin-1"]'), qrow0);
     assert.equal(qrow0.querySelector('svg.row-spinner'), rowSpinner0, '.qrow svg.row-spinner must keep DOM identity across tool/step polls');
-    // Plan A unified Title-Header card transitions:
-    // running-only (static header, no chevron/divider) -> both collapsed (no divider, row-spinner preserved)
-    // -> both expanded (divider mounts, row-spinner preserved) -> poll while expanded (row-spinner preserved)
-    // -> collapse (divider unmounts, row-spinner preserved) -> ready-only (#tasks-progress-card preserved)
-    const staticHdr0 = topEl.querySelector('.overview-live-hdr');
-    assert.ok(staticHdr0, 'running-only card must still mount unified top title header');
-    assert.equal(staticHdr0.classList.contains('is-static'), true);
-    assert.equal(staticHdr0.getAttribute('data-action'), null);
-    assert.equal(staticHdr0.getAttribute('aria-expanded'), null);
-    assert.equal(staticHdr0.querySelector('.tasks-chev'), null);
-    assert.equal(topEl.querySelectorAll('.overview-live-card').length, 1);
-    assert.equal(topEl.querySelector('.overview-live-divider'), null, 'running-only unified card omits divider');
-    assert.equal(topEl.querySelector('#tasks-progress-card'), null, 'running-only unified card omits empty ready section');
+    // Split independent overview card transitions:
+    // running-only (standalone collapsible .running-card, no empty other-states card) -> both (independent sibling cards, row-spinner preserved)
+    // -> both expanded (independent toggles, row-spinner preserved) -> poll while expanded (row-spinner & subsec:normal preserved)
+    // -> collapse (row-spinner preserved) -> ready-only (running-card unmounts cleanly, #tasks-progress-card preserved)
+    const runCard0 = topEl.querySelector('#running-overview-card');
+    const runToggle0 = runCard0?.querySelector('.running-hdr-toggle[data-action="toggle-running"]');
+    assert.ok(runCard0 && runToggle0, 'running-only view must mount standalone collapsible running card');
+    assert.equal(runToggle0.getAttribute('aria-expanded'), 'true');
+    assert.ok(runToggle0.querySelector('.running-chev'));
+    assert.equal(topEl.querySelector('.overview-live-card'), null, 'running-only view omits empty other-states card');
+    assert.equal(topEl.querySelector('.overview-live-divider'), null, 'split overview cards omit divider');
+    assert.equal(topEl.querySelector('#tasks-progress-card'), null, 'running-only view omits empty ready section');
     assert.equal(listEl.querySelector('.o2-th[data-th-card="thr-spin-1"]'), thCard0);
     assert.equal(thCard0.querySelector('.o2-thd.running'), thDot0, '.o2-thd.running dot must keep DOM identity across tool/step polls');
     assert.equal(thCard0.querySelector('.o2-ti.running'), thStepSpin0, '.o2-ti.running step spinner must keep DOM identity across live step updates');
@@ -2083,20 +2082,20 @@ test('Issue #63 P0-2 / P1-3: in-place reconciliation preserves svg.row-spinner, 
     assert.ok(liveCard && tasksSec0 && toggleHdr0);
     assert.equal(toggleHdr0.getAttribute('aria-expanded'), 'false');
     assert.ok(toggleHdr0.querySelector('.tasks-chev'), 'collapsible header shows chevron once non-running thread exists');
-    assert.equal(liveCard.classList.contains('has-running'), true);
     assert.equal(liveCard.classList.contains('is-tasks-collapsed'), true);
     assert.equal(tasksSec0.hidden, true);
-    assert.equal(topEl.querySelectorAll('.overview-live-card').length, 1, 'both sections stay in one unified card');
-    assert.equal(liveCard.querySelector('.overview-live-divider'), null, 'collapsed tasks must not mount divider below running section');
+    assert.equal(topEl.querySelector('#running-overview-card'), runCard0, 'standalone running card keeps DOM identity when other-states card mounts');
+    assert.equal(liveCard.querySelector('.running-card'), null, 'other-states card must never embed running card');
+    assert.equal(topEl.querySelector('.overview-live-divider'), null, 'split overview cards do not mount legacy divider');
     assert.equal(topEl.querySelector('.qrow[data-tid="thr-spin-1"]'), qrow0);
     assert.equal(qrow0.querySelector('svg.row-spinner'), rowSpinner0, 'svg.row-spinner keeps DOM identity when non-running section mounts');
 
-    // Expand non-running section -> divider mounts, #tasks-progress-card reveals, svg.row-spinner stays identical
+    // Expand non-running card -> #tasks-progress-card reveals independently, svg.row-spinner stays identical
     toggleHdr0.click();
     assert.equal(toggleHdr0.getAttribute('aria-expanded'), 'true');
     assert.equal(liveCard.classList.contains('is-tasks-expanded'), true);
     assert.equal(tasksSec0.hidden, false);
-    assert.equal(liveCard.querySelectorAll('.overview-live-divider').length, 1, 'divider appears when both running and expanded tasks exist');
+    assert.equal(runToggle0.getAttribute('aria-expanded'), 'true', 'expanding other-states card does not alter running card state');
     assert.equal(qrow0.querySelector('svg.row-spinner'), rowSpinner0, 'svg.row-spinner keeps DOM identity on tasks expand toggle');
 
     // Polling while expanded preserves svg.row-spinner & subsec:normal
@@ -2106,25 +2105,24 @@ test('Issue #63 P0-2 / P1-3: in-place reconciliation preserves svg.row-spinner, 
     toolName = 'run_command';
     curSnap = { ...buildSnap(), threads: [...buildSnap().threads, readyThread] };
     hooks.renderBoard(curSnap);
+    assert.equal(topEl.querySelector('#running-overview-card'), runCard0);
     assert.equal(topEl.querySelector('.overview-live-card'), liveCard);
     assert.equal(qrow0.querySelector('svg.row-spinner'), rowSpinner0, 'svg.row-spinner keeps DOM identity across poll while expanded');
     assert.equal(tasksSec0.querySelector('.tasks-body .tasks-subsec'), normalSubExpanded, 'subsec:normal keeps DOM identity across poll while expanded');
-    assert.equal(liveCard.querySelectorAll('.overview-live-divider').length, 1);
 
-    // Collapse back -> divider unmounts, svg.row-spinner keeps DOM identity
+    // Collapse back -> #tasks-progress-card hides independently, svg.row-spinner keeps DOM identity
     liveCard.querySelector('.overview-live-hdr[data-action="toggle-tasks"]').click();
-    assert.equal(liveCard.querySelector('.overview-live-divider'), null);
     assert.equal(tasksSec0.hidden, true);
+    assert.equal(runToggle0.getAttribute('aria-expanded'), 'true');
     assert.equal(qrow0.querySelector('svg.row-spinner'), rowSpinner0, 'svg.row-spinner keeps DOM identity on tasks collapse toggle');
 
-    // Running finishes -> ready-only preserves unified card & #tasks-progress-card DOM identity
+    // Running finishes -> running card unmounts cleanly, other-states card & #tasks-progress-card preserve DOM identity
     curSnap = { ...snapBoth, threads: [readyThread] };
     hooks.renderBoard(curSnap);
-    assert.equal(topEl.querySelector('.overview-live-card'), liveCard, 'unified card container preserves DOM identity');
+    assert.equal(topEl.querySelector('#running-overview-card'), null, 'running card unmounts cleanly when working count drops to 0');
+    assert.equal(topEl.querySelector('.overview-live-card'), liveCard, 'other-states card container preserves DOM identity');
     assert.equal(topEl.querySelector('#tasks-progress-card'), tasksSec0, '#tasks-progress-card keeps DOM identity when running section finishes');
-    assert.equal(liveCard.querySelector('.running-card'), null);
-    assert.equal(liveCard.querySelector('.overview-live-divider'), null, 'ready-only unified card removes divider');
-    assert.equal(liveCard.classList.contains('has-running'), false);
+    assert.equal(topEl.querySelector('.running-card'), null);
     assert.equal(liveCard.classList.contains('is-tasks-collapsed'), true);
 
     // Expand ready-only card -> single header + body, zero divider
